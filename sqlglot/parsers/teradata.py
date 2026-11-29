@@ -11,6 +11,7 @@ from sqlglot.trie import new_trie
 class TeradataParser(parser.Parser):
     TABLESAMPLE_CSV = True
     VALUES_FOLLOWED_BY_PAREN = False
+    ALTER_RENAME_REQUIRES_COLUMN = False
 
     TABLE_ALIAS_TOKENS = parser.Parser.TABLE_ALIAS_TOKENS | {
         TokenType.ANTI,
@@ -68,6 +69,7 @@ class TeradataParser(parser.Parser):
         **parser.Parser.PROPERTY_PARSERS,
         "DETERMINISTIC": lambda self: self.expression(exp.DeterministicProperty()),
         "QUEUE": lambda self: self.expression(exp.QueueProperty()),
+        "DYNAMIC": lambda self: self._parse_dynamic_property(),
     }
 
     FUNCTION_PARSERS = {
@@ -92,6 +94,7 @@ class TeradataParser(parser.Parser):
         "READ_NOS",
         "WRITE_NOS",
         "TD_UNPIVOT",
+        "SCRIPT",
         "STRTOK_SPLIT_TO_TABLE",
         "REGEXP_SPLIT_TO_TABLE",
     }
@@ -103,6 +106,11 @@ class TeradataParser(parser.Parser):
         ),
         TokenType.REPLACE: lambda self: self._parse_create(),
         TokenType.LOCK: lambda self: self._parse_locking_statement(),
+        TokenType.EXECUTE: lambda self: (
+            self._parse_execute_immediate()
+            if self._curr and self._curr.text.upper() == "IMMEDIATE"
+            else self._parse_execute("EXECUTE")
+        ),
     }
 
     def _parse_locking_statement(self) -> exp.LockingStatement:
@@ -149,6 +157,7 @@ class TeradataParser(parser.Parser):
     # FROM before SET in Teradata UPDATE syntax
     # https://docs.teradata.com/r/Enterprise_IntelliFlex_VMware/Teradata-VantageTM-SQL-Data-Manipulation-Language-17.20/Statement-Syntax/UPDATE/UPDATE-Syntax-Basic-Form-FROM-Clause
     def _parse_update(self) -> exp.Expr:
+        self._match(TokenType.UPDATE)
         this = self._parse_table(alias_tokens=self.UPDATE_ALIAS_TOKENS)
         from_ = None
         if self._match(TokenType.FROM):
@@ -389,7 +398,7 @@ class TeradataParser(parser.Parser):
                 return None
             if name == "EXPAND" and nxt == "ON":
                 return None
-            if name == "LOGGING" and nxt == "ERRORS":
+            if name == "LOGGING":
                 return None
             if name == "ORDER" and nxt == "BY":
                 return None
@@ -492,7 +501,15 @@ class TeradataParser(parser.Parser):
                 if not nxt or nxt.text.upper() != "TRANSACTION":
                     begin_depth += 1
             elif token.token_type == TokenType.END and begin_depth and token.text.upper() == "END":
-                begin_depth -= 1
+                nxt = raw_tokens[i + 1] if i + 1 < total else None
+                if not nxt or nxt.text.upper() not in (
+                    "IF",
+                    "WHILE",
+                    "LOOP",
+                    "REPEAT",
+                    "TRANSACTION",
+                ):
+                    begin_depth -= 1
 
             if token.token_type == TokenType.SEMICOLON and paren_depth == 0 and begin_depth == 0:
                 if token.comments:
@@ -533,7 +550,7 @@ class TeradataParser(parser.Parser):
             self._advance(2)
             return self.expression(exp.TeradataTransaction(this="END TRANSACTION"))
 
-        if token_type in (TokenType.COMMAND, TokenType.SHOW, TokenType.RENAME, TokenType.EXECUTE):
+        if token_type in (TokenType.COMMAND, TokenType.SHOW, TokenType.RENAME):
             self._advance()
             return self._parse_command()
 
@@ -616,30 +633,197 @@ class TeradataParser(parser.Parser):
     def _parse_block(self, outer: bool = False) -> exp.Expr:
         statements: list[exp.Expr] = []
         while self._curr and not (
-            self._curr.token_type == TokenType.END and self._curr.text.upper() == "END"
+            self._curr.token_type == TokenType.END
+            and self._curr.text.upper() == "END"
+            and (
+                not self._next
+                or self._next.text.upper()
+                not in ("IF", "WHILE", "LOOP", "REPEAT", "TRANSACTION")
+            )
         ):
-            if self._match_text_seq("DECLARE"):
-                parts: list[exp.Expr] = []
-                while self._curr and self._curr.token_type != TokenType.SEMICOLON:
-                    part = self._parse_field_def() or self._parse_expression()
-                    if not part:
-                        break
-                    parts.append(part)
-                    self._match(TokenType.COMMA)
-                statements.append(
-                    self.expression(
-                        exp.DiagnosticStatement(this="DECLARE", expressions=parts or None)
-                    )
-                )
-            else:
-                statement = self._parse_statement()
-                if statement:
-                    statements.append(statement)
+            statement = self._parse_spl_statement()
+            if statement:
+                statements.append(statement)
             self._match(TokenType.SEMICOLON)
 
         self._match(TokenType.END)
         klass = exp.BeginEnd if outer else exp.SplBody
         return self.expression(klass(expressions=statements or None))
+
+    def _parse_spl_statement(self) -> exp.Expr | None:
+        if self._match_text_seq("DECLARE"):
+            return self._parse_spl_declare()
+        if self._match_text_seq("IF"):
+            return self._parse_spl_if()
+        if self._match_text_seq("WHILE"):
+            return self._parse_spl_while()
+        if self._match_text_seq("REPEAT"):
+            return self._parse_spl_repeat()
+        if self._match_text_seq("LEAVE"):
+            return self.expression(exp.SplLeave(this=self._parse_id_var()))
+        if self._match_text_seq("OPEN"):
+            return self.expression(exp.SplOpen(this=self._parse_id_var()))
+        if self._match_text_seq("FETCH"):
+            return self._parse_spl_fetch()
+        if self._match_text_seq("CLOSE"):
+            return self.expression(exp.SplClose(this=self._parse_id_var()))
+        if self._match_text_seq("SIGNAL"):
+            return self._parse_spl_signal()
+        if self._curr and self._curr.text.upper() == "SET" and self._next:
+            return self._parse_spl_set()
+        if (
+            self._curr
+            and self._next
+            and self._next.token_type == TokenType.COLON
+            and self._tokens[self._index + 2].text.upper() == "LOOP"
+        ):
+            return self._parse_spl_loop()
+        if self._match_text_seq("LOOP"):
+            return self._parse_spl_loop()
+        return self._parse_statement()
+
+    def _parse_spl_statements_until(self, *stop: str) -> list[exp.Expr]:
+        statements: list[exp.Expr] = []
+        while self._curr:
+            if self._curr.text.upper() in stop:
+                break
+            stmt = self._parse_spl_statement()
+            if stmt:
+                statements.append(stmt)
+            self._match(TokenType.SEMICOLON)
+        return statements
+
+    def _parse_spl_declare(self) -> exp.SplDeclare:
+        if self._match_text_seq("EXIT", "HANDLER"):
+            kind = "EXIT HANDLER"
+        elif self._match_text_seq("CONTINUE", "HANDLER"):
+            kind = "CONTINUE HANDLER"
+        else:
+            kind = None
+
+        if kind:
+            self._match_text_seq("FOR")
+            condition = self._parse_expression()
+            statement = self._parse_spl_statement()
+            return self.expression(
+                exp.SplDeclare(this=condition, kind=kind, expression=statement)
+            )
+
+        name = self._parse_id_var()
+        if self._match_text_seq("CURSOR"):
+            self._match_text_seq("FOR")
+            query = self._parse_select() or self._parse_expression()
+            return self.expression(exp.SplDeclare(this=name, kind="CURSOR", expression=query))
+
+        dtype = self._parse_types()
+        default = self._match_text_seq("DEFAULT") and self._parse_assignment()
+        return self.expression(
+            exp.SplDeclare(
+                this=name,
+                kind="VAR",
+                expression=dtype,
+                expressions=[default] if default else None,
+            )
+        )
+
+    def _parse_spl_if(self) -> exp.SplIf:
+        condition = self._parse_expression()
+        self._match_text_seq("THEN")
+        then_body = self._parse_spl_statements_until("ELSE", "END")
+        else_body = None
+        if self._match_text_seq("ELSE"):
+            else_body = self._parse_spl_statements_until("END")
+        self._match_text_seq("END", "IF")
+        return self.expression(
+            exp.SplIf(
+                this=condition,
+                expressions=then_body or None,
+                expression=self.expression(exp.SplBody(expressions=else_body))
+                if else_body
+                else None,
+            )
+        )
+
+    def _parse_spl_while(self) -> exp.SplWhile:
+        condition = self._parse_expression()
+        self._match_text_seq("DO")
+        body = self._parse_spl_statements_until("END")
+        self._match_text_seq("END", "WHILE")
+        return self.expression(exp.SplWhile(this=condition, expressions=body or None))
+
+    def _parse_spl_repeat(self) -> exp.SplRepeat:
+        body = self._parse_spl_statements_until("UNTIL")
+        self._match_text_seq("UNTIL")
+        condition = self._parse_expression()
+        self._match_text_seq("END", "REPEAT")
+        return self.expression(exp.SplRepeat(expressions=body or None, this=condition))
+
+    def _parse_spl_loop(self) -> exp.SplLoop:
+        label = None
+        if self._curr and self._next and self._next.token_type == TokenType.COLON:
+            label = self._parse_id_var()
+            self._match(TokenType.COLON)
+        body = self._parse_spl_statements_until("END")
+        self._match_text_seq("END", "LOOP")
+        if label and self._curr and self._curr.text.upper() == label.name.upper():
+            self._advance()
+        return self.expression(exp.SplLoop(this=label, expressions=body or None))
+
+    def _parse_spl_set(self) -> exp.SplSet:
+        self._match_text_seq("SET")
+        target = self._parse_column()
+        self._match(TokenType.EQ)
+        value = self._parse_expression()
+        return self.expression(exp.SplSet(this=target, expression=value))
+
+    def _parse_spl_fetch(self) -> exp.SplFetch:
+        cursor = self._parse_id_var()
+        self._match_text_seq("INTO")
+        variables = self._parse_csv(self._parse_id_var)
+        return self.expression(exp.SplFetch(this=cursor, expressions=variables or None))
+
+    def _parse_spl_signal(self) -> exp.SplSignal:
+        self._match_text_seq("SQLSTATE")
+        state = self._parse_string()
+        message = None
+        if self._match_text_seq("SET", "MESSAGE", "TEXT"):
+            self._match(TokenType.EQ)
+            message = self._parse_string()
+        return self.expression(exp.SplSignal(this=state, expression=message))
+
+    def _parse_execute_immediate(self) -> exp.ExecuteImmediate:
+        self._match_text_seq("IMMEDIATE")
+        if self._match(TokenType.STRING, advance=False):
+            immediate = self._parse_string()
+        else:
+            immediate = self._parse_bitwise()
+        return self.expression(exp.ExecuteImmediate(this=immediate))
+
+    def _parse_dynamic_property(self) -> exp.TeradataResultSetsProperty | exp.DynamicProperty:
+        if self._match_text_seq("RESULT", "SETS"):
+            count = self._parse_number()
+            return self.expression(exp.TeradataResultSetsProperty(this=count))
+        return self.expression(exp.DynamicProperty())
+
+    def _parse_property(self) -> exp.Expr | list[exp.Expr] | None:
+        index = self._index
+        no = self._match_text_seq("NO")
+        if self._match_texts(self.PROPERTY_PARSERS):
+            key = self._prev.text.upper()
+            if key == "FALLBACK":
+                return self.expression(
+                    exp.PostSchemaFallbackProperty(
+                        no=no, protection=self._match_text_seq("PROTECTION")
+                    )
+                )
+            parser = self.PROPERTY_PARSERS[key]
+            try:
+                return parser(self)
+            except TypeError:
+                self.raise_error(f"Cannot parse property '{self._prev.text}'")
+        if no:
+            self._retreat(index)
+        return super()._parse_property()
 
     def _parse_bteq(self) -> exp.Bteq:
         if self._match(TokenType.EQ):
@@ -701,13 +885,20 @@ class TeradataParser(parser.Parser):
         elif self._match_text_seq("PERIOD"):
             period = self._parse_wrapped(self._parse_expression)
 
-        if not self._curr or self._curr.token_type != TokenType.SELECT:
+        statement: exp.Expr | None = None
+        if self._curr and self._curr.token_type == TokenType.SELECT:
+            statement = self._parse_select()
+        elif self._curr and self._curr.token_type == TokenType.UPDATE:
+            statement = self._parse_update()
+        elif self._curr and self._curr.token_type == TokenType.DELETE:
+            statement = self._parse_delete()
+        else:
             self._retreat(index)
             return None
 
         return self.expression(
             exp.TemporalQuery(
-                this=self._parse_select(),
+                this=statement,
                 expressions=qualifiers,
                 expression=period,
                 as_of=as_of,
@@ -720,7 +911,21 @@ class TeradataParser(parser.Parser):
 
     def _parse_abort(self) -> exp.AbortStatement:
         message = self._parse_string() if self._match(TokenType.STRING, advance=False) else None
-        return self.expression(exp.AbortStatement(this=message, where=self._parse_where()))
+        source = self._match(TokenType.FROM) and self._parse_table()
+        return self.expression(
+            exp.AbortStatement(this=message, expression=source, where=self._parse_where())
+        )
+
+    def _parse_where(self, skip_where_token: bool = False) -> exp.Where | None:
+        index = self._index
+        if skip_where_token or self._match(TokenType.WHERE):
+            if self._match_text_seq("CURRENT", "OF"):
+                cursor = self._parse_id_var()
+                return self.expression(
+                    exp.Where(this=self.expression(exp.WhereCurrentOf(this=cursor)))
+                )
+            self._retreat(index)
+        return super()._parse_where(skip_where_token=skip_where_token)
 
     def _parse_give(self) -> exp.GiveStatement:
         this = self._parse_table_parts(schema=False)
@@ -792,6 +997,7 @@ class TeradataParser(parser.Parser):
         kind = "STATISTICS"
         if self._match_texts(("STATISTICS", "STATS", "DEMOGRAPHICS")):
             kind = self._prev.text.upper()
+        sample = self._match_text_seq("USING", "SAMPLE")
         leading = False
         columns = None
         on = None
@@ -803,7 +1009,13 @@ class TeradataParser(parser.Parser):
         if not columns and self._curr and self._curr.token_type != TokenType.SEMICOLON:
             columns = self._parse_expression()
         return self.expression(
-            exp.CollectStatistics(kind=kind, on=on, this=columns, leading=leading or None)
+            exp.CollectStatistics(
+                kind=kind,
+                on=on,
+                this=columns,
+                leading=leading or None,
+                sample=sample or None,
+            )
         )
 
     def _parse_help(self) -> exp.HelpStatement:
@@ -897,16 +1109,23 @@ class TeradataParser(parser.Parser):
     def _parse_create(self) -> exp.Expr:
         self._td_nopi = False
         start = self._index
-        replace = self._prev is not None and self._prev.token_type == TokenType.REPLACE
+        bare_replace = self._prev is not None and self._prev.token_type == TokenType.REPLACE
+        replace = bare_replace
         if self._match_text_seq("OR", "REPLACE"):
             replace = True
+            bare_replace = False
 
+        recursive = self._match(TokenType.RECURSIVE)
         kind = self._match_td_create_kind()
         if kind:
-            return self._parse_td_ddl(kind, replace)
+            return self._parse_td_ddl(kind, replace, bare_replace)
 
         self._retreat(start)
+        if recursive:
+            self._advance()
         node = super()._parse_create()
+        if recursive and isinstance(node, exp.Create):
+            node.set("recursive", True)
         if getattr(self, "_td_nopi", False) and isinstance(node, exp.Create):
             props = node.args.get("properties") or self.expression(exp.Properties(expressions=[]))
             props.append("expressions", exp.NoPrimaryIndexProperty())
@@ -914,6 +1133,10 @@ class TeradataParser(parser.Parser):
         return node
 
     def _match_td_create_kind(self) -> str | None:
+        if self._match_text_seq("CAST"):
+            return "CAST"
+        if self._match_text_seq("TYPE"):
+            return "TYPE"
         for left, right in (
             ("JOIN", "INDEX"),
             ("HASH", "INDEX"),
@@ -932,11 +1155,69 @@ class TeradataParser(parser.Parser):
             return "DATABASE"
         return None
 
-    def _parse_td_ddl(self, kind: str, replace: bool) -> exp.Expr:
+    def _parse_td_ddl(self, kind: str, replace: bool, bare_replace: bool = False) -> exp.Expr:
         if "INDEX" in kind:
-            return self._parse_td_index(kind, replace)
+            return self._parse_td_index(kind, replace, bare_replace)
         if kind == "MACRO":
-            return self._parse_macro(replace)
+            return self._parse_macro(replace, bare_replace)
+        if kind == "CAST":
+            return self._parse_td_cast(replace, bare_replace)
+        if kind == "TYPE":
+            return self._parse_td_type(replace, bare_replace)
+        if kind == "ERROR TABLE":
+            self._match_text_seq("FOR")
+            target = self._parse_table(schema=True)
+            return self.expression(
+                exp.TeradataDdl(
+                    kind="CREATE ERROR TABLE",
+                    expression=target,
+                    replace=replace,
+                    bare_replace=bare_replace or None,
+                    prefix="FOR",
+                )
+            )
+        if kind == "FOREIGN TABLE":
+            name = self._parse_table_parts(schema=True)
+            options = None
+            if self._match_text_seq("EXTERNAL", "SECURITY"):
+                options = self._parse_csv(self._parse_expression)
+            schema = self._parse_schema()
+            return self.expression(
+                exp.TeradataDdl(
+                    this=name,
+                    kind="CREATE FOREIGN TABLE",
+                    expressions=options,
+                    expression=schema,
+                    replace=replace,
+                    bare_replace=bare_replace or None,
+                )
+            )
+        if kind == "SERVER":
+            name = self._parse_table_parts(schema=True)
+            options = self._match_text_seq("EXTERNAL", "SECURITY") and self._parse_csv(
+                self._parse_expression
+            )
+            return self.expression(
+                exp.TeradataDdl(
+                    this=name,
+                    kind="CREATE SERVER",
+                    expressions=options,
+                    replace=replace,
+                    bare_replace=bare_replace or None,
+                )
+            )
+        if kind == "AUTHORIZATION":
+            name = self._parse_table_parts(schema=True)
+            options = self._parse_option_list()
+            return self.expression(
+                exp.TeradataDdl(
+                    this=name,
+                    kind="CREATE AUTHORIZATION",
+                    expressions=options,
+                    replace=replace,
+                    bare_replace=bare_replace or None,
+                )
+            )
 
         name = self._parse_table_parts(schema=True)
         source = self._parse_table_parts(schema=False) if self._match(TokenType.FROM) else None
@@ -952,11 +1233,51 @@ class TeradataParser(parser.Parser):
                 expressions=options,
                 expression=source,
                 replace=replace,
+                bare_replace=bare_replace or None,
                 prefix=prefix,
             )
         )
 
-    def _parse_macro(self, replace: bool) -> exp.TeradataDdl:
+    def _parse_td_cast(self, replace: bool, bare_replace: bool) -> exp.TeradataDdl:
+        def _parse_cast_pair() -> exp.Cast:
+            source = self._parse_types()
+            self._match(TokenType.ALIAS)
+            target = self._parse_types()
+            return self.expression(exp.Cast(this=source, to=target))
+
+        cast_pair = self._parse_wrapped(_parse_cast_pair)
+        self._match_text_seq("WITH", "FUNCTION")
+        function = self._parse_function()
+        assignment = self._match_text_seq("AS", "ASSIGNMENT")
+        return self.expression(
+            exp.TeradataDdl(
+                kind="CREATE CAST",
+                expression=cast_pair,
+                expressions=[function] if function else None,
+                prefix="ASSIGNMENT" if assignment else None,
+                replace=replace,
+                bare_replace=bare_replace or None,
+            )
+        )
+
+    def _parse_td_type(self, replace: bool, bare_replace: bool) -> exp.TeradataDdl:
+        name = self._parse_table_parts(schema=True)
+        self._match(TokenType.ALIAS)
+        schema = self._parse_schema()
+        no_final = self._match_text_seq("NOT", "FINAL")
+        expressions = [self.expression(exp.NoFinalProperty())] if no_final else None
+        return self.expression(
+            exp.TeradataDdl(
+                this=name,
+                kind="CREATE TYPE",
+                expression=schema,
+                expressions=expressions,
+                replace=replace,
+                bare_replace=bare_replace or None,
+            )
+        )
+
+    def _parse_macro(self, replace: bool, bare_replace: bool = False) -> exp.TeradataDdl:
         name = self._parse_table(schema=True)
         params = (
             self._parse_wrapped_csv(self._parse_field_def)
@@ -979,10 +1300,11 @@ class TeradataParser(parser.Parser):
                 expressions=params,
                 expression=self.expression(exp.Block(expressions=statements)),
                 replace=replace,
+                bare_replace=bare_replace or None,
             )
         )
 
-    def _parse_td_index(self, kind: str, replace: bool) -> exp.TeradataDdl:
+    def _parse_td_index(self, kind: str, replace: bool, bare_replace: bool = False) -> exp.TeradataDdl:
         unique = kind.startswith("UNIQUE")
         name = None
         if self._curr and self._curr.token_type not in (
@@ -995,6 +1317,11 @@ class TeradataParser(parser.Parser):
         columns = (
             self._parse_wrapped_csv(self._parse_field)
             if self._match(TokenType.L_PAREN, advance=False)
+            else None
+        )
+        by_columns = (
+            self._parse_wrapped_csv(self._parse_field)
+            if self._match_text_seq("BY")
             else None
         )
         table = (
@@ -1011,10 +1338,12 @@ class TeradataParser(parser.Parser):
                 if self._curr and self._curr.token_type == TokenType.SELECT
                 else self._parse_statement()
             )
+        order = None
         if self._match(TokenType.ORDER_BY) or self._match_text_seq("ORDER", "BY"):
-            order = self._parse_var(any_token=True)
-        else:
-            order = None
+            if self._match_text_seq("HASH"):
+                order = self._parse_wrapped(self._parse_expression)
+            else:
+                order = self._parse_var(any_token=True)
         index = self.expression(
             exp.Index(
                 this=name,
@@ -1029,7 +1358,9 @@ class TeradataParser(parser.Parser):
                 this=name,
                 kind=f"CREATE {kind}",
                 expression=body or index,
+                expressions=by_columns,
                 replace=replace,
+                bare_replace=bare_replace or None,
             )
         )
 
@@ -1048,10 +1379,21 @@ class TeradataParser(parser.Parser):
                 return self.expression(
                     exp.Drop(this=self._parse_table(schema=True), kind=f"{left} {right}")
                 )
-        if self._match_texts(("MACRO", "USER", "ROLE", "PROFILE")):
+        if self._match_texts(("MACRO", "USER", "ROLE", "PROFILE", "AUTHORIZATION")):
             kind = self._prev.text.upper()
             return self.expression(exp.Drop(this=self._parse_table(schema=True), kind=kind))
         return super()._parse_drop()
+
+    def _parse_alter_drop_action(self) -> exp.Expr | None:
+        if self._match(TokenType.DROP):
+            self._match(TokenType.COLUMN)
+            column = self._parse_column()
+            if column:
+                return self.expression(exp.Drop(this=column))
+        column = self._parse_column()
+        if column:
+            return self.expression(exp.Drop(this=column))
+        return super()._parse_alter_drop_action()
 
     def _parse_alter(self) -> exp.Expr:
         start = self._index
@@ -1089,14 +1431,61 @@ class TeradataParser(parser.Parser):
 
     def _parse_insert(self) -> exp.Expr:
         insert = super()._parse_insert()
-        if self._match_text_seq("LOGGING", "ERRORS"):
-            return self.expression(exp.LoggingErrors(this=insert))
+        if self._match_text_seq("LOGGING"):
+            all_errors = self._match_text_seq("ALL")
+            self._match_text_seq("ERRORS")
+            limit = None
+            no_limit = False
+            if self._match_text_seq("WITH"):
+                if self._match_text_seq("NO", "LIMIT"):
+                    no_limit = True
+                elif self._match_text_seq("LIMIT", "OF"):
+                    limit = self._parse_number()
+            return self.expression(
+                exp.LoggingErrors(
+                    this=insert,
+                    expression=all_errors or None,
+                    expressions=[limit] if limit else None,
+                    no_limit=no_limit or None,
+                )
+            )
         return insert
 
     def _parse_transaction(self) -> exp.Expr:
         if self._match_text_seq("TRANSACTION"):
             return self.expression(exp.TeradataTransaction(this="BEGIN TRANSACTION"))
         return super()._parse_transaction()
+
+    def _parse_commit_or_rollback(self) -> exp.Expr:
+        statement = super()._parse_commit_or_rollback()
+        if self._match_text_seq("WORK"):
+            transaction = statement.find(exp.Transaction) or statement
+            if isinstance(transaction, (exp.Commit, exp.Rollback)):
+                transaction.set("this", "WORK")
+            elif isinstance(statement, exp.TeradataTransaction):
+                statement.set("this", f"{statement.text('this')} WORK")
+        return statement
+
+    def _parse_trigger_referencing_clause(self, keyword: str) -> exp.Expr | None:
+        if not self._match_text_seq(keyword):
+            return None
+        if self._match_text_seq("TABLE"):
+            self._match_text_seq("AS")
+            return self._parse_id_var()
+        if self._match_text_seq("ROW"):
+            self._match_text_seq("AS")
+            return self._parse_id_var()
+        self.raise_error(f"Expected TABLE or ROW after {keyword} in REFERENCING clause")
+        return None
+
+    def _parse_function_parameter(self) -> exp.Expr | None:
+        mode = None
+        if self._match_texts(("IN", "OUT", "INOUT")):
+            mode = self._prev.text.upper()
+        parameter = super()._parse_function_parameter()
+        if mode and isinstance(parameter, exp.ColumnDef):
+            parameter.set("kind", mode)
+        return parameter
 
     def _parse_schema(self, this: exp.Expr | None = None) -> exp.Expr | None:
         if (
@@ -1229,6 +1618,8 @@ class TeradataParser(parser.Parser):
             return self._parse_table_operator(name)
 
         table = super()._parse_table(*args, **kwargs)
+        if self._curr and self._curr.text.upper() == "LOGGING":
+            return table
         return self._parse_table_suffix(table)
 
     def _parse_table_operator(self, name: str) -> exp.TableOperator:
@@ -1284,8 +1675,18 @@ class TeradataParser(parser.Parser):
         if self._match_text_seq("EXPAND", "ON"):
             expression = self._parse_expression()
             alias = self._match(TokenType.ALIAS) and self._parse_id_var()
-            anchor = bool(self._match_text_seq("ANCHOR"))
-            by = self._match_text_seq("BY") and self._parse_expression()
+            anchor = False
+            by = None
+            if self._match_text_seq("BY"):
+                if self._match_text_seq("ANCHOR", "PERIOD"):
+                    anchor = True
+                    by = self._parse_var(any_token=True)
+                else:
+                    by = self._parse_expression()
+            elif self._match_text_seq("ANCHOR"):
+                anchor = True
+                if self._match_text_seq("PERIOD"):
+                    by = self._parse_var(any_token=True)
             table = self.expression(
                 exp.Expand(this=table, expression=expression, alias=alias, by=by, anchor=anchor)
             )
@@ -1350,8 +1751,11 @@ class TeradataParser(parser.Parser):
             return None
         self._advance()
         on = None
-        if self._match(TokenType.ON) and self._match_texts(("MEETS", "OVERLAPS")):
-            on = self._prev.text.upper()
+        if self._match(TokenType.ON):
+            if self._match_text_seq("MEETS", "OR", "OVERLAPS"):
+                on = "MEETS OR OVERLAPS"
+            elif self._match_texts(("MEETS", "OVERLAPS")):
+                on = self._prev.text.upper()
         return self.expression(exp.NormalizeClause(this=on))
 
     def _parse_window_reset(self) -> exp.Expr | None:

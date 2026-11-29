@@ -46,7 +46,7 @@ class ReportWith(Expression):
 
 
 class AbortStatement(Expression):
-    arg_types = {"this": False, "where": False}
+    arg_types = {"this": False, "expression": False, "where": False}
 
 
 class UsingModifier(Expression):
@@ -62,7 +62,14 @@ class ModifyStatement(Expression):
 
 
 class CollectStatistics(Expression):
-    arg_types = {"this": False, "kind": False, "expression": False, "on": False, "leading": False}
+    arg_types = {
+        "this": False,
+        "kind": False,
+        "expression": False,
+        "on": False,
+        "leading": False,
+        "sample": False,
+    }
 
 
 class HelpStatement(Expression):
@@ -116,7 +123,7 @@ class Upsert(Expression):
 
 
 class LoggingErrors(Expression):
-    arg_types = {"this": True}
+    arg_types = {"this": True, "expression": False, "expressions": False, "no_limit": False}
 
 
 class QueueProperty(Property):
@@ -134,6 +141,7 @@ class TeradataDdl(Expression):
         "expressions": False,
         "expression": False,
         "replace": False,
+        "bare_replace": False,
         "prefix": False,
     }
 
@@ -158,5 +166,69 @@ class FallbackAction(Expression):
     arg_types = {}
 
 
+class PostSchemaFallbackProperty(Property):
+    arg_types = {"no": False, "protection": False}
+
+
 class DeterministicProperty(Property):
+    arg_types = {}
+
+
+class TeradataResultSetsProperty(Property):
+    arg_types = {"this": True}
+
+
+class SplIf(Expression):
+    arg_types = {"this": True, "expressions": False, "expression": False}
+
+
+class SplWhile(Expression):
+    arg_types = {"this": True, "expressions": False}
+
+
+class SplLoop(Expression):
+    arg_types = {"this": False, "expressions": False}
+
+
+class SplRepeat(Expression):
+    arg_types = {"expressions": False, "this": True}
+
+
+class SplLeave(Expression):
+    arg_types = {"this": False}
+
+
+class SplSet(Expression):
+    arg_types = {"this": True, "expression": True}
+
+
+class SplDeclare(Expression):
+    arg_types = {"this": True, "kind": False, "expression": False, "expressions": False}
+
+
+class SplOpen(Expression):
+    arg_types = {"this": True}
+
+
+class SplFetch(Expression):
+    arg_types = {"this": True, "expressions": False}
+
+
+class SplClose(Expression):
+    arg_types = {"this": True}
+
+
+class SplSignal(Expression):
+    arg_types = {"this": True, "expression": False}
+
+
+class WhereCurrentOf(Expression):
+    arg_types = {"this": True}
+
+
+class ExecuteImmediate(Expression):
+    arg_types = {"this": True}
+
+
+class NoFinalProperty(Property):
     arg_types = {}

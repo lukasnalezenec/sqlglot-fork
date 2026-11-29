@@ -69,10 +69,13 @@ class TeradataGenerator(generator.Generator):
         **generator.Generator.PROPERTIES_LOCATION,
         exp.QueueProperty: exp.Properties.Location.POST_NAME,
         exp.DeterministicProperty: exp.Properties.Location.POST_SCHEMA,
+        exp.PostSchemaFallbackProperty: exp.Properties.Location.POST_SCHEMA,
+        exp.TeradataResultSetsProperty: exp.Properties.Location.POST_CREATE,
         exp.OnCommitProperty: exp.Properties.Location.POST_INDEX,
         exp.PartitionedByProperty: exp.Properties.Location.POST_EXPRESSION,
         exp.StabilityProperty: exp.Properties.Location.POST_CREATE,
     }
+    RENAME_REQUIRES_COLUMN_KEYWORD = False
 
     TRANSFORMS = {
         **generator.Generator.TRANSFORMS,
@@ -191,8 +194,27 @@ class TeradataGenerator(generator.Generator):
     def create_sql(self, expression: exp.Create) -> str:
         sql = super().create_sql(expression)
         kind = str(expression.args.get("kind") or "").upper()
+        if expression.args.get("recursive") and kind == "VIEW":
+            sql = sql.replace("CREATE VIEW", "CREATE RECURSIVE VIEW", 1).replace(
+                "CREATE OR REPLACE VIEW",
+                "CREATE OR REPLACE RECURSIVE VIEW",
+                1,
+            )
         if kind in ("PROCEDURE", "FUNCTION"):
             sql = sql.replace(" AS BEGIN", " BEGIN", 1).replace(" AS RETURN", " RETURN", 1)
+            if (
+                kind == "PROCEDURE"
+                and isinstance(expression.expression, exp.SplBody)
+                and not expression.expression.expressions
+                and "BEGIN" not in sql
+            ):
+                sql = f"{sql} BEGIN END"
+            elif (
+                kind == "PROCEDURE"
+                and expression.args.get("begin")
+                and not sql.rstrip().upper().endswith(" END")
+            ):
+                sql = f"{sql} END"
         return sql
 
     def select_sql(self, expression: exp.Select) -> str:
@@ -296,10 +318,17 @@ class TeradataGenerator(generator.Generator):
     def expand_sql(self, expression: exp.Expand) -> str:
         alias = self.sql(expression, "alias")
         alias = f" AS {alias}" if alias else ""
-        anchor = " ANCHOR" if expression.args.get("anchor") else ""
+        anchor = expression.args.get("anchor")
         by = self.sql(expression, "by")
-        by = f" BY {by}" if by else ""
-        return f"{self.sql(expression, 'this')} EXPAND ON {self.sql(expression, 'expression')}{alias}{anchor}{by}"
+        if anchor and by:
+            anchor_sql = f" BY ANCHOR PERIOD {by}"
+        else:
+            anchor_sql = " ANCHOR" if anchor else ""
+            anchor_sql = f"{anchor_sql} BY {by}" if by and not anchor else anchor_sql
+        return (
+            f"{self.sql(expression, 'this')} EXPAND ON {self.sql(expression, 'expression')}"
+            f"{alias}{anchor_sql}"
+        )
 
     def periodpredicate_sql(self, expression: exp.PeriodPredicate) -> str:
         return f"{self.sql(expression, 'this')} {expression.text('kind')} {self.sql(expression, 'expression')}"
@@ -326,8 +355,10 @@ class TeradataGenerator(generator.Generator):
     def abortstatement_sql(self, expression: exp.AbortStatement) -> str:
         message = self.sql(expression, "this")
         message = f" {message}" if message else ""
+        source = self.sql(expression, "expression")
+        source = f" FROM {source}" if source else ""
         where = self.sql(expression, "where")
-        return f"ABORT{message}{where}"
+        return f"ABORT{message}{source}{where}"
 
     def usingmodifier_sql(self, expression: exp.UsingModifier) -> str:
         params = self.expressions(expression, flat=True)
@@ -345,12 +376,13 @@ class TeradataGenerator(generator.Generator):
 
     def collectstatistics_sql(self, expression: exp.CollectStatistics) -> str:
         kind = expression.text("kind") or "STATISTICS"
+        sample = " USING SAMPLE" if expression.args.get("sample") else ""
         on = self.sql(expression, "on")
         on = f" ON {on}" if on else ""
         columns = self.sql(expression, "this")
         columns = f" {columns}" if columns else ""
         body = f"{columns}{on}" if expression.args.get("leading") else f"{on}{columns}"
-        return f"COLLECT {kind}{body}"
+        return f"COLLECT {kind}{sample}{body}"
 
     def helpstatement_sql(self, expression: exp.HelpStatement) -> str:
         target = self.sql(expression, "expression")
@@ -426,7 +458,13 @@ class TeradataGenerator(generator.Generator):
         return f"{self.sql(expression, 'this')} ELSE {self.sql(expression, 'expression')}"
 
     def loggingerrors_sql(self, expression: exp.LoggingErrors) -> str:
-        return f"{self.sql(expression, 'this')} LOGGING ERRORS"
+        all_errors = " ALL" if expression.args.get("expression") else ""
+        limit_sql = ""
+        if expression.args.get("no_limit"):
+            limit_sql = " WITH NO LIMIT"
+        elif expression.expressions:
+            limit_sql = f" WITH LIMIT OF {self.expressions(expression, flat=True)}"
+        return f"{self.sql(expression, 'this')} LOGGING{all_errors} ERRORS{limit_sql}"
 
     def queueproperty_sql(self, expression: exp.QueueProperty) -> str:
         return "QUEUE"
@@ -435,7 +473,12 @@ class TeradataGenerator(generator.Generator):
         return "WITH DEFAULT"
 
     def teradataddl_sql(self, expression: exp.TeradataDdl) -> str:
-        replace = "OR REPLACE " if expression.args.get("replace") else ""
+        if expression.args.get("bare_replace"):
+            replace = "REPLACE "
+        elif expression.args.get("replace"):
+            replace = "OR REPLACE "
+        else:
+            replace = ""
         kind = expression.text("kind")
         body_expr = expression.expression
         if isinstance(body_expr, exp.Select):
@@ -444,6 +487,13 @@ class TeradataGenerator(generator.Generator):
         if isinstance(body_expr, exp.Index):
             label = kind.removeprefix("CREATE ").removeprefix("UNIQUE ")
             unique = "UNIQUE" if body_expr.args.get("unique") else ""
+            by_columns = self.expressions(expression, flat=True)
+            by_sql = f" BY ({by_columns})" if by_columns else ""
+            order = self.sql(body_expr, "order")
+            if order and isinstance(body_expr.args.get("order"), exp.Paren):
+                order_sql = f"ORDER BY HASH {order}"
+            else:
+                order_sql = f"ORDER BY {order}" if order else ""
             parts = [
                 f"{replace}CREATE",
                 unique,
@@ -451,7 +501,8 @@ class TeradataGenerator(generator.Generator):
                 self.sql(body_expr, "this"),
                 self.sql(body_expr, "params"),
                 f"ON {self.sql(body_expr, 'table')}" if body_expr.args.get("table") else "",
-                f"ORDER BY {self.sql(body_expr, 'order')}" if body_expr.args.get("order") else "",
+                by_sql,
+                order_sql,
             ]
             return " ".join(part for part in parts if part)
         if kind == "CREATE MACRO":
@@ -460,7 +511,40 @@ class TeradataGenerator(generator.Generator):
             params = f" ({params})" if params else ""
             body = expression.expression
             statements = self.expressions(body, sep="; ") if body else ""
-            return f"{replace}CREATE MACRO {name}{params} AS ({statements};)"
+            macro = "REPLACE MACRO" if expression.args.get("bare_replace") else f"{replace}CREATE MACRO"
+            return f"{macro} {name}{params} AS ({statements};)"
+        if kind == "CREATE ERROR TABLE" and expression.args.get("prefix") == "FOR":
+            return f"CREATE ERROR TABLE FOR {self.sql(expression, 'expression')}"
+        if kind == "CREATE CAST":
+            cast_expr = expression.expression
+            cast_pair = (
+                f"{self.sql(cast_expr, 'this')} AS {self.sql(cast_expr, 'to')}"
+                if isinstance(cast_expr, exp.Cast)
+                else self.sql(cast_expr)
+            )
+            function = self.expressions(expression, flat=True)
+            assignment = " AS ASSIGNMENT" if expression.args.get("prefix") == "ASSIGNMENT" else ""
+            return f"CREATE CAST ({cast_pair}) WITH FUNCTION {function}{assignment}"
+        if kind == "CREATE TYPE":
+            name = self.sql(expression, "this")
+            schema = self.sql(expression, "expression")
+            no_final = " NOT FINAL" if expression.expressions else ""
+            return f"CREATE TYPE {name} AS {schema}{no_final}"
+        if kind == "CREATE FOREIGN TABLE":
+            name = self.sql(expression, "this")
+            options = self.expressions(expression, flat=True)
+            options = f", EXTERNAL SECURITY {options}" if options else ""
+            schema = self.sql(expression, "expression")
+            return f"CREATE FOREIGN TABLE {name}{options} {schema}"
+        if kind == "CREATE SERVER":
+            name = self.sql(expression, "this")
+            options = self.expressions(expression, flat=True)
+            options = f" EXTERNAL SECURITY {options}" if options else ""
+            return f"CREATE SERVER {name}{options}"
+        if kind == "CREATE AUTHORIZATION":
+            name = self.sql(expression, "this")
+            options = self.expressions(expression, flat=True)
+            return f"CREATE AUTHORIZATION {name} {options}"
         name = self.sql(expression, "this")
         name = f" {name}" if name else ""
         prefix = expression.text("prefix")
@@ -484,6 +568,12 @@ class TeradataGenerator(generator.Generator):
     def echostatement_sql(self, expression: exp.EchoStatement) -> str:
         return f"ECHO {self.sql(expression, 'this')}"
 
+    def drop_sql(self, expression: exp.Drop) -> str:
+        kind = expression.args.get("kind")
+        if not kind:
+            return f"DROP {self.sql(expression, 'this')}"
+        return super().drop_sql(expression)
+
     def alter_sql(self, expression: exp.Alter) -> str:
         actions = expression.args.get("actions") or []
         if len(actions) == 1 and isinstance(actions[0], exp.FallbackAction):
@@ -492,7 +582,7 @@ class TeradataGenerator(generator.Generator):
 
     def splbody_sql(self, expression: exp.SplBody) -> str:
         body = self.expressions(expression, sep="; ", flat=True)
-        return f"{body}; END" if body else "END"
+        return f"{body};" if body else ""
 
     def beginend_sql(self, expression: exp.BeginEnd) -> str:
         body = self.expressions(expression, sep="; ", flat=True)
@@ -502,8 +592,97 @@ class TeradataGenerator(generator.Generator):
     def fallbackaction_sql(self, expression: exp.FallbackAction) -> str:
         return ", FALLBACK"
 
+    def postschemafallbackproperty_sql(self, expression: exp.PostSchemaFallbackProperty) -> str:
+        no = "NO " if expression.args.get("no") else ""
+        protection = " PROTECTION" if expression.args.get("protection") else ""
+        return f"{no}FALLBACK{protection}"
+
     def deterministicproperty_sql(self, expression: exp.DeterministicProperty) -> str:
         return "DETERMINISTIC"
+
+    def teradataresultsetsproperty_sql(self, expression: exp.TeradataResultSetsProperty) -> str:
+        return f"DYNAMIC RESULT SETS {self.sql(expression, 'this')}"
+
+    def splif_sql(self, expression: exp.SplIf) -> str:
+        then_body = self.expressions(expression, sep="; ", flat=True)
+        else_sql = ""
+        if expression.expression:
+            else_sql = f" ELSE {self.sql(expression, 'expression')}"
+        return f"IF {self.sql(expression, 'this')} THEN {then_body}{else_sql} END IF"
+
+    def splwhile_sql(self, expression: exp.SplWhile) -> str:
+        body = self.expressions(expression, sep="; ", flat=True)
+        return f"WHILE {self.sql(expression, 'this')} DO {body} END WHILE"
+
+    def splloop_sql(self, expression: exp.SplLoop) -> str:
+        label = self.sql(expression, "this")
+        label_prefix = f"{label}: " if label else ""
+        body = self.expressions(expression, sep="; ", flat=True)
+        label_suffix = f" {label}" if label else ""
+        return f"{label_prefix}LOOP {body} END LOOP{label_suffix}"
+
+    def splrepeat_sql(self, expression: exp.SplRepeat) -> str:
+        body = self.expressions(expression, sep="; ", flat=True)
+        return f"REPEAT {body} UNTIL {self.sql(expression, 'this')} END REPEAT"
+
+    def splleave_sql(self, expression: exp.SplLeave) -> str:
+        target = self.sql(expression, "this")
+        return f"LEAVE {target}" if target else "LEAVE"
+
+    def splset_sql(self, expression: exp.SplSet) -> str:
+        return f"SET {self.sql(expression, 'this')} = {self.sql(expression, 'expression')}"
+
+    def spldeclare_sql(self, expression: exp.SplDeclare) -> str:
+        kind = expression.text("kind")
+        if kind in ("EXIT HANDLER", "CONTINUE HANDLER"):
+            return f"DECLARE {kind} FOR {self.sql(expression, 'this')} {self.sql(expression, 'expression')}"
+        if kind == "CURSOR":
+            return (
+                f"DECLARE {self.sql(expression, 'this')} CURSOR FOR {self.sql(expression, 'expression')}"
+            )
+        default = self.expressions(expression, flat=True)
+        default = f" DEFAULT {default}" if default else ""
+        return f"DECLARE {self.sql(expression, 'this')} {self.sql(expression, 'expression')}{default}"
+
+    def splopen_sql(self, expression: exp.SplOpen) -> str:
+        return f"OPEN {self.sql(expression, 'this')}"
+
+    def splfetch_sql(self, expression: exp.SplFetch) -> str:
+        variables = self.expressions(expression, flat=True)
+        return f"FETCH {self.sql(expression, 'this')} INTO {variables}"
+
+    def splclose_sql(self, expression: exp.SplClose) -> str:
+        return f"CLOSE {self.sql(expression, 'this')}"
+
+    def splsignal_sql(self, expression: exp.SplSignal) -> str:
+        message = self.sql(expression, "expression")
+        message = f" SET MESSAGE_TEXT = {message}" if message else ""
+        return f"SIGNAL SQLSTATE {self.sql(expression, 'this')}{message}"
+
+    def wherecurrentof_sql(self, expression: exp.WhereCurrentOf) -> str:
+        return f"CURRENT OF {self.sql(expression, 'this')}"
+
+    def executeimmediate_sql(self, expression: exp.ExecuteImmediate) -> str:
+        return f"EXECUTE IMMEDIATE {self.sql(expression, 'this')}"
+
+    def where_sql(self, expression: exp.Where) -> str:
+        this = expression.this
+        if isinstance(this, exp.WhereCurrentOf):
+            return f" WHERE {self.sql(this)}"
+        return super().where_sql(expression)
+
+    def columndef_sql(self, expression: exp.ColumnDef) -> str:
+        sql = super().columndef_sql(expression)
+        kind = expression.text("kind")
+        if kind:
+            return f"{kind} {sql}"
+        return sql
+
+    def renamecolumn_sql(self, expression: exp.RenameColumn) -> str:
+        exists = " IF EXISTS" if expression.args.get("exists") else ""
+        return (
+            f"RENAME{exists} {self.sql(expression, 'this')} TO {self.sql(expression, 'to')}"
+        )
 
     def diagnosticstatement_sql(self, expression: exp.DiagnosticStatement) -> str:
         rest = self.expressions(expression, flat=True, sep=" ")

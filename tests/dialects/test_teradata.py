@@ -559,3 +559,49 @@ class TestTeradata(Validator):
         structured(".IF ERRORCODE > 0 THEN .GOTO fail", exp.Bteq)
         structured(".QUIT", exp.Bteq)
         structured("= 2", exp.Bteq)
+
+    def test_plan_implementation(self):
+        def structured(sql, node_type):
+            expression = self.validate_identity(sql)
+            self.assertNotIsInstance(expression, exp.Command)
+            self.assertIsInstance(expression, node_type)
+            return expression
+
+        structured("CREATE TABLE t (a INT) NO FALLBACK", exp.Create)
+        structured("REPLACE MACRO m AS (SELECT 1;)", exp.TeradataDdl)
+        structured("ALTER TABLE t RENAME a TO b", exp.Alter)
+        structured("NONSEQUENCED VALIDTIME UPDATE t SET a = 1", exp.TemporalQuery)
+        structured(
+            "CREATE PROCEDURE p() BEGIN DECLARE c CURSOR FOR SELECT 1; END",
+            exp.Create,
+        )
+        self.validate_identity(
+            "CREATE PROCEDURE p() BEGIN IF a > 0 THEN SELECT 1; END IF; END",
+            "CREATE PROCEDURE p() BEGIN IF a > 0 THEN SELECT 1 END IF; END",
+        ).assert_is(exp.Create)
+        structured("UPDATE t SET a = 1 WHERE CURRENT OF c", exp.Update)
+        structured(
+            "INSERT INTO t SELECT * FROM s LOGGING ALL ERRORS WITH NO LIMIT",
+            exp.LoggingErrors,
+        )
+        structured("CREATE TYPE addr AS (city VARCHAR(20)) NOT FINAL", exp.TeradataDdl)
+        self.validate_identity(
+            "CREATE CAST (a AS INT) WITH FUNCTION f(a) AS ASSIGNMENT",
+            "CREATE CAST (a AS INT) WITH FUNCTION F(a) AS ASSIGNMENT",
+        ).assert_is(exp.TeradataDdl)
+        structured("ALTER TABLE t DROP a", exp.Alter)
+        structured("EXECUTE IMMEDIATE 'SELECT 1'", exp.ExecuteImmediate)
+        structured("ABORT 'msg' FROM t WHERE a = 1", exp.AbortStatement)
+        self.validate_identity(
+            "CREATE PROCEDURE p() DYNAMIC RESULT SETS 1 BEGIN END",
+            "CREATE DYNAMIC RESULT SETS 1 PROCEDURE p() BEGIN END",
+        ).assert_is(exp.Create)
+        structured("SELECT NORMALIZE ON MEETS OR OVERLAPS a, p FROM t", exp.Select)
+        structured(
+            "SELECT * FROM t EXPAND ON pd AS expd BY ANCHOR PERIOD MONTH_BEGIN",
+            exp.Select,
+        )
+        self.validate_identity(
+            "COLLECT STATISTICS USING SAMPLE ON t COLUMN (a)",
+            "COLLECT STATISTICS USING SAMPLE ON t COLUMN AS (a)",
+        ).assert_is(exp.CollectStatistics)
