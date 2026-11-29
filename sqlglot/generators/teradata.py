@@ -79,6 +79,7 @@ class TeradataGenerator(generator.Generator):
 
     TRANSFORMS = {
         **generator.Generator.TRANSFORMS,
+        exp.TriggerExecute: lambda self, e: self.triggerexecute_sql(e),
         exp.ArgMax: rename_func("MAX_BY"),
         exp.ArgMin: rename_func("MIN_BY"),
         exp.Max: max_or_greatest,
@@ -101,6 +102,9 @@ class TeradataGenerator(generator.Generator):
         exp.DateSub: _date_add_sql("-"),
         exp.Quarter: lambda self, e: self.sql(exp.Extract(this="QUARTER", expression=e.this)),
     }
+
+    def bitwiseand_sql(self, expression: exp.BitwiseAnd) -> str:
+        return self.func("BITAND", expression.this, expression.expression)
 
     def currenttimestamp_sql(self, expression: exp.CurrentTimestamp) -> str:
         prefix, suffix = ("(", ")") if expression.this else ("", "")
@@ -489,22 +493,32 @@ class TeradataGenerator(generator.Generator):
             unique = "UNIQUE" if body_expr.args.get("unique") else ""
             by_columns = self.expressions(expression, flat=True)
             by_sql = f" BY ({by_columns})" if by_columns else ""
+            order_node = body_expr.args.get("order")
             order = self.sql(body_expr, "order")
-            if order and isinstance(body_expr.args.get("order"), exp.Paren):
+            if isinstance(order_node, exp.Anonymous) and order_node.this == "HASH":
+                order_sql = f"ORDER BY HASH ({self.expressions(order_node, flat=True)})"
+            elif order and isinstance(order_node, exp.Paren):
                 order_sql = f"ORDER BY HASH {order}"
             else:
                 order_sql = f"ORDER BY {order}" if order else ""
+            table_sql = (
+                f"ON {self.sql(body_expr, 'table')}" if body_expr.args.get("table") else ""
+            )
+            params_sql = self.sql(body_expr, "params")
+            name_sql = self.sql(body_expr, "this")
+            if body_expr.args.get("params_post_table"):
+                index_parts = [name_sql, table_sql, params_sql]
+            else:
+                index_parts = [name_sql, params_sql, table_sql]
             parts = [
                 f"{replace}CREATE",
                 unique,
                 label,
-                self.sql(body_expr, "this"),
-                self.sql(body_expr, "params"),
-                f"ON {self.sql(body_expr, 'table')}" if body_expr.args.get("table") else "",
+                *index_parts,
                 by_sql,
                 order_sql,
             ]
-            return " ".join(part for part in parts if part)
+            return " ".join(part for part in parts if part).replace("  ", " ")
         if kind == "CREATE MACRO":
             name = self.sql(expression, "this")
             params = self.expressions(expression, flat=True)
@@ -625,6 +639,16 @@ class TeradataGenerator(generator.Generator):
         body = self.expressions(expression, sep="; ", flat=True)
         return f"REPEAT {body} UNTIL {self.sql(expression, 'this')} END REPEAT"
 
+    def splfor_sql(self, expression: exp.SplFor) -> str:
+        body = self.expressions(expression, sep="; ", flat=True)
+        target_expr = expression.expression
+        if isinstance(target_expr, exp.Tuple) and len(target_expr.expressions) == 2:
+            low, high = target_expr.expressions
+            target = f"{self.sql(low)} .. {self.sql(high)}"
+        else:
+            target = self.sql(target_expr)
+        return f"FOR {self.sql(expression, 'this')} IN {target} DO {body} END FOR"
+
     def splleave_sql(self, expression: exp.SplLeave) -> str:
         target = self.sql(expression, "this")
         return f"LEAVE {target}" if target else "LEAVE"
@@ -664,6 +688,31 @@ class TeradataGenerator(generator.Generator):
 
     def executeimmediate_sql(self, expression: exp.ExecuteImmediate) -> str:
         return f"EXECUTE IMMEDIATE {self.sql(expression, 'this')}"
+
+    def teradatasetsession_sql(self, expression: exp.TeradataSetSession) -> str:
+        parts = expression.expressions
+        session_sql = " ".join(self.sql(part) for part in parts) if parts else ""
+        return f"SESSION CHARACTERISTICS AS TRANSACTION {session_sql}".rstrip()
+
+    def triggerreferencing_sql(self, expression: exp.TriggerReferencing) -> str:
+        parts = []
+
+        if old_alias := expression.args.get("old"):
+            kind = expression.text("old_kind") or "TABLE"
+            parts.append(f"OLD {kind} AS {self.sql(old_alias)}")
+
+        if new_alias := expression.args.get("new"):
+            kind = expression.text("new_kind") or "TABLE"
+            parts.append(f"NEW {kind} AS {self.sql(new_alias)}")
+
+        return f"REFERENCING {' '.join(parts)}"
+
+    def triggerexecute_sql(self, expression: exp.TriggerExecute) -> str:
+        this = expression.this
+        if isinstance(this, exp.Block):
+            body = self.expressions(this, sep="; ", flat=True)
+            return f"({body};)" if body else "()"
+        return f"EXECUTE FUNCTION {self.sql(expression, 'this')}"
 
     def where_sql(self, expression: exp.Where) -> str:
         this = expression.this

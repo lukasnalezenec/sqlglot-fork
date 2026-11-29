@@ -98,7 +98,7 @@ class TriggerEvent(Expression):
 
 
 class TriggerReferencing(Expression):
-    arg_types = {"old": False, "new": False}
+    arg_types = {"old": False, "new": False, "old_kind": False, "new_kind": False}
 
 
 class TruncateTable(Expression):

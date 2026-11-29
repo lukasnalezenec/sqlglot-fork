@@ -127,6 +127,7 @@ class TeradataParser(parser.Parser):
     SET_PARSERS = {
         **parser.Parser.SET_PARSERS,
         "QUERY_BAND": lambda self: self._parse_query_band(),
+        "SESSION": lambda self: self._parse_set_session(),
     }
 
     SET_TRIE = new_trie(key.split(" ") for key in SET_PARSERS)
@@ -135,6 +136,15 @@ class TeradataParser(parser.Parser):
         **parser.Parser.FUNCTIONS,
         "CARDINALITY": exp.ArraySize.from_arg_list,
         "RANDOM": lambda args: exp.Rand(lower=seq_get(args, 0), upper=seq_get(args, 1)),
+        "NVP": exp.Nvp.from_arg_list,
+        "HASHROW": exp.HashRow.from_arg_list,
+        "OREPLACE": exp.OReplace.from_arg_list,
+        "STRTOK": exp.Strtok.from_arg_list,
+        "BITAND": lambda args: exp.BitwiseAnd(
+            this=seq_get(args, 0), expression=seq_get(args, 1)
+        ),
+        "TD_DAY_OF_WEEK": exp.TdDayOfWeek.from_arg_list,
+        "P_INTERSECT": exp.PIntersect.from_arg_list,
     }
 
     EXPONENT = {
@@ -507,6 +517,7 @@ class TeradataParser(parser.Parser):
                     "WHILE",
                     "LOOP",
                     "REPEAT",
+                    "FOR",
                     "TRANSACTION",
                 ):
                     begin_depth -= 1
@@ -638,7 +649,7 @@ class TeradataParser(parser.Parser):
             and (
                 not self._next
                 or self._next.text.upper()
-                not in ("IF", "WHILE", "LOOP", "REPEAT", "TRANSACTION")
+                not in ("IF", "WHILE", "LOOP", "REPEAT", "FOR", "TRANSACTION")
             )
         ):
             statement = self._parse_spl_statement()
@@ -659,6 +670,8 @@ class TeradataParser(parser.Parser):
             return self._parse_spl_while()
         if self._match_text_seq("REPEAT"):
             return self._parse_spl_repeat()
+        if self._match_text_seq("FOR"):
+            return self._parse_spl_for()
         if self._match_text_seq("LEAVE"):
             return self.expression(exp.SplLeave(this=self._parse_id_var()))
         if self._match_text_seq("OPEN"):
@@ -883,7 +896,11 @@ class TeradataParser(parser.Parser):
         if self._match_text_seq("AS", "OF"):
             as_of = self._parse_expression()
         elif self._match_text_seq("PERIOD"):
-            period = self._parse_wrapped(self._parse_expression)
+            period = self._parse_wrapped(
+                lambda: self.expression(
+                    exp.Tuple(expressions=self._parse_csv(self._parse_assignment))
+                )
+            )
 
         statement: exp.Expr | None = None
         if self._curr and self._curr.token_type == TokenType.SELECT:
@@ -1179,8 +1196,8 @@ class TeradataParser(parser.Parser):
         if kind == "FOREIGN TABLE":
             name = self._parse_table_parts(schema=True)
             options = None
-            if self._match_text_seq("EXTERNAL", "SECURITY"):
-                options = self._parse_csv(self._parse_expression)
+            if self._match(TokenType.COMMA) and self._match_text_seq("EXTERNAL", "SECURITY"):
+                options = [self._parse_var(any_token=True)]
             schema = self._parse_schema()
             return self.expression(
                 exp.TeradataDdl(
@@ -1314,19 +1331,23 @@ class TeradataParser(parser.Parser):
             TokenType.SELECT,
         ):
             name = self._parse_id_var()
+        params_post_table = False
         columns = (
             self._parse_wrapped_csv(self._parse_field)
             if self._match(TokenType.L_PAREN, advance=False)
             else None
         )
+        table = None
+        if self._match(TokenType.ON):
+            table_name = self._parse_id_var()
+            if table_name:
+                table = self.expression(exp.Table(this=table_name))
+        if columns is None and self._match(TokenType.L_PAREN, advance=False):
+            columns = self._parse_wrapped_csv(self._parse_field)
+            params_post_table = True
         by_columns = (
             self._parse_wrapped_csv(self._parse_field)
             if self._match_text_seq("BY")
-            else None
-        )
-        table = (
-            self._parse_table(alias_tokens={TokenType.STRING})
-            if self._match(TokenType.ON)
             else None
         )
         body: exp.Expr | None = None
@@ -1341,7 +1362,12 @@ class TeradataParser(parser.Parser):
         order = None
         if self._match(TokenType.ORDER_BY) or self._match_text_seq("ORDER", "BY"):
             if self._match_text_seq("HASH"):
-                order = self._parse_wrapped(self._parse_expression)
+                order = self.expression(
+                    exp.Anonymous(
+                        this="HASH",
+                        expressions=[self._parse_wrapped(self._parse_expression)],
+                    )
+                )
             else:
                 order = self._parse_var(any_token=True)
         index = self.expression(
@@ -1350,6 +1376,7 @@ class TeradataParser(parser.Parser):
                 table=table,
                 unique=unique,
                 params=self.expression(exp.IndexParameters(columns=columns)) if columns else None,
+                params_post_table=params_post_table or None,
                 order=order,
             )
         )
@@ -1466,17 +1493,114 @@ class TeradataParser(parser.Parser):
                 statement.set("this", f"{statement.text('this')} WORK")
         return statement
 
-    def _parse_trigger_referencing_clause(self, keyword: str) -> exp.Expr | None:
+    def _parse_spl_for(self) -> exp.SplFor:
+        var = self._parse_id_var()
+        self._match_text_seq("IN")
+        low: exp.Expr | None = None
+        high = self._parse_primary()
+        if self._match(TokenType.DOT) and self._match(TokenType.DOT):
+            low = high
+            high = self._parse_primary()
+        self._match_text_seq("DO")
+        body = self._parse_spl_statements_until("END")
+        self._match_text_seq("END", "FOR")
+        range_expr = (
+            self.expression(exp.Tuple(expressions=[low, high])) if low else high
+        )
+        return self.expression(
+            exp.SplFor(this=var, expression=range_expr, expressions=body or None)
+        )
+
+    def _parse_set_session(self) -> exp.SetItem | exp.TeradataSetSession:
+        if not self._match_text_seq("CHARACTERISTICS"):
+            return self._parse_set_item_assignment(kind="SESSION")
+        self._match_text_seq("AS", "TRANSACTION")
+        parts: list[exp.Expr] = []
+        while self._curr:
+            if self._match_text_seq("ISOLATION", "LEVEL"):
+                parts.append(exp.var("ISOLATION LEVEL"))
+                if self._match_text_seq("READ", "UNCOMMITTED"):
+                    parts.append(exp.var("READ UNCOMMITTED"))
+                elif self._match_text_seq("READ", "COMMITTED"):
+                    parts.append(exp.var("READ COMMITTED"))
+                elif self._match_text_seq("SERIALIZABLE"):
+                    parts.append(exp.var("SERIALIZABLE"))
+                else:
+                    part = self._parse_var(any_token=True)
+                    if part:
+                        parts.append(part)
+            elif self._match_text_seq("READ", "ONLY"):
+                parts.append(exp.var("READ ONLY"))
+            else:
+                part = self._parse_var(any_token=True)
+                if not part:
+                    break
+                parts.append(part)
+        return self.expression(exp.TeradataSetSession(expressions=parts))
+
+    def _parse_trigger_execute(self) -> exp.TriggerExecute | None:
+        if self._match(TokenType.L_PAREN, advance=False):
+            self._match(TokenType.L_PAREN)
+            statements: list[exp.Expr] = []
+            while self._curr and self._curr.token_type != TokenType.R_PAREN:
+                statement = self._parse_spl_statement() or self._parse_statement()
+                if statement:
+                    statements.append(statement)
+                self._match(TokenType.SEMICOLON)
+            self._match(TokenType.R_PAREN)
+            return self.expression(
+                exp.TriggerExecute(this=self.expression(exp.Block(expressions=statements)))
+            )
+        return super()._parse_trigger_execute()
+
+    def _parse_trigger_referencing_clause(
+        self, keyword: str
+    ) -> tuple[exp.Expr | None, str | None]:
         if not self._match_text_seq(keyword):
-            return None
+            return None, None
+        kind = None
         if self._match_text_seq("TABLE"):
-            self._match_text_seq("AS")
-            return self._parse_id_var()
-        if self._match_text_seq("ROW"):
-            self._match_text_seq("AS")
-            return self._parse_id_var()
-        self.raise_error(f"Expected TABLE or ROW after {keyword} in REFERENCING clause")
-        return None
+            kind = "TABLE"
+        elif self._match_text_seq("ROW"):
+            kind = "ROW"
+        else:
+            self.raise_error(f"Expected TABLE or ROW after {keyword} in REFERENCING clause")
+            return None, None
+        self._match_text_seq("AS")
+        return self._parse_id_var(), kind
+
+    def _parse_trigger_referencing(self) -> exp.TriggerReferencing | None:
+        if not self._match_text_seq("REFERENCING"):
+            return None
+
+        old_alias = None
+        new_alias = None
+        old_kind = None
+        new_kind = None
+
+        while True:
+            alias, kind = self._parse_trigger_referencing_clause("OLD")
+            if alias is not None:
+                if old_alias is not None:
+                    self.raise_error("Duplicate OLD clause in REFERENCING")
+                old_alias, old_kind = alias, kind
+                continue
+            alias, kind = self._parse_trigger_referencing_clause("NEW")
+            if alias is not None:
+                if new_alias is not None:
+                    self.raise_error("Duplicate NEW clause in REFERENCING")
+                new_alias, new_kind = alias, kind
+                continue
+            break
+
+        if old_alias is None and new_alias is None:
+            self.raise_error("REFERENCING clause requires at least OLD TABLE or NEW TABLE")
+
+        return self.expression(
+            exp.TriggerReferencing(
+                old=old_alias, new=new_alias, old_kind=old_kind, new_kind=new_kind
+            )
+        )
 
     def _parse_function_parameter(self) -> exp.Expr | None:
         mode = None

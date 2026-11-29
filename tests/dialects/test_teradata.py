@@ -605,3 +605,31 @@ class TestTeradata(Validator):
             "COLLECT STATISTICS USING SAMPLE ON t COLUMN (a)",
             "COLLECT STATISTICS USING SAMPLE ON t COLUMN AS (a)",
         ).assert_is(exp.CollectStatistics)
+        structured(
+            "CREATE TRIGGER tr AFTER INSERT ON t REFERENCING NEW ROW AS n FOR EACH ROW (INSERT INTO u VALUES (1);)",
+            exp.Create,
+        )
+        structured("CREATE HASH INDEX hi ON t (a) BY (a) ORDER BY HASH (a)", exp.TeradataDdl)
+        structured(
+            "CREATE FOREIGN TABLE f, EXTERNAL SECURITY DEFINER (a INT)",
+            exp.TeradataDdl,
+        )
+        self.validate_identity(
+            "SEQUENCED VALIDTIME PERIOD (DATE '2020-01-01', DATE '2021-01-01') SELECT * FROM t",
+            "SEQUENCED VALIDTIME PERIOD (CAST('2020-01-01' AS DATE), CAST('2021-01-01' AS DATE)) SELECT * FROM t",
+        ).assert_is(exp.TemporalQuery)
+        self.validate_identity(
+            "CREATE PROCEDURE p() BEGIN FOR i IN 1 .. 10 DO SET x = 1; END FOR; END",
+            "CREATE PROCEDURE p() BEGIN FOR i IN 1 .. 10 DO SET x = 1 END FOR; END",
+        ).assert_is(exp.Create)
+        structured(
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+            exp.Set,
+        )
+        funcs = self.validate_identity(
+            "SELECT NVP('n', 1, 2), HASHROW(a), OREPLACE(s, 'a', 'b'), BITAND(x, y) FROM t"
+        )
+        self.assertIsInstance(funcs.expressions[0], exp.Nvp)
+        self.assertIsInstance(funcs.expressions[1], exp.HashRow)
+        self.assertIsInstance(funcs.expressions[2], exp.OReplace)
+        self.assertIsInstance(funcs.expressions[3], exp.BitwiseAnd)

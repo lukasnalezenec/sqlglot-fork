@@ -563,6 +563,7 @@ class Index(Expression):
         "primary": False,
         "amp": False,  # teradata
         "params": False,
+        "params_post_table": False,  # teradata
         "order": False,
     }
 

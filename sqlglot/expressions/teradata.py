@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from sqlglot.expressions.constraints import ColumnConstraintKind
-from sqlglot.expressions.core import Expression
+from sqlglot.expressions.core import Expression, Func
 from sqlglot.expressions.properties import Property
 
 
@@ -228,6 +228,41 @@ class WhereCurrentOf(Expression):
 
 class ExecuteImmediate(Expression):
     arg_types = {"this": True}
+
+
+class SplFor(Expression):
+    arg_types = {"this": True, "expression": False, "expressions": False}
+
+
+class TeradataSetSession(Expression):
+    arg_types = {"expressions": True}
+
+
+class Nvp(Expression, Func):
+    is_var_len_args = True
+    arg_types = {"this": True, "expressions": True}
+    _sql_names = ["NVP"]
+
+
+class HashRow(Expression, Func):
+    arg_types = {"this": True}
+    _sql_names = ["HASHROW"]
+
+
+class OReplace(Expression, Func):
+    is_var_len_args = True
+    arg_types = {"this": True, "expressions": True}
+    _sql_names = ["OREPLACE"]
+
+
+class TdDayOfWeek(Expression, Func):
+    arg_types = {"this": True}
+    _sql_names = ["TD_DAY_OF_WEEK"]
+
+
+class PIntersect(Expression, Func):
+    arg_types = {"this": True, "expression": True}
+    _sql_names = ["P_INTERSECT"]
 
 
 class NoFinalProperty(Property):
