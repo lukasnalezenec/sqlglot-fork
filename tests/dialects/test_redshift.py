@@ -1,12 +1,106 @@
-from sqlglot import exp, ParseError, parse_one, transpile
-from sqlglot.optimizer.annotate_types import annotate_types
+from sqlglot import ErrorLevel, exp, ParseError, parse_one, transpile
+from sqlglot.optimizer.annotate_types import annotate_types, TypeAnnotator
+from sqlglot.schema import MappingSchema
 from tests.dialects.test_dialect import Validator
 
 
 class TestRedshift(Validator):
     dialect = "redshift"
 
+    def test_listagg_default_separator(self):
+        ordered = "LISTAGG(x) WITHIN GROUP (ORDER BY x)"
+        self.validate_all(
+            "LISTAGG(x, '') WITHIN GROUP (ORDER BY x)",
+            read=dict.fromkeys(("exasol", "oracle", "redshift", "trino"), ordered),
+        )
+        fallback = (
+            "ARRAY_JOIN(NULLIF(SORT_ARRAY(COLLECT_LIST(IF(x IS NULL, NULL, "
+            "STRUCT(x IS NULL, x AS sort_key, x AS value)))).value, ARRAY()), '')"
+        )
+        self.validate_all(
+            ordered, write={"spark, version=3.5": fallback, "databricks, version=16.3": fallback}
+        )
+        self.validate_all(
+            "LISTAGG(x)",
+            write={"spark, version=3.5": "ARRAY_JOIN(NULLIF(COLLECT_LIST(x), ARRAY()), '')"},
+        )
+        self.validate_identity("LISTAGG(DISTINCT x, '|') WITHIN GROUP (ORDER BY x)")
+
+    def test_listagg_comments(self):
+        self.validate_identity(
+            "SELECT LISTAGG(x, '|') /* values */ WITHIN GROUP (ORDER BY x) /* sorted */ AS xs FROM t",
+            "SELECT LISTAGG(x, '|') WITHIN GROUP (ORDER BY x) AS xs /* values */ /* sorted */ FROM t",
+        )
+
+    def test_star_except(self):
+        expression = parse_one("SELECT * EXCEPT (a) FROM t", read="bigquery")
+
+        for unsupported_level in (ErrorLevel.RAISE, ErrorLevel.IMMEDIATE):
+            with self.subTest(unsupported_level=unsupported_level):
+                self.assertEqual(
+                    expression.sql(self.dialect, unsupported_level=unsupported_level),
+                    "SELECT * EXCLUDE (a) FROM t",
+                )
+
+    def test_sha2_type(self):
+        for bits, expected in (
+            ("0", "VARCHAR(64)"),
+            ("224", "VARCHAR(56)"),
+            ("256", "VARCHAR(64)"),
+            ("384", "VARCHAR(96)"),
+            ("512", "VARCHAR(128)"),
+            ("128", "VARCHAR(1)"),
+            ("-256", "VARCHAR(1)"),
+            ("CAST(NULL AS INTEGER)", "VARCHAR(128)"),
+            ("bits", "VARCHAR(128)"),
+            ("bits + 0", "VARCHAR(128)"),
+        ):
+            for value in ("'abc'", "value"):
+                with self.subTest(bits=bits, value=value):
+                    expression = annotate_types(
+                        self.validate_identity(f"SELECT SHA2({value}, {bits}) AS hash FROM t"),
+                        dialect=self.dialect,
+                    )
+                    self.assertEqual(expression.selects[0].type, exp.DataType.build(expected))
+
+    def test_sha2_argument_types(self):
+        for bits, expected in (("bits", "VARCHAR(128)"), ("256", "VARCHAR(64)")):
+            for value_type, bits_type in (
+                (None, None),
+                (exp.DType.UNKNOWN, exp.DType.UNKNOWN),
+                (exp.DType.VARCHAR, exp.DType.INT),
+                (None, exp.DType.INT),
+                (exp.DType.VARCHAR, None),
+                (exp.DType.UNKNOWN, exp.DType.INT),
+                (exp.DType.VARCHAR, exp.DType.UNKNOWN),
+            ):
+                with self.subTest(bits=bits, value_type=value_type, bits_type=bits_type):
+                    expression = self.parse_one(f"SHA2(value, {bits})")
+                    expression.this.type = value_type
+                    expression.args["length"].type = bits_type
+                    annotator = TypeAnnotator(MappingSchema(dialect=self.dialect))
+                    annotator.expression_metadata[exp.SHA2]["annotator"](annotator, expression)
+                    self.assertEqual(expression.type, exp.DataType.build(expected))
+
+    def test_sha2_cte_type(self):
+        for value in ("CAST('abc' AS VARCHAR(20))", "CAST(NULL AS VARCHAR(20))"):
+            with self.subTest(value=value):
+                expression = annotate_types(
+                    self.validate_identity(
+                        f"WITH cte AS (SELECT {value} AS value, 256 AS bits) "
+                        "SELECT SHA2(value, 128) AS invalid_bits, "
+                        "SHA2(value, 256) AS valid_bits, "
+                        "SHA2(value, bits) AS variable_bits FROM cte"
+                    ),
+                    dialect=self.dialect,
+                )
+                self.assertEqual(
+                    [projection.type for projection in expression.selects],
+                    [exp.DataType.build(f"VARCHAR({size})") for size in (1, 64, 128)],
+                )
+
     def test_redshift(self):
+        self.validate_identity("SELECT 0 BETWEEN -60 AND +120")
         self.validate_identity("SELECT COSH(1.5)")
         self.validate_identity(
             "ROUND(CAST(a AS DOUBLE PRECISION) / CAST(b AS DOUBLE PRECISION), 2)"
@@ -51,10 +145,16 @@ class TestRedshift(Validator):
                 # GROUP_CONCAT, LISTAGG and STRING_AGG are aliases in DuckDB
                 "duckdb": "LISTAGG(sellerid, ', ')",
                 "redshift": "LISTAGG(sellerid, ', ')",
-                "spark, version=3.0.0": "ARRAY_JOIN(COLLECT_LIST(sellerid), ', ')",
+                "spark, version=3.0.0": "ARRAY_JOIN(NULLIF(COLLECT_LIST(sellerid), ARRAY()), ', ')",
                 "spark, version=4.0.0": "LISTAGG(sellerid, ', ')",
                 "spark": "LISTAGG(sellerid, ', ')",
                 "databricks": "LISTAGG(sellerid, ', ')",
+            },
+        )
+        self.validate_all(
+            "SELECT LISTAGG(x, ',') WITHIN GROUP (ORDER BY y) FILTER (WHERE z > 0) FROM t",
+            write={
+                "snowflake": "SELECT LISTAGG(IFF(z > 0, x, NULL), ',') WITHIN GROUP (ORDER BY y) FROM t",
             },
         )
         self.validate_all(
@@ -177,17 +277,17 @@ class TestRedshift(Validator):
         self.validate_all(
             "SELECT DATE_PART(minute, timestamp '2023-01-04 04:05:06.789')",
             write={
-                "postgres": "SELECT EXTRACT(minute FROM CAST('2023-01-04 04:05:06.789' AS TIMESTAMP))",
-                "redshift": "SELECT EXTRACT(minute FROM CAST('2023-01-04 04:05:06.789' AS TIMESTAMP))",
-                "snowflake": "SELECT DATE_PART(minute, CAST('2023-01-04 04:05:06.789' AS TIMESTAMP))",
+                "postgres": "SELECT DATE_PART('minute', CAST('2023-01-04 04:05:06.789' AS TIMESTAMP))",
+                "redshift": "SELECT DATE_PART('minute', CAST('2023-01-04 04:05:06.789' AS TIMESTAMP))",
+                "snowflake": "SELECT DATE_PART(MINUTE, CAST('2023-01-04 04:05:06.789' AS TIMESTAMP))",
             },
         )
         self.validate_all(
             "SELECT DATE_PART(month, date '20220502')",
             write={
-                "postgres": "SELECT EXTRACT(month FROM CAST('20220502' AS DATE))",
-                "redshift": "SELECT EXTRACT(month FROM CAST('20220502' AS DATE))",
-                "snowflake": "SELECT DATE_PART(month, CAST('20220502' AS DATE))",
+                "postgres": "SELECT DATE_PART('month', CAST('20220502' AS DATE))",
+                "redshift": "SELECT DATE_PART('month', CAST('20220502' AS DATE))",
+                "snowflake": "SELECT DATE_PART(MONTH, CAST('20220502' AS DATE))",
             },
         )
         self.validate_all(
@@ -333,10 +433,51 @@ class TestRedshift(Validator):
         self.validate_identity("SELECT VERSION()")
         self.validate_identity("SELECT TEXTLEN('hello world')", "SELECT LENGTH('hello world')")
 
+    def test_quoted_date_part(self):
+        self.validate_identity(
+            """SELECT "date_part"('year'::text, CURRENT_DATE)""",
+            "SELECT PGDATE_PART(CAST('year' AS VARCHAR(MAX)), CURRENT_DATE)",
+        )
+        self.validate_identity(
+            """SELECT "date_part"(year, CURRENT_DATE) FROM (SELECT 'day' AS year) AS t""",
+            "SELECT PGDATE_PART(year, CURRENT_DATE) FROM (SELECT 'day' AS year) AS t",
+        )
+
+    def test_date_part_column(self):
+        postgres = "SELECT DATE_PART(part, CURRENT_DATE) FROM (SELECT 'year' AS part) AS t"
+        self.validate_all(
+            "SELECT PGDATE_PART(part, CURRENT_DATE) FROM (SELECT 'year' AS part) AS t",
+            read={"postgres": postgres},
+            write={"postgres": postgres},
+        )
+
+    def test_date_delta_unit_expressions(self):
+        self.validate_identity(
+            "SELECT DATE_DIFF('second'::TEXT, TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-01 00:01:00')",
+            "SELECT DATE_DIFF(CAST('second' AS VARCHAR(MAX)), CAST('2024-01-01' AS TIMESTAMP), CAST('2024-01-01 00:01:00' AS TIMESTAMP))",
+        )
+        self.validate_identity(
+            "SELECT DATE_DIFF('weeks'::VARCHAR::TEXT, TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-15')",
+            "SELECT DATE_DIFF(CAST(CAST('weeks' AS VARCHAR) AS VARCHAR(MAX)), CAST('2024-01-01' AS TIMESTAMP), CAST('2024-01-15' AS TIMESTAMP))",
+        )
+        self.validate_identity(
+            "SELECT DATE_ADD('month'::VARCHAR::TEXT, 1, DATE '2024-01-01')",
+            "SELECT DATE_ADD(CAST(CAST('month' AS VARCHAR) AS VARCHAR(MAX)), 1, CAST('2024-01-01' AS DATE))",
+        )
+        self.validate_identity(
+            "SELECT DATE_ADD(CAST('month' AS VARCHAR(1)), 1, CAST('2024-01-01' AS TIMESTAMP))"
+        )
+        self.validate_identity(
+            "SELECT DATE_DIFF(COALESCE(t.unit, 'day'), t.start_date, t.end_date) FROM t"
+        )
+
     def test_identity(self):
         self.validate_identity("SELECT GETBIT(FROM_HEX('4d'), 2)")
         self.validate_identity("SELECT EXP(1)")
         self.validate_identity("ALTER TABLE table_name ALTER COLUMN bla TYPE VARCHAR")
+        self.validate_identity(
+            "ALTER TABLE t DROP b CASCADE", "ALTER TABLE t DROP COLUMN b CASCADE"
+        )
         self.validate_identity("SELECT CAST(value AS FLOAT(8))")
         self.validate_identity("1 div", "1 AS div")
         self.validate_identity("LISTAGG(DISTINCT foo, ', ')")
@@ -383,20 +524,14 @@ class TestRedshift(Validator):
         )
         self.validate_identity(
             'DATE_PART(year, "somecol")',
-            'EXTRACT(year FROM "somecol")',
+            """DATE_PART('year', "somecol")""",
         ).this.assert_is(exp.Var)
         self.validate_identity(
             "SELECT CONCAT('abc', 'def')",
             "SELECT 'abc' || 'def'",
         )
-        self.validate_identity(
-            "SELECT CONCAT_WS('DELIM', 'abc', 'def', 'ghi')",
-            "SELECT 'abc' || 'DELIM' || 'def' || 'DELIM' || 'ghi'",
-        )
-        self.validate_identity(
-            "SELECT TOP 1 x FROM y",
-            "SELECT x FROM y LIMIT 1",
-        )
+        for count in ("1", "%s", "%(n)s"):
+            self.validate_identity(f"SELECT TOP {count} x FROM y", f"SELECT x FROM y LIMIT {count}")
         self.validate_identity(
             "SELECT DATE_DIFF('month', CAST('2020-02-29 00:00:00' AS TIMESTAMP), CAST('2020-03-02 00:00:00' AS TIMESTAMP))",
             "SELECT DATEDIFF(MONTH, CAST('2020-02-29 00:00:00' AS TIMESTAMP), CAST('2020-03-02 00:00:00' AS TIMESTAMP))",
@@ -429,10 +564,17 @@ class TestRedshift(Validator):
             "SELECT COUNT(*) FROM event WHERE eventname LIKE '%Ring%' OR eventname LIKE '%Die%'"
         )
         self.validate_identity(
-            "CREATE TABLE SOUP (LIKE other_table) DISTKEY(soup1) SORTKEY(soup2) DISTSTYLE ALL"
-        )
-        self.validate_identity(
             "CREATE TABLE sales (salesid INTEGER NOT NULL) DISTKEY(listid) COMPOUND SORTKEY(listid, sellerid) DISTSTYLE AUTO"
+        )
+        self.validate_all(
+            "CREATE TABLE t (a INTEGER) DISTSTYLE KEY DISTKEY(a) SORTKEY(a)",
+            write={
+                "redshift": "CREATE TABLE t (a INTEGER) DISTSTYLE KEY DISTKEY(a) SORTKEY(a)",
+                "postgres": "CREATE TABLE t (a INT)",
+                "snowflake": "CREATE TABLE t (a INT)",
+                "databricks": "CREATE TABLE t (a INT)",
+                "tsql": "CREATE TABLE t (a INTEGER)",
+            },
         )
         self.validate_identity(
             "COPY customer FROM 's3://mybucket/customer' IAM_ROLE 'arn:aws:iam::0123456789012:role/MyRedshiftRole' REGION 'us-east-1' FORMAT orc",
@@ -476,6 +618,9 @@ ORDER BY
         self.validate_identity(
             "SELECT attr AS attr, JSON_TYPEOF(val) AS value_type FROM customer_orders_lineitem AS c, UNPIVOT c.c_orders AS val AT attr WHERE c_custkey = 9451"
         )
+        self.validate_identity(
+            "SELECT * FROM (SELECT 1 AS x UNION ALL SELECT 2) AS t PIVOT(SUM(x) FOR x IN (1))"
+        )
         self.validate_identity("SELECT JSON_PARSE('[]')")
 
         self.validate_identity("SELECT ARRAY(1, 2, 3)")
@@ -518,6 +663,9 @@ ORDER BY
         self.validate_identity("SELECT 1 AS EXCLUDE")
         self.validate_identity("SELECT * FROM (SELECT 1 AS EXCLUDE) AS t")
         self.validate_identity("SELECT 1 AS EXCLUDE, 2 AS foo")
+
+        self.validate_identity("WITH qualify AS (SELECT 1 AS x) SELECT * FROM qualify")
+        self.validate_identity("SELECT qualify FROM t")
 
     def test_values(self):
         # Test crazy-sized VALUES clause to UNION ALL conversion to ensure we don't get RecursionError
@@ -583,6 +731,33 @@ FROM (
                 "": "INSERT INTO t(a, b) SELECT a, b FROM (VALUES (1, 2), (3, 4)) AS t (a, b)",
             },
         )
+        self.validate_all(
+            "SELECT * FROM ((SELECT 1 UNION ALL SELECT 2 ORDER BY 1 LIMIT 1 OFFSET 1)) AS t(x)",
+            read={
+                "postgres": "SELECT * FROM ((VALUES (1), (2)) ORDER BY 1 LIMIT 1 OFFSET 1) AS t(x)",
+            },
+        )
+        self.validate_all(
+            """SELECT
+  *
+FROM (
+  (
+    SELECT
+      1
+    UNION ALL
+    SELECT
+      2
+    ORDER BY
+      1
+    LIMIT 1
+    OFFSET 1
+  )
+) AS t(x)""",
+            read={
+                "postgres": "SELECT * FROM ((VALUES (1), (2)) ORDER BY 1 LIMIT 1 OFFSET 1) AS t(x)",
+            },
+            pretty=True,
+        )
         self.validate_identity("CREATE TABLE table_backup BACKUP NO AS SELECT * FROM event")
         self.validate_identity("CREATE TABLE table_backup BACKUP YES AS SELECT * FROM event")
         self.validate_identity("CREATE TABLE table_backup (i INTEGER, b VARCHAR) BACKUP NO")
@@ -620,7 +795,6 @@ FROM (
         self.validate_identity("ALTER TABLE s.t ALTER SORTKEY (c)")
         self.validate_identity("ALTER TABLE t ALTER SORTKEY AUTO")
         self.validate_identity("ALTER TABLE t ALTER SORTKEY NONE")
-        self.validate_identity("ALTER TABLE t ALTER SORTKEY (c1, c2)")
         self.validate_identity("ALTER TABLE t ALTER SORTKEY (c1, c2)")
         self.validate_identity("ALTER TABLE t ALTER COMPOUND SORTKEY (c1, c2)")
         self.validate_identity("ALTER TABLE t ALTER DISTSTYLE ALL")
@@ -767,6 +941,14 @@ FROM (
 
         with self.assertRaises(ParseError):
             parse_one('1::"udt"', read="redshift")
+
+        # Redshift has the one-byte "char" type, so its quotes have to be preserved
+        self.validate_identity('CAST(65 AS "char")')
+        self.validate_identity('65::"char"', 'CAST(65 AS "char")')
+        self.validate_identity('CAST(x AS "CHAR")', "CAST(x AS CHAR)")
+        self.assertEqual(
+            self.parse_one('CAST(65 AS "char")').to.this, exp.DataType.Type.USERDEFINED
+        )
 
     def test_fetch_to_limit(self):
         self.validate_all(

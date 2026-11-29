@@ -6,8 +6,6 @@ from sqlglot.errors import OptimizeError
 from sqlglot._typing import E
 from sqlglot.helper import tsort
 
-JOIN_ATTRS = ("on", "side", "kind", "using", "method")
-
 
 def optimize_joins(expression: E) -> E:
     """
@@ -39,18 +37,23 @@ def optimize_joins(expression: E) -> E:
 
         for name, join in cross_joins:
             for dep in references.get(name, []):
+                # An ANTI join's ON clause is negated, i.e. NOT EXISTS(a AND b) is not
+                # equivalent to b AND NOT EXISTS(a), so its conjuncts can't be extracted
+                if dep.kind == "ANTI":
+                    continue
+
                 on = dep.args["on"]
 
-                if isinstance(on, exp.Connector):
+                # Only conjuncts can be extracted, i.e. `a OR b` is not `b AND (a OR TRUE)`
+                if isinstance(on, exp.And):
                     if len(other_table_names(dep)) < 2:
                         continue
 
-                    operator = type(on)
                     for predicate in on.flatten():
                         if name in exp.column_table_names(predicate):
                             predicate.replace(exp.true())
                             predicate = exp._combine(
-                                [join.args.get("on"), predicate], operator, copy=False
+                                [join.args.get("on"), predicate], exp.And, copy=False
                             )
                             join.on(predicate, append=False, copy=False)
 
@@ -90,11 +93,23 @@ def normalize(expression: E) -> E:
     Remove INNER and OUTER from joins as they are optional.
     """
     for join in expression.find_all(exp.Join):
-        if not any(join.args.get(k) for k in JOIN_ATTRS):
+        if (
+            join.kind in ("ASOF", "PASTE")
+            or join.method in ("ASOF", "POSITIONAL")
+            or join.args.get("nearest")
+        ):
+            continue
+
+        if not any(join.args.get(k) for k in exp.Join.QUALIFIERS):
             join.set("kind", "CROSS")
 
         if join.kind == "CROSS":
-            join.set("on", None)
+            # SQLite and MySQL allow CROSS JOIN predicates, which must keep filtering rows.
+            on = join.args.get("on")
+            if join.args.get("using") or (on and on != exp.true()):
+                join.set("kind", None)
+            else:
+                join.set("on", None)
         else:
             if join.kind in ("INNER", "OUTER"):
                 join.set("kind", None)
@@ -115,6 +130,10 @@ def _is_reorderable(joins: Iterable[exp.Join]) -> bool:
 
     Joins with a side (LEFT, RIGHT, FULL) cannot be reordered easily,
     the order affects which rows are included in the result.
+    PASTE and POSITIONAL joins pair rows by position, so reordering changes their pairings.
+    ASOF and ANY joins select a match based on all their predicates and input rows.
+    NEAREST joins select top-k matches, which depend on the input rows.
+    Unnamed join operands, such as parenthesized joins, cannot be tracked by name.
 
     Example:
         >>> from sqlglot import parse_one, exp
@@ -126,4 +145,11 @@ def _is_reorderable(joins: Iterable[exp.Join]) -> bool:
         >>> _is_reorderable(ast.find(exp.Select).args.get("joins", []))
         False
     """
-    return not any(join.side for join in joins)
+    return not any(
+        join.side
+        or join.kind in ("ASOF", "ANY", "PASTE")
+        or join.method in ("ASOF", "POSITIONAL")
+        or join.args.get("nearest")
+        or not join.alias_or_name
+        for join in joins
+    )

@@ -38,6 +38,13 @@ class TestJsonpath(unittest.TestCase):
                 with self.assertRaises(ParseError):
                     parse(selector)
 
+    def test_non_decimal_index_raises_parse_error(self):
+        # An exponent-form array index must raise ParseError, not ValueError.
+        for selector in ("$[2E]", "$[1e5]", "$[-2E]"):
+            with self.subTest(selector):
+                with self.assertRaises(ParseError):
+                    parse(selector)
+
     def test_identity(self):
         for selector, expected in (
             ("$.select", "$.select"),
@@ -46,6 +53,17 @@ class TestJsonpath(unittest.TestCase):
         ):
             with self.subTest(f"{selector} -> {expected}"):
                 self.assertEqual(parse(selector).sql(), f"'{expected}'")
+
+    def test_union_preserves_falsey_members(self):
+        for selector, expected in (
+            ("$[1,0]", exp.JSONPathUnion(expressions=[1, 0])),
+            ('$["a",""]', exp.JSONPathUnion(expressions=["a", ""])),
+            ('$["",1]', exp.JSONPathUnion(expressions=["", 1])),
+        ):
+            with self.subTest(selector):
+                self.assertEqual(parse(selector).expressions[-1], expected)
+
+        self.assertEqual(parse("$[0]").expressions[-1], exp.JSONPathSubscript(this=0))
 
     def test_cts_file(self):
         with open(os.path.join(FIXTURES_DIR, "jsonpath", "cts.json"), encoding="utf-8") as file:
@@ -134,8 +152,13 @@ class TestJsonpath(unittest.TestCase):
             """$[1:5:\r2]""": """$[1:5:2]""",
         }
 
+        seen = set()
         for test in tests:
             selector = test["selector"]
+            key = (selector, bool(test.get("invalid_selector")))
+            if key in seen:
+                continue
+            seen.add(key)
 
             with self.subTest(f"{selector.strip()} /* {test['name']} */"):
                 if test.get("invalid_selector"):
@@ -145,4 +168,5 @@ class TestJsonpath(unittest.TestCase):
                         pass
                 else:
                     path = parse(selector)
-                    self.assertEqual(path.sql(), f"'{overrides.get(selector, selector)}'")
+                    expected = overrides.get(selector, selector).replace("'", "''")
+                    self.assertEqual(path.sql(), f"'{expected}'")

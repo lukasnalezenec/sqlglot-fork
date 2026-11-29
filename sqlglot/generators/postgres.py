@@ -7,10 +7,12 @@ from sqlglot.dialects.dialect import (
     DATE_ADD_OR_SUB,
     JSON_EXTRACT_TYPE,
     any_value_to_max_sql,
+    arrow_json_extract_sql,
     array_append_sql,
     array_concat_sql,
     bool_xor_sql,
     count_if_to_sum,
+    date_delta_to_binary_sql,
     datestrtodate_sql,
     filter_array_using_unnest,
     generate_series_sql,
@@ -39,8 +41,10 @@ from sqlglot.dialects.dialect import (
     ts_or_ds_add_cast,
 )
 from sqlglot.generator import unsupported_args
-from sqlglot.helper import seq_get
+from sqlglot.helper import ensure_list, seq_get, to_int
 
+
+_REGEXP_FULL_MATCH_METACHARS = frozenset(r"\|*+?{}()[].^$%_")
 
 DATE_DIFF_FACTOR = {
     "MICROSECOND": " * 1000000",
@@ -51,38 +55,75 @@ DATE_DIFF_FACTOR = {
     "DAY": " / 86400",
 }
 
+DATE_DIFF_BOUNDARY_UNITS = {
+    "MICROSECOND",
+    "MILLISECOND",
+    "SECOND",
+    "MINUTE",
+    "HOUR",
+    "MONTH",
+    "QUARTER",
+    "YEAR",
+}
+
 
 def _date_add_sql(kind: str) -> t.Callable[[PostgresGenerator, DATE_ADD_OR_SUB], str]:
     def func(self: PostgresGenerator, expression: DATE_ADD_OR_SUB) -> str:
         if isinstance(expression, exp.TsOrDsAdd):
             expression = ts_or_ds_add_cast(expression)
 
-        this = self.sql(expression, "this")
+        this = expression.this
         unit = expression.args.get("unit")
 
         e = self._simplify_unless_literal(expression.expression)
+        interval: exp.Expr
         if isinstance(e, exp.Interval):
-            return f"{this} {kind} {self.sql(e)}"
-        elif isinstance(e, exp.Literal):
-            e.set("is_string", True)
-        elif e.is_number:
-            e = exp.Literal.string(e.to_py())
+            interval = e
+        elif e.is_number or e.is_string:
+            interval = exp.Interval(this=exp.Literal.string(e.to_py()), unit=unit)
         else:
             one = exp.Literal.number(1)
-            interval_times_value = exp.Interval(this=one, unit=unit) * e
-            return f"{this} {kind} {self.sql(interval_times_value)}"
+            interval = exp.Interval(this=one, unit=unit) * e
 
-        return f"{this} {kind} {self.sql(exp.Interval(this=e, unit=unit))}"
+        return date_delta_to_binary_sql(
+            self, expression, this + interval if kind == "+" else this - interval
+        )
 
     return func
 
 
+def _day_month_year_sql(self: PostgresGenerator, expression: exp.Day | exp.Month | exp.Year) -> str:
+    this = expression.this
+    value = this.this if isinstance(this, exp.TsOrDsToDate) else this
+
+    if value.is_type(*exp.DataType.INTEGER_TYPES) and (
+        default_date := this.args.get("default_date")
+    ):
+        this = exp.cast(default_date, exp.DType.DATE) + value
+
+    return self.sql(exp.Extract(this=exp.var(expression.sql_name()), expression=this))
+
+
 def _date_diff_sql(self: PostgresGenerator, expression: exp.DateDiff | exp.TsOrDsDiff) -> str:
-    unit = expression.text("unit").upper()
+    unit = expression.text("unit").upper() or "DAY"
+
+    # Dialects like MySQL count crossed day boundaries, which maps to DATE subtraction
+    if unit == "DAY" and expression.args.get("date_part_boundary"):
+        this = exp.cast(expression.this, exp.DType.DATE)
+        expr = exp.cast(expression.expression, exp.DType.DATE)
+        return self.sql(exp.paren(this - expr))
+
     factor = DATE_DIFF_FACTOR.get(unit)
 
     end = f"CAST({self.sql(expression, 'this')} AS TIMESTAMP)"
     start = f"CAST({self.sql(expression, 'expression')} AS TIMESTAMP)"
+
+    # The arithmetic below counts complete units between the operands, whereas dialects that set
+    # date_part_boundary count unit boundary crossings, so the operands are truncated down to the
+    # unit to make the two coincide. WEEK is left out: its start day differs across dialects
+    if expression.args.get("date_part_boundary") and unit in DATE_DIFF_BOUNDARY_UNITS:
+        end = self.func("DATE_TRUNC", exp.Literal.string(unit), end)
+        start = self.func("DATE_TRUNC", exp.Literal.string(unit), start)
 
     if factor is not None:
         return f"CAST(EXTRACT(epoch FROM {end} - {start}){factor} AS BIGINT)"
@@ -165,6 +206,17 @@ def _json_extract_sql(
     name: str, op: str
 ) -> t.Callable[[PostgresGenerator, JSON_EXTRACT_TYPE], str]:
     def _generate(self: PostgresGenerator, expression: JSON_EXTRACT_TYPE) -> str:
+        path = expression.expression
+        # Single non-literal segment: render as infix, not JSON_EXTRACT_PATH[_TEXT] (jsonb-unsafe).
+        if not isinstance(path, (exp.JSONPath, exp.Variadic)) and not ensure_list(
+            expression.args.get("expressions")
+        ):
+            return arrow_json_extract_sql(self, expression, op=op)
+
+        # JSON_EXTRACT_PATH requires a key, so use an empty variadic array for the root path
+        if len(path.expressions) == 1 and isinstance(path.expressions[0], exp.JSONPathRoot):
+            expression.set("expression", exp.Variadic(this=exp.Literal.string("{}")))
+
         if expression.args.get("only_json_types"):
             return json_extract_segments(name, quoted_index=False, op=op)(self, expression)
         return json_extract_segments(name)(self, expression)
@@ -222,11 +274,25 @@ def _round_sql(self: PostgresGenerator, expression: exp.Round) -> str:
     return self.func("ROUND", this, decimals)
 
 
+def _left_right_sql(self: PostgresGenerator, expression: exp.Left | exp.Right) -> str:
+    length = expression.expression
+
+    # Postgres drops characters from the other end for a negative length,
+    # so clamp it to 0 to return an empty string instead
+    if expression.args.get("negative_length_returns_empty"):
+        length = exp.If(this=length < 0, true=exp.Literal.number(0), false=length)
+
+    return self.func(expression.sql_name(), expression.this, length)
+
+
 class PostgresGenerator(generator.Generator):
-    SELECT_KINDS: tuple[str, ...] = ()
+    DAYOFWEEK_ZERO_BASED = True
+    SELECT_KINDS = ()
+    VARIANCE_NAME = "VAR_SAMP"
+    DATE_PART_WITH_EXPRESSION = "DATE_PART"
     TRY_SUPPORTED = False
-    SUPPORTS_UESCAPE = False
     SUPPORTS_DECODE_CASE = False
+    SUPPORTS_MULTI_ARG_CHR = False
 
     AFTER_HAVING_MODIFIER_TRANSFORMS = generator.AFTER_HAVING_MODIFIER_TRANSFORMS
 
@@ -269,6 +335,19 @@ class PostgresGenerator(generator.Generator):
 
         return sql
 
+    def arraysize_sql(self, expression: exp.ArraySize) -> str:
+        # ARRAY_LENGTH(arr, 1) returns NULL for an empty array, whereas CARDINALITY returns 0
+        if not expression.expression:
+            return self.func("CARDINALITY", expression.this)
+
+        return super().arraysize_sql(expression)
+
+    def star_sql(self, expression: exp.Star) -> str:
+        if self.STAR_EXCEPT == "EXCEPT" and expression.args.get("except_"):
+            self.unsupported("PostgreSQL does not support EXCEPT in the SELECT projection")
+
+        return super().star_sql(expression)
+
     TYPE_MAPPING = {
         **generator.Generator.TYPE_MAPPING,
         exp.DType.TINYINT: "SMALLINT",
@@ -286,7 +365,7 @@ class PostgresGenerator(generator.Generator):
         **{
             k: v
             for k, v in generator.Generator.TRANSFORMS.items()
-            if k != exp.CommentColumnConstraint
+            if k not in (exp.CommentColumnConstraint, exp.JSONObjectAgg)
         },
         exp.AnyValue: _versioned_anyvalue_sql,
         exp.ArrayConcat: array_concat_sql("ARRAY_CAT"),
@@ -298,14 +377,20 @@ class PostgresGenerator(generator.Generator):
         exp.BitwiseXor: lambda self, e: self.binary(e, "#"),
         exp.BitwiseXorAgg: rename_func("BIT_XOR"),
         exp.ColumnDef: transforms.preprocess([_auto_increment_to_serial, _serial_to_generated]),
+        exp.ConvertToCharset: lambda self, e: self.func(
+            "CONVERT", e.this, e.args.get("source"), e.args["dest"]
+        ),
         exp.CurrentDate: no_paren_current_date_sql,
-        exp.CurrentTimestamp: lambda *_: "CURRENT_TIMESTAMP",
         exp.CurrentUser: lambda *_: "CURRENT_USER",
         exp.CurrentVersion: rename_func("VERSION"),
         exp.DateAdd: _date_add_sql("+"),
         exp.DateDiff: _date_diff_sql,
+        exp.DateFromParts: rename_func("MAKE_DATE"),
         exp.DateStrToDate: datestrtodate_sql,
         exp.DateSub: _date_add_sql("-"),
+        exp.DatetimeAdd: _date_add_sql("+"),
+        exp.DatetimeSub: _date_add_sql("-"),
+        exp.Day: _day_month_year_sql,
         exp.Explode: rename_func("UNNEST"),
         exp.ExplodingGenerateSeries: rename_func("GENERATE_SERIES"),
         exp.GenerateSeries: generate_series_sql("GENERATE_SERIES"),
@@ -321,36 +406,37 @@ class PostgresGenerator(generator.Generator):
         ),
         exp.JSONExtract: _json_extract_sql("JSON_EXTRACT_PATH", "->"),
         exp.JSONExtractScalar: _json_extract_sql("JSON_EXTRACT_PATH_TEXT", "->>"),
-        exp.JSONBExtract: lambda self, e: self.binary(e, "#>"),
-        exp.JSONBExtractScalar: lambda self, e: self.binary(e, "#>>"),
-        exp.JSONBContains: lambda self, e: self.binary(e, "?"),
+        exp.JSONBExtract: lambda self, e: arrow_json_extract_sql(self, e, op="#>"),
+        exp.JSONBExtractScalar: lambda self, e: arrow_json_extract_sql(self, e, op="#>>"),
         exp.ParseJSON: lambda self, e: self.sql(exp.cast(e.this, exp.DType.JSON)),
         exp.JSONPathKey: json_path_key_only_name,
         exp.JSONPathRoot: lambda *_: "",
         exp.JSONPathSubscript: lambda self, e: self.json_path_part(e.this),
         exp.LastDay: no_last_day_sql,
+        exp.Left: _left_right_sql,
         exp.LogicalOr: rename_func("BOOL_OR"),
         exp.LogicalAnd: rename_func("BOOL_AND"),
         exp.Max: max_or_greatest,
         exp.MapFromEntries: no_map_from_entries_sql,
         exp.Min: min_or_least,
         exp.Merge: merge_without_target_sql,
+        exp.Month: _day_month_year_sql,
         exp.PartitionedByProperty: lambda self, e: f"PARTITION BY {self.sql(e, 'this')}",
         exp.PercentileCont: transforms.preprocess([transforms.add_within_group_for_percentiles]),
         exp.PercentileDisc: transforms.preprocess([transforms.add_within_group_for_percentiles]),
         exp.Pivot: no_pivot_sql,
         exp.Rand: rename_func("RANDOM"),
-        exp.RegexpLike: lambda self, e: self.binary(e, "~"),
         exp.RegexpILike: lambda self, e: self.binary(e, "~*"),
         exp.RegexpReplace: lambda self, e: self.func(
             "REGEXP_REPLACE",
             e.this,
             e.expression,
-            e.args.get("replacement"),
+            e.args.get("replacement") or exp.Literal.string(""),
             e.args.get("position"),
             e.args.get("occurrence"),
             regexp_replace_global_modifier(e),
         ),
+        exp.Right: _left_right_sql,
         exp.Round: _round_sql,
         exp.Select: transforms.preprocess(
             [
@@ -358,7 +444,9 @@ class PostgresGenerator(generator.Generator):
                 transforms.eliminate_qualify,
             ]
         ),
-        exp.SHA2: sha256_sql,
+        exp.SHA2: lambda self, e: self.func(
+            "ENCODE", sha256_sql(self, e), exp.Literal.string("hex")
+        ),
         exp.SHA2Digest: sha2_digest_sql,
         exp.StrPosition: lambda self, e: strposition_sql(self, e, func_name="POSITION"),
         exp.StrToDate: lambda self, e: self.func("TO_DATE", e.this, self.format_time(e)),
@@ -368,6 +456,8 @@ class PostgresGenerator(generator.Generator):
         exp.TimeFromParts: rename_func("MAKE_TIME"),
         exp.TimestampFromParts: rename_func("MAKE_TIMESTAMP"),
         exp.TimestampTrunc: timestamptrunc_sql(zone=True),
+        exp.TimestampAdd: _date_add_sql("+"),
+        exp.TimestampSub: _date_add_sql("-"),
         exp.TimeStrToTime: timestrtotime_sql,
         exp.TimeToStr: lambda self, e: self.func("TO_CHAR", e.this, self.format_time(e)),
         exp.ToChar: lambda self, e: (
@@ -381,22 +471,81 @@ class PostgresGenerator(generator.Generator):
         exp.Uuid: lambda *_: "GEN_RANDOM_UUID()",
         exp.TimeToUnix: lambda self, e: self.func("DATE_PART", exp.Literal.string("epoch"), e.this),
         exp.VariancePop: rename_func("VAR_POP"),
-        exp.Variance: rename_func("VAR_SAMP"),
         exp.Xor: bool_xor_sql,
+        exp.Year: _day_month_year_sql,
         exp.Unicode: rename_func("ASCII"),
         exp.UnixToTime: _unix_to_time_sql,
         exp.Levenshtein: _levenshtein_sql,
-        exp.JSONObjectAgg: rename_func("JSON_OBJECT_AGG"),
         exp.JSONBObjectAgg: rename_func("JSONB_OBJECT_AGG"),
         exp.CountIf: count_if_to_sum,
+        exp.FileFormatProperty: lambda self, e: f"USING {self.sql(e, 'this')}",
+        exp.TableSpaceProperty: lambda self, e: f"TABLESPACE {self.sql(e, 'this')}",
     }
 
     PROPERTIES_LOCATION = {
         **generator.Generator.PROPERTIES_LOCATION,
+        exp.FileFormatProperty: exp.Properties.Location.POST_SCHEMA,
+        exp.OnCommitProperty: exp.Properties.Location.POST_WITH,
         exp.PartitionedByProperty: exp.Properties.Location.POST_SCHEMA,
+        exp.TableSpaceProperty: exp.Properties.Location.POST_WITH,
         exp.TransientProperty: exp.Properties.Location.UNSUPPORTED,
         exp.VolatileProperty: exp.Properties.Location.UNSUPPORTED,
     }
+
+    def with_properties(self, properties: exp.Properties) -> str:
+        with_properties = []
+        post_with = []
+        for prop in properties.expressions:
+            if isinstance(prop, (exp.OnCommitProperty, exp.TableSpaceProperty)):
+                post_with.append(prop)
+            else:
+                with_properties.append(prop)
+
+        post_with.sort(key=lambda prop: isinstance(prop, exp.TableSpaceProperty))
+        sql = super().with_properties(exp.Properties(expressions=with_properties))
+        post_sql = self.expressions(sqls=post_with, sep=" ", indent=False)
+        return sql + self.seg(post_sql, sep=" " if sql else "") if post_sql else sql
+
+    def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
+        return self.sql(exp.Extract(this=exp.var("DOW"), expression=expression.this))
+
+    def extract_sql(self, expression: exp.Extract) -> str:
+        if not expression.args.get("date_part"):
+            return super().extract_sql(expression)
+
+        part = expression.this
+        name = self.DATE_PART_WITH_EXPRESSION
+        if isinstance(part, exp.Var):
+            name = "DATE_PART"
+            part = exp.Literal.string(part.name.lower())
+        return self.func(name, part, expression.expression)
+
+    def bytestring_sql(self, expression: exp.ByteString) -> str:
+        if not expression.args.get("is_bytes"):
+            return super().bytestring_sql(expression)
+
+        return self.func(
+            "DECODE",
+            exp.Literal.string(expression.this.encode("latin-1").hex()),
+            exp.Literal.string("hex"),
+        )
+
+    def jsonobjectagg_sql(self, expression: exp.JSONObjectAgg) -> str:
+        args = expression.expressions
+        pair = args[0] if len(args) == 1 else None
+        # Only the SQL/JSON spelling, JSON_OBJECTAGG, accepts these clauses.
+        if (
+            isinstance(pair, exp.FormatJson)
+            or expression.args.get("null_handling")
+            or expression.args.get("unique_keys") is not None
+            or expression.args.get("return_type")
+            or expression.args.get("encoding")
+        ):
+            return self._jsonobject_sql(expression)
+
+        if isinstance(pair, exp.JSONKeyValue):
+            args = [pair.this, pair.expression]
+        return self.func("JSON_OBJECT_AGG", *args)
 
     def schemacommentproperty_sql(self, expression: exp.SchemaCommentProperty) -> str:
         self.unsupported("Table comments are not supported in the CREATE statement")
@@ -447,6 +596,12 @@ class PostgresGenerator(generator.Generator):
 
                 return f"JSON_ARRAY_ELEMENTS({arg_as_json}){alias}"
 
+            # PostgreSQL before 16 requires an alias for subqueries in FROM.
+            if query := transforms.unnest_with_offset(expression, require_alias=True):
+                if isinstance(expression.parent, exp.Join):
+                    return self.sql(exp.Lateral(this=query))
+                return self.sql(query)
+
         return super().unnest_sql(expression)
 
     def bracket_sql(self, expression: exp.Bracket) -> str:
@@ -494,7 +649,11 @@ class PostgresGenerator(generator.Generator):
         this = expression.this
 
         # Postgres casts DIV() to decimal for transpilation but when roundtripping it's superfluous
-        if isinstance(this, exp.IntDiv) and expression.to == exp.DType.DECIMAL.into_expr():
+        if (
+            isinstance(this, exp.IntDiv)
+            and exp.IntDiv in self.TRANSFORMS
+            and expression.to == exp.DType.DECIMAL.into_expr()
+        ):
             return self.sql(this)
 
         return super().cast_sql(expression, safe_prefix=safe_prefix)
@@ -524,17 +683,66 @@ class PostgresGenerator(generator.Generator):
         self.unsupported("PostgreSQL does not support RESPECT NULLS.")
         return self.sql(expression.this)
 
+    @unsupported_args("options")
+    def regexpfullmatch_sql(self, expression: exp.RegexpFullMatch) -> str:
+        pattern = expression.expression.unnest()
+        if not pattern.is_string or not _REGEXP_FULL_MATCH_METACHARS.isdisjoint(pattern.name):
+            self.unsupported(
+                "Only plain literal REGEXP_FULL_MATCH patterns translate to SIMILAR TO"
+            )
+
+        predicate = exp.SimilarTo(this=expression.this, expression=expression.expression)
+        return self.sql(exp.paren(predicate, copy=False))
+
+    # PostgreSQL reads adjacent +~ and ~+ as single operator names.
+    def pos_sql(self, expression: exp.Pos) -> str:
+        operand = self.sql(expression, "this")
+        return f"+ {operand}" if operand.startswith("~") else f"+{operand}"
+
+    def bitwisenot_sql(self, expression: exp.BitwiseNot) -> str:
+        operand = self.sql(expression, "this")
+        return f"~ {operand}" if operand.startswith("+") else f"~{operand}"
+
+    def regexplike_sql(self, expression: exp.RegexpLike) -> str:
+        flag = expression.args.get("flag")
+        if not flag:
+            return self.binary(expression, "~")
+
+        # Postgres has no flags argument for ~, only the case-insensitive ~* operator. Of the
+        # case flags, the last one wins, e.g. 'ic' is case-sensitive and 'ci' is not
+        flags = flag.name if flag.is_string else ""
+        if not flag.is_string or set(flags) - {"i", "c"}:
+            self.unsupported("Only the case flags 'i' and 'c' are supported for ~ in Postgres")
+
+        return self.binary(expression, "~*" if flags.rfind("i") > flags.rfind("c") else "~")
+
     @unsupported_args("this")
     def currentschema_sql(self, expression: exp.CurrentSchema) -> str:
         return "CURRENT_SCHEMA"
+
+    def currenttime_sql(self, expression: exp.CurrentTime) -> str:
+        precision = expression.this
+        return self.func("CURRENT_TIME", precision) if precision else "CURRENT_TIME"
+
+    def currenttimestamp_sql(self, expression: exp.CurrentTimestamp) -> str:
+        # Other dialects can use this argument for a time zone instead of a precision.
+        precision = expression.this
+        if precision and precision.is_int:
+            return self.func("CURRENT_TIMESTAMP", precision)
+        return "CURRENT_TIMESTAMP"
 
     def interval_sql(self, expression: exp.Interval) -> str:
         unit = expression.text("unit").lower()
 
         this = expression.this
         if unit.startswith("quarter") and isinstance(this, exp.Literal):
-            this.replace(exp.Literal.string(int(this.to_py()) * 3))
-            expression.args["unit"].replace(exp.var("MONTH"))
+            # Postgres has no QUARTER unit and no exponents in interval strings
+            quarters = to_int(this.to_py())
+            if quarters is None:
+                self.unsupported("Postgres intervals need a whole number of quarters")
+            else:
+                this.replace(exp.Literal.string(quarters * 3))
+                expression.args["unit"].replace(exp.var("MONTH"))
 
         return super().interval_sql(expression)
 

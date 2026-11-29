@@ -4,22 +4,40 @@ from sqlglot.dialects import ClickHouse
 from sqlglot.expressions import convert
 from sqlglot.helper import logger as helper_logger
 from sqlglot.optimizer import traverse_scope
+from sqlglot.optimizer.annotate_types import annotate_types
+from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.qualify_columns import quote_identifiers
 from tests.dialects.test_dialect import Validator
-from sqlglot.errors import ErrorLevel
+from sqlglot.errors import ErrorLevel, ParseError, UnsupportedError
 
 
 class TestClickhouse(Validator):
     dialect = "clickhouse"
 
-    def test_clickhouse(self):
-        self.validate_identity(
-            "SELECT col.^nested, t.col2.^nested, t.col3.^nested.twice FROM t"
-        ).selects[0].assert_is(exp.NestedJSONSelect)
+    def test_xor_missing_arguments(self):
+        for sql in ("SELECT xor()", "SELECT xor(;)", "SELECT xor(,)", "SELECT xor(0, xor())"):
+            for error_level in (ErrorLevel.RAISE, ErrorLevel.IMMEDIATE):
+                with self.subTest(sql=sql, error_level=error_level), self.assertRaises(ParseError):
+                    self.parse_one(sql, error_level=error_level)
 
+    def test_nested_json_select(self):
+        query = self.validate_identity(
+            "SELECT col.^nested, t.col2.^nested, t.col3.^nested.twice FROM t"
+        )
+        nested = query.selects[0].assert_is(exp.NestedJSONSelect)
+        self.assertEqual(str(nested), "col.^nested")
+        with self.assertRaises(UnsupportedError):
+            nested.sql("postgres", unsupported_level=ErrorLevel.RAISE)
+
+    def test_clickhouse(self):
         self.validate_identity(
             "cast(notEmpty(report_task_id)?report_task_id:'-1' AS text)",
             "CAST(CASE WHEN notEmpty(report_task_id) THEN report_task_id ELSE '-1' END AS String)",
+        )
+
+        self.validate_identity(
+            r"SELECT $$a\$b$$",
+            r"SELECT 'a\\$b'",
         )
 
         expr = quote_identifiers(self.parse_one("{start_date:String}"), dialect="clickhouse")
@@ -63,6 +81,14 @@ class TestClickhouse(Validator):
         self.validate_identity("SELECT EXTRACT(YEAR FROM toDateTime('2023-02-01'))")
         self.validate_identity("extract(haystack, pattern)")
         self.validate_identity("SELECT * FROM x LIMIT 1 UNION ALL SELECT * FROM y")
+        self.validate_identity(
+            "SELECT 1 UNION ALL SELECT 2 INTERSECT SELECT 2 FORMAT JSON",
+            "SELECT 1 UNION ALL (SELECT 2 INTERSECT SELECT 2) FORMAT JSON",
+        )
+        self.validate_identity(
+            "SELECT 1 UNION ALL SELECT 1 INTERSECT SELECT 1 LIMIT 1 SETTINGS limit = 1",
+            "SELECT 1 UNION ALL (SELECT 1 INTERSECT SELECT 1 LIMIT 1) SETTINGS limit = 1",
+        )
         self.validate_identity("SELECT CAST(x AS Tuple(String, Array(Nullable(Float64))))")
         self.validate_identity("countIf(x, y)")
         self.validate_identity("x = y")
@@ -82,18 +108,31 @@ class TestClickhouse(Validator):
         self.validate_identity("SELECT xor(TRUE, FALSE)")
         self.validate_identity("CAST(['hello'], 'Array(Enum8(''hello'' = 1))')")
         self.validate_identity("SELECT x, COUNT() FROM y GROUP BY x WITH TOTALS")
+        self.validate_identity("SELECT x, COUNT() FROM y GROUP BY x WITH TOTALS LIMIT 1")
         self.validate_identity("SELECT INTERVAL t.days DAY")
         self.validate_identity("SELECT match('abc', '([a-z]+)')")
         self.validate_identity("dictGet(x, 'y')")
         self.validate_identity("WITH final AS (SELECT 1) SELECT * FROM final")
         self.validate_identity("SELECT * FROM x FINAL")
         self.validate_identity("SELECT * FROM x AS y FINAL")
+        self.validate_identity('SELECT event_id FROM "analytics"."events_view"(final = 1)')
+        self.validate_identity(
+            'SELECT event_id FROM "analytics"."uniqExactIf"(final = 1)',
+            'SELECT event_id FROM "analytics".uniqExactIf(final = 1)',
+        )
+        self.validate_identity(
+            'SELECT event_id FROM "analytics"."sum"(final = 1)',
+            'SELECT event_id FROM "analytics".sum(final = 1)',
+        )
         self.validate_identity("'a' IN mapKeys(map('a', 1, 'b', 2))")
         self.validate_identity("CAST((1, 2) AS Tuple(a Int8, b Int16))")
         self.validate_identity("SELECT * FROM foo LEFT ANY JOIN bla")
         self.validate_identity("SELECT * FROM foo LEFT ASOF JOIN bla")
         self.validate_identity("SELECT * FROM foo ASOF JOIN bla")
         self.validate_identity("SELECT * FROM foo ANY JOIN bla")
+        self.validate_identity("SELECT * FROM foo PASTE JOIN bla")
+        self.validate_identity("SELECT * FROM foo AS a PASTE JOIN bla AS b PASTE JOIN baz AS c")
+        self.validate_identity("SELECT paste(paste) FROM paste AS paste")
         self.validate_identity("SELECT * FROM foo GLOBAL ANY JOIN bla")
         self.validate_identity("SELECT * FROM foo GLOBAL LEFT ANY JOIN bla")
         self.validate_identity("SELECT quantile(0.5)(a)")
@@ -108,6 +147,85 @@ class TestClickhouse(Validator):
         self.validate_identity("SELECT exponentialTimeDecayedAvg(60)(a, b)")
         self.validate_identity("levenshteinDistance(col1, col2)", "editDistance(col1, col2)")
         self.validate_identity("jaroWinklerSimilarity('hello', 'world')")
+        self.validate_all(
+            "varPop(x)",
+            read={
+                "": "VAR_POP(x)",
+                "clickhouse": "varPop(x)",
+                "duckdb": "VAR_POP(x)",
+                "postgres": "VAR_POP(x)",
+            },
+        )
+        for ch_name, op in (("groupBitAnd", "AND"), ("groupBitOr", "OR"), ("groupBitXor", "XOR")):
+            self.validate_all(
+                f"{ch_name}(x)",
+                read={
+                    "": f"BITWISE_{op}_AGG(x)",
+                    "clickhouse": f"{ch_name}(x)",
+                    "duckdb": f"BIT_{op}(x)",
+                    "postgres": f"BIT_{op}(x)",
+                },
+                write={"duckdb": f"BIT_{op}(x)", "postgres": f"BIT_{op}(x)"},
+            )
+        self.validate_identity("SELECT groupBitAndIf(x, y) FROM t").selects[0].assert_is(
+            exp.CombinedAggFunc
+        )
+        window = self.validate_identity("SELECT groupBitAnd(x) OVER (PARTITION BY y) FROM t")
+        window.selects[0].assert_is(exp.Window).this.assert_is(exp.BitwiseAndAgg)
+        self.validate_all(
+            "toDayOfMonth(x)",
+            read={
+                "": "DAY_OF_MONTH(x)",
+                "snowflake": "DAYOFMONTH(x)",
+            },
+        )
+        self.validate_all(
+            "toDayOfYear(x)",
+            read={
+                "": "DAY_OF_YEAR(x)",
+                "snowflake": "DAYOFYEAR(x)",
+            },
+        )
+        self.validate_all(
+            "toDayOfWeek(x)",
+            read={
+                "": "DAYOFWEEK_ISO(x)",
+                "clickhouse": "DAYOFWEEK(x)",
+                "duckdb": "ISODOW(x)",
+                "snowflake": "DAYOFWEEKISO(x)",
+            },
+            write={"duckdb": "ISODOW(x)", "snowflake": "DAYOFWEEKISO(x)"},
+        )
+        self.validate_all(
+            "toISOWeek(x)",
+            read={
+                "": "WEEK_OF_YEAR(x)",
+                "presto": "WEEK(x)",
+                "snowflake": "WEEKISO(x)",
+            },
+            write={"duckdb": "WEEKOFYEAR(x)", "snowflake": "WEEKISO(x)"},
+        )
+        self.validate_all(
+            "toISOYear(x)",
+            read={
+                "": "YEAR_OF_WEEK_ISO(x)",
+                "snowflake": "YEAROFWEEKISO(x)",
+            },
+            write={"duckdb": "EXTRACT(ISOYEAR FROM x)", "snowflake": "YEAROFWEEKISO(x)"},
+        )
+        self.validate_all(
+            "toDayOfWeek(x, 2)",
+            read={"duckdb": "EXTRACT(DOW FROM x)", "clickhouse": "DAYOFWEEK(x, 2)"},
+        )
+        self.validate_all(
+            "toDayOfWeek(x, 3)",
+            read={"bigquery": "EXTRACT(DAYOFWEEK FROM x)", "clickhouse": "DAYOFWEEK(x, 3)"},
+        )
+        self.validate_identity("DAYOFWEEK(x, 0)", "toDayOfWeek(x, 0)")
+        self.validate_identity("DAYOFWEEK(x, 1, 'UTC')", "toDayOfWeek(x, 1, 'UTC')")
+        self.validate_transpile("DAYOFWEEK(x)", "ISODOW(x)", "duckdb")
+        self.validate_identity("toISOWeek(x, 'UTC')")
+        self.validate_identity("toISOYear(x, 'UTC')")
         self.validate_identity("SELECT * FROM foo WHERE x GLOBAL IN (SELECT * FROM bar)")
         self.validate_identity("SELECT * FROM foo WHERE x GLOBAL NOT IN (SELECT * FROM bar)")
         self.validate_identity("POSITION(haystack, needle)")
@@ -118,6 +236,7 @@ class TestClickhouse(Validator):
         self.validate_identity("CAST(x AS DECIMAL(38, 2))", "CAST(x AS Decimal(38, 2))")
         self.validate_identity("SELECT arrayJoin([1, 2, 3] AS src) AS dst, 'Hello', src")
         self.validate_identity("""SELECT JSONExtractString('{"x": {"y": 1}}', 'x', 'y')""")
+        self.validate_identity("""SELECT JSONExtractRaw('{"x": {"y": 1}}', 'x', 'y')""")
         self.validate_identity("SELECT * FROM table LIMIT 1 BY a, b")
         self.validate_identity("SELECT * FROM table LIMIT 2 OFFSET 1 BY a, b")
         self.validate_identity("TRUNCATE TABLE t1 ON CLUSTER test_cluster")
@@ -139,6 +258,41 @@ class TestClickhouse(Validator):
         self.validate_identity(
             "SELECT * FROM foo ORDER BY bar OFFSET 0 ROWS FETCH NEXT 10 ROWS WITH TIES"
         )
+        self.validate_all(
+            "SELECT 1 AS x LIMIT 1",
+            read={"postgres": "SELECT 1 AS x FETCH FIRST ROW ONLY"},
+        )
+        self.validate_all(
+            "SELECT 1 AS x LIMIT 2 OFFSET 1",
+            read={"postgres": "SELECT 1 AS x OFFSET 1 ROW FETCH FIRST 2 ROWS ONLY"},
+        )
+        self.validate_all(
+            "SELECT 1 AS x ORDER BY x NULLS FIRST FETCH FIRST 1 ROWS ONLY UNION ALL SELECT 2 AS x",
+            write={
+                "clickhouse": "SELECT 1 AS x ORDER BY x NULLS FIRST FETCH FIRST 1 ROWS ONLY UNION ALL SELECT 2 AS x",
+                "duckdb": "(SELECT 1 AS x ORDER BY x NULLS FIRST LIMIT 1) UNION ALL SELECT 2 AS x",
+                "postgres": "(SELECT 1 AS x ORDER BY x NULLS FIRST FETCH FIRST 1 ROWS ONLY) UNION ALL SELECT 2 AS x",
+                "sqlite": "SELECT * FROM (SELECT 1 AS x ORDER BY x LIMIT 1) UNION ALL SELECT 2 AS x",
+                "tsql": "SELECT * FROM (SELECT 1 AS x ORDER BY x OFFSET 0 ROWS FETCH FIRST 1 ROWS ONLY) AS _l_0 UNION ALL SELECT 2 AS x",
+            },
+        )
+        self.validate_all(
+            "SELECT 2 AS x UNION ALL SELECT 1 AS x ORDER BY x NULLS FIRST FETCH FIRST 1 ROWS ONLY",
+            write={
+                "clickhouse": "SELECT 2 AS x UNION ALL SELECT 1 AS x ORDER BY x NULLS FIRST FETCH FIRST 1 ROWS ONLY",
+                "duckdb": "SELECT 2 AS x UNION ALL (SELECT 1 AS x ORDER BY x NULLS FIRST LIMIT 1)",
+                "postgres": "SELECT 2 AS x UNION ALL (SELECT 1 AS x ORDER BY x NULLS FIRST FETCH FIRST 1 ROWS ONLY)",
+                "sqlite": "SELECT 2 AS x UNION ALL SELECT * FROM (SELECT 1 AS x ORDER BY x LIMIT 1)",
+                "tsql": "SELECT 2 AS x UNION ALL SELECT * FROM (SELECT 1 AS x ORDER BY x OFFSET 0 ROWS FETCH FIRST 1 ROWS ONLY) AS _l_0",
+            },
+        )
+
+        self.validate_all(
+            "SELECT 1 AS x ORDER BY x NULLS FIRST LIMIT 1 OFFSET 1 UNION ALL SELECT 2 AS x",
+            write={
+                "tsql": "SELECT * FROM (SELECT 1 AS x ORDER BY x OFFSET 1 ROWS FETCH FIRST 1 ROWS ONLY) AS _l_0 UNION ALL SELECT 2 AS x"
+            },
+        )
         self.validate_identity(
             "SELECT DATE_BIN(toDateTime('2023-01-01 14:45:00'), INTERVAL '1' MINUTE, toDateTime('2023-01-01 14:35:30'), 'UTC')",
         )
@@ -156,6 +310,15 @@ class TestClickhouse(Validator):
         )
         self.validate_identity(
             """SELECT JSONExtractString('{"a": "hello", "b": [-100, 200.0, 300]}', 'a')"""
+        )
+        self.validate_all(
+            "SELECT JSONExtractRaw(payload, 'amount'), JSONExtractString(payload, 'amount')",
+            read={
+                "postgres": "SELECT payload -> 'amount', payload ->> 'amount'",
+            },
+            write={
+                "postgres": "SELECT payload -> 'amount', payload ->> 'amount'",
+            },
         )
         self.validate_identity(
             "ATTACH DATABASE DEFAULT ENGINE = ORDINARY", check_command_warning=True
@@ -224,11 +387,11 @@ class TestClickhouse(Validator):
         )
         self.validate_identity(
             "SELECT and(1, 2)",
-            "SELECT 1 AND 2",
+            "SELECT (1 AND 2)",
         )
         self.validate_identity(
             "SELECT or(1, 2)",
-            "SELECT 1 OR 2",
+            "SELECT (1 OR 2)",
         )
         self.validate_identity(
             "SELECT generate_series FROM generate_series(0, 10) AS g",
@@ -294,18 +457,31 @@ class TestClickhouse(Validator):
             },
         )
         self.validate_all(
-            "SELECT lagInFrame(salary, 1, 0) OVER (ORDER BY hire_date) AS prev_sal FROM employees",
+            "SELECT lag(salary, 1, 0) OVER (ORDER BY hire_date) AS prev_sal FROM employees",
             read={
-                "clickhouse": "SELECT lagInFrame(salary, 1, 0) OVER (ORDER BY hire_date) AS prev_sal FROM employees",
                 "oracle": "SELECT LAG(salary, 1, 0) OVER (ORDER BY hire_date) AS prev_sal FROM employees",
+            },
+            write={
+                "duckdb": "SELECT LAG(salary, 1, 0) OVER (ORDER BY hire_date) AS prev_sal FROM employees",
             },
         )
         self.validate_all(
-            "SELECT leadInFrame(salary, 1, 0) OVER (ORDER BY hire_date) AS prev_sal FROM employees",
+            "SELECT lead(salary, 1, 0) OVER (ORDER BY hire_date) AS prev_sal FROM employees",
             read={
-                "clickhouse": "SELECT leadInFrame(salary, 1, 0) OVER (ORDER BY hire_date) AS prev_sal FROM employees",
                 "oracle": "SELECT LEAD(salary, 1, 0) OVER (ORDER BY hire_date) AS prev_sal FROM employees",
             },
+            write={
+                "duckdb": "SELECT LEAD(salary, 1, 0) OVER (ORDER BY hire_date) AS prev_sal FROM employees",
+            },
+        )
+
+        # lagInFrame / leadInFrame are relative to the window frame, not the partition, so
+        # they're not equivalent to LAG / LEAD and are preserved as-is
+        self.validate_identity(
+            "SELECT lagInFrame(salary, 1, 0) OVER (ORDER BY hire_date) AS prev_sal FROM employees"
+        )
+        self.validate_identity(
+            "SELECT leadInFrame(salary, 1, 0) OVER (ORDER BY hire_date) AS prev_sal FROM employees"
         )
         self.validate_all(
             "SELECT CAST(STR_TO_DATE('05 12 2000', '%d %m %Y') AS Nullable(DATE))",
@@ -346,6 +522,9 @@ class TestClickhouse(Validator):
                 "postgres": "SELECT UNNEST(ARRAY[1, 2, 3])",
             },
         )
+        self.validate_identity("SELECT 2 = ANY(SELECT 2)")
+        self.validate_identity("SELECT 2 <> ANY(SELECT 1)")
+        self.validate_identity("SELECT 2 = ANY(SELECT 1 UNION ALL SELECT 2)")
         self.validate_all(
             "has([1], x)",
             read={
@@ -409,13 +588,47 @@ class TestClickhouse(Validator):
             },
         )
         self.validate_all(
+            "SELECT countMatches(s, 'a')",
+            read={
+                "clickhouse": "SELECT countMatches(s, 'a')",
+                "snowflake": "SELECT REGEXP_COUNT(s, 'a')",
+            },
+            write={
+                "snowflake": "SELECT REGEXP_COUNT(s, 'a')",
+            },
+        )
+        self.validate_all(
+            "SELECT countMatches(substringUTF8(s, 3), CONCAT('(?is)', 'a.b'))",
+            read={
+                "snowflake": "SELECT REGEXP_COUNT(s, 'a.b', 3, 'cis')",
+            },
+        )
+        self.validate_all(
+            "SELECT countMatches(substringUTF8(s, 1), 'a')",
+            read={
+                "snowflake": "SELECT REGEXP_COUNT(s, 'a', 1, 'ic')",
+            },
+        )
+        self.validate_all(
             "SELECT '\\0'",
             read={
                 "mysql": "SELECT '\0'",
             },
             write={
                 "clickhouse": "SELECT '\\0'",
-                "mysql": "SELECT '\0'",
+                "mysql": "SELECT '\\0'",
+            },
+        )
+        self.validate_identity(r'SELECT "a\\"')
+        self.validate_identity(r'SELECT "a\\""b"')
+        self.validate_identity(r"SELECT `a\\b`", r'SELECT "a\\b"')
+        self.validate_all(
+            r'SELECT "a\\b"',
+            read={
+                "postgres": r'SELECT "a\b"',
+            },
+            write={
+                "postgres": r'SELECT "a\b"',
             },
         )
         self.validate_all(
@@ -581,10 +794,51 @@ class TestClickhouse(Validator):
             write={"clickhouse": "SELECT quantiles(0.5)(a)"},
         )
 
-        self.validate_identity("SELECT isNaN(x)")
+        self.validate_all(
+            "SELECT isNaN(x), arrayReverse(a)",
+            write={
+                "clickhouse": "SELECT isNaN(x), arrayReverse(a)",
+                "bigquery": "SELECT IS_NAN(x), ARRAY_REVERSE(a)",
+            },
+        )
         self.validate_all(
             "SELECT IS_NAN(x), ISNAN(x)",
             write={"clickhouse": "SELECT isNaN(x), isNaN(x)"},
+        )
+
+        self.validate_identity("SELECT isInfinite(x)")
+        self.validate_all(
+            "SELECT isInfinite(x)",
+            read={"bigquery": "SELECT IS_INF(x)", "duckdb": "SELECT ISINF(x)"},
+            write={"bigquery": "SELECT IS_INF(x)", "duckdb": "SELECT ISINF(x)"},
+        )
+
+        self.validate_all(
+            "SELECT POSITION(s, 'a') > 0",
+            read={
+                "snowflake": "SELECT CONTAINS(s, 'a')",
+                "duckdb": "SELECT CONTAINS(s, 'a')",
+            },
+        )
+        self.validate_all(
+            "SELECT POSITION(LOWER(s), LOWER('a')) > 0",
+            read={"bigquery": "SELECT CONTAINS_SUBSTR(s, 'a')"},
+        )
+        self.validate_all(
+            "SELECT (POSITION(s, 'a') > 0) = (POSITION(t, 'b') > 0) FROM x WHERE NOT POSITION(s, 'a') > 0 AND y",
+            read={
+                "snowflake": "SELECT CONTAINS(s, 'a') = CONTAINS(t, 'b') FROM x WHERE NOT CONTAINS(s, 'a') AND y"
+            },
+        )
+        self.validate_all(
+            "SELECT (POSITION(s, 'a') > 0) IN (0)",
+            read={"snowflake": "SELECT CONTAINS(s, 'a') IN (0)"},
+        )
+        self.assertEqual(
+            exp.Neg(
+                this=exp.Contains(this=exp.column("s"), expression=exp.Literal.string("a"))
+            ).sql("clickhouse"),
+            "-(POSITION(s, 'a') > 0)",
         )
 
         self.validate_identity("SELECT startsWith('a', 'b')")
@@ -628,6 +882,35 @@ class TestClickhouse(Validator):
                 "mysql": "SELECT DATE_FORMAT(NOW(), '%Y-%m-%d')",
             },
         )
+        self.validate_all(
+            "SELECT formatDateTime(x, '%H:%i %M %W')",
+            read={
+                "duckdb": "SELECT STRFTIME(x, '%H:%M %B %A')",
+                "mysql": "SELECT DATE_FORMAT(x, '%H:%i %M %W')",
+            },
+            write={
+                "duckdb": "SELECT STRFTIME(x, '%H:%M %B %A')",
+                "mysql": "SELECT DATE_FORMAT(x, '%H:%i %M %W')",
+            },
+        )
+
+        self.validate_identity("SELECT SHA1(x), SHA256(x), SHA512(x)")
+        self.validate_all(
+            "SELECT SHA1(x), SHA256(x), SHA512(x)",
+            read={
+                "presto": "SELECT SHA1(x), SHA256(x), SHA512(x)",
+                "trino": "SELECT SHA1(x), SHA256(x), SHA512(x)",
+                "tsql": "SELECT HASHBYTES('SHA1', x), HASHBYTES('SHA2_256', x), HASHBYTES('SHA2_512', x)",
+            },
+        )
+        self.validate_all(
+            "SELECT LOWER(HEX(SHA256(x))), LOWER(HEX(SHA1(x)))",
+            read={"duckdb": "SELECT SHA256(x), SHA1(x)"},
+        )
+        self.validate_all(
+            "SELECT SHA256(x)",
+            write={"duckdb": "SELECT UNHEX(SHA256(x))"},
+        )
 
         self.validate_identity("ALTER TABLE visits DROP PARTITION 201901")
         self.validate_identity("ALTER TABLE visits DROP PARTITION ALL")
@@ -647,14 +930,44 @@ class TestClickhouse(Validator):
         self.validate_identity("DELETE FROM tbl ON CLUSTER test_cluster WHERE date = '2019-01-01'")
         self.validate_identity("DELETE FROM tbl ON CLUSTER '{cluster}' WHERE date = '2019-01-01'")
 
+        # ClickHouse changes a column's type with ALTER COLUMN ... TYPE, not the
+        # ANSI ALTER COLUMN ... SET DATA TYPE. MODIFY COLUMN is accepted on read and
+        # canonicalized to ALTER COLUMN ... TYPE on write.
+        self.validate_all(
+            "ALTER TABLE t ALTER COLUMN c TYPE Nullable(Int64)",
+            read={
+                "clickhouse": "ALTER TABLE t ALTER COLUMN c TYPE Nullable(Int64)",
+                "postgres": "ALTER TABLE t ALTER COLUMN c TYPE BIGINT",
+            },
+        )
+        modify = self.validate_identity(
+            "ALTER TABLE t MODIFY COLUMN c Int64",
+            "ALTER TABLE t ALTER COLUMN c TYPE Int64",
+        ).assert_is(exp.Alter)
+        self.assertIsInstance(modify.args["actions"][0], exp.AlterColumn)
+        self.validate_identity(
+            "ALTER TABLE t MODIFY COLUMN IF EXISTS c Int64",
+            "ALTER TABLE t ALTER COLUMN IF EXISTS c TYPE Int64",
+        )
+        self.validate_identity("ALTER TABLE t ALTER COLUMN IF EXISTS c TYPE Int64")
+        self.validate_identity(
+            "ALTER TABLE t MODIFY COLUMN c REMOVE DEFAULT",
+            check_command_warning=True,
+        )
+
+        # Non-column MODIFY forms must not be routed to the ALTER COLUMN parser
+        modify_order = parse_one("ALTER TABLE t MODIFY ORDER BY (a, b)", read="clickhouse")
+        self.assertIsInstance(modify_order.args["actions"][0], exp.AlterModifySqlSecurity)
+        self.validate_identity(
+            "ALTER TABLE t MODIFY TTL d + INTERVAL 1 DAY",
+            "ALTER TABLE t MODIFY TTL d + INTERVAL '1' DAY",
+        )
+        self.validate_identity("ALTER TABLE t MODIFY COMMENT 'hi'")
+
         self.assertIsInstance(
             parse_one("Tuple(select Int64)", into=exp.DataType, read="clickhouse"), exp.DataType
         )
 
-        self.validate_identity(
-            "INSERT INTO t (col1, col2) VALUES ('abcd', 1234)",
-            "INSERT INTO t (col1, col2) VALUES (('abcd'), (1234))",
-        )
         self.validate_all(
             "INSERT INTO t (col1, col2) VALUES ('abcd', 1234)",
             write={
@@ -664,6 +977,19 @@ class TestClickhouse(Validator):
         )
         self.validate_identity("SELECT TRIM(TRAILING ')' FROM '(   Hello, world!   )')")
         self.validate_identity("SELECT TRIM(LEADING '(' FROM '(   Hello, world!   )')")
+        self.validate_all(
+            "SELECT trimLeft(s, 'xy'), trimRight(s, 'xy'), trimBoth(s, 'xy')",
+            write={
+                "clickhouse": "SELECT TRIM(LEADING 'xy' FROM s), TRIM(TRAILING 'xy' FROM s), TRIM(BOTH 'xy' FROM s)",
+                "duckdb": "SELECT LTRIM(s, 'xy'), RTRIM(s, 'xy'), TRIM(s, 'xy')",
+                "postgres": "SELECT TRIM(LEADING 'xy' FROM s), TRIM(TRAILING 'xy' FROM s), TRIM('xy' FROM s)",
+            },
+        )
+        self.validate_all(
+            "SELECT LTRIM(s), RTRIM(s), TRIM(s)",
+            read={"clickhouse": "SELECT trimLeft(s), trimRight(s), trimBoth(s)"},
+            write={"duckdb": "SELECT LTRIM(s), RTRIM(s), TRIM(s)"},
+        )
         self.validate_identity("current_timestamp").assert_is(exp.Column)
 
         self.validate_identity("SELECT * APPLY(sum) FROM columns_transformers")
@@ -716,9 +1042,9 @@ class TestClickhouse(Validator):
             "SELECT quantilesExactExclusive(0.25, 0.5, 0.75)(x) AS y FROM (SELECT number AS x FROM num)"
         )
 
-        self.validate_identity("SELECT or(0, 1, -2)", "SELECT 0 OR 1 OR -2")
-        self.validate_identity("SELECT and(1, 2, 3)", "SELECT 1 AND 2 AND 3")
-        self.validate_identity("SELECT or(and(3, 0), 5)", "SELECT (3 AND 0) OR 5")
+        self.validate_identity("SELECT or(0, 1, -2)", "SELECT (0 OR 1 OR -2)")
+        self.validate_identity("SELECT and(1, 2, 3)", "SELECT (1 AND 2 AND 3)")
+        self.validate_identity("SELECT or(and(3, 0), 5)", "SELECT ((3 AND 0) OR 5)")
 
         self.validate_identity("arrayCompact([1, 1, nan, nan, 2, 3, 3, 3])").assert_is(
             exp.ArrayCompact
@@ -736,6 +1062,148 @@ class TestClickhouse(Validator):
                         self.validate_identity(sql)
 
         self.validate_identity("SELECT []")
+
+    def test_time_format_escaped_percent(self):
+        self.validate_all(
+            "SELECT formatDateTime(x, '%%M %%B %%A %%i %%W %H:%i %M %W')",
+            read={
+                "duckdb": "SELECT STRFTIME(x, '%%M %%B %%A %%i %%W %H:%M %B %A')",
+            },
+            write={
+                "clickhouse": "SELECT formatDateTime(x, '%%M %%B %%A %%i %%W %H:%i %M %W')",
+                "duckdb": "SELECT STRFTIME(x, '%%M %%B %%A %%i %%W %H:%M %B %A')",
+            },
+        )
+        self.validate_all(
+            "SELECT parseDateTime('2024-03-04 %M %B %A', '%Y-%m-%d %%M %%B %%A')",
+            write={
+                "clickhouse": "SELECT parseDateTime('2024-03-04 %M %B %A', '%Y-%m-%d %%M %%B %%A')",
+                "duckdb": "SELECT STRPTIME('2024-03-04 %M %B %A', '%Y-%m-%d %%M %%B %%A')",
+            },
+        )
+
+    def test_json_extract(self):
+        for name in ("JSONExtractRaw", "JSONExtractString"):
+            for path in ("'1'", "'01'", "'0'", "'-1'", "1", "-1"):
+                with self.subTest(name=name, path=path):
+                    self.validate_identity(f"SELECT {name}(v, {path}) FROM data")
+
+        for sql in (
+            "SELECT v:a::STRING FROM data",
+            "SELECT (v:a)::STRING FROM data",
+            "SELECT GET_PATH(v, 'a')::STRING FROM data",
+        ):
+            with self.subTest(sql=sql):
+                self.validate_all(
+                    "SELECT JSONExtract(JSONExtractRaw(v, 'a'), 'Nullable(String)') FROM data",
+                    read={"snowflake": sql},
+                )
+
+        self.validate_all(
+            "SELECT CAST(JSONExtractRaw(v, 'a') AS Nullable(String)) FROM data",
+            read={"postgres": "SELECT CAST(v -> 'a' AS TEXT) FROM data"},
+        )
+        self.validate_all(
+            "SELECT JSONExtractRaw(v, 'a') FROM data",
+            read={"snowflake": "SELECT v:a FROM data"},
+        )
+
+    def test_json_extract_qualified_roundtrip(self):
+        for dialect, dtype, projections in (
+            (
+                "snowflake",
+                "VARIANT",
+                ("v:a::STRING", "(v:a)::STRING", "GET_PATH(v, 'a')::STRING", "v:a"),
+            ),
+            ("postgres", "JSON", ("v -> 'a'", "v ->> 'a'", "CAST(v -> 'a' AS TEXT)")),
+            (
+                "clickhouse",
+                "String",
+                tuple(
+                    f"{name}(v, {path})"
+                    for name in ("JSONExtractRaw", "JSONExtractString")
+                    for path in ("'1'", "'01'", "'0'", "'-1'", "1", "-1", "'a', 1, 'b'")
+                ),
+            ),
+        ):
+            schema = {"data": {"v": dtype}}
+            for projection in projections:
+                with self.subTest(dialect=dialect, projection=projection):
+                    expression = qualify(
+                        parse_one(f"SELECT {projection} AS result FROM data", read=dialect),
+                        dialect=dialect,
+                        schema=schema,
+                    )
+                    expected = expression.sql("clickhouse")
+                    annotate_types(expression, dialect=dialect, schema=schema)
+                    self.assertEqual(expression.sql("clickhouse"), expected)
+                    self.assertEqual(
+                        parse_one(expression.sql(dialect), read=dialect).sql("clickhouse"),
+                        expected,
+                    )
+
+                    target_schema = {"data": {"v": "String"}, "DATA": {"V": "String"}}
+                    for _ in range(2):
+                        expression = qualify(
+                            parse_one(expected, read="clickhouse"),
+                            dialect="clickhouse",
+                            schema=target_schema,
+                        )
+                        annotate_types(expression, dialect="clickhouse", schema=target_schema)
+                        self.assertEqual(expression.sql("clickhouse"), expected)
+
+    def test_natural_join(self):
+        for kind in (
+            "",
+            "INNER ",
+            "LEFT ",
+            "RIGHT ",
+            "FULL ",
+            "LEFT OUTER ",
+            "RIGHT OUTER ",
+            "FULL OUTER ",
+        ):
+            sql = f"SELECT * FROM (SELECT 1 AS id) AS a NATURAL {kind}JOIN (SELECT 1 AS id) AS b"
+            with self.subTest(sql=sql):
+                expression = self.validate_identity(sql)
+                self.assertEqual(expression.args["joins"][0].method, "NATURAL")
+                self.assertNotIn("global_", expression.args["joins"][0].args)
+                self.validate_all(sql, read={"postgres": sql}, write={"postgres": sql})
+
+    def test_global_join(self):
+        for kind in ("", "LEFT ", "INNER ", "LEFT ANY ", "FULL OUTER "):
+            for condition in (
+                "a.id = b.id",
+                "a.id = b.id AND b.id > 0",
+                "a.id = b.id AND b.id GLOBAL IN (SELECT 1)",
+                "a.id = b.id AND b.id GLOBAL NOT IN (SELECT 2)",
+            ):
+                sql = (
+                    f"SELECT * FROM t AS a JOIN s AS b ON {condition} "
+                    f"GLOBAL {kind}JOIN u AS c ON a.id = c.id"
+                )
+                with self.subTest(sql=sql):
+                    self.validate_identity(sql)
+
+        self.validate_identity(
+            "SELECT * FROM t AS a JOIN s AS b ON a.id = b.id "
+            "GLOBAL ANY LEFT JOIN u AS c ON a.id = c.id",
+            "SELECT * FROM t AS a JOIN s AS b ON a.id = b.id "
+            "GLOBAL LEFT ANY JOIN u AS c ON a.id = c.id",
+        )
+
+    def test_safe_div(self):
+        # ClickHouse never returns NULL on division by zero: `/` follows IEEE 754
+        # (`a / 0` yields inf/nan) and DECIMAL division raises, so the divisor must
+        # not be wrapped to emulate NULL-safe division when ClickHouse is the source.
+        self.validate_all(
+            "a / b",
+            write={
+                "clickhouse": "a / b",
+                "mysql": "a / b",
+                "postgres": "CAST(a AS DOUBLE PRECISION) / b",
+            },
+        )
 
     def test_clickhouse_values(self):
         ast = self.parse_one("SELECT * FROM VALUES (1, 2, 3)")
@@ -761,6 +1229,37 @@ class TestClickhouse(Validator):
         self.validate_identity(
             "INSERT INTO t (col1, col2) FORMAT Values('abcd', 1234)",
             "INSERT INTO t (col1, col2) VALUES (('abcd'), (1234))",
+        )
+
+        # Wrapping the values in tuples must be idempotent, otherwise re-parsing
+        # generated SQL keeps adding a layer of parentheses on every roundtrip
+        self.validate_identity("INSERT INTO t (col1, col2) VALUES (('abcd'), (1234))")
+        self.validate_identity("SELECT * FROM VALUES ((1), (2), (3))")
+
+        # A multi-row VALUES relation must be parenthesized, otherwise ClickHouse parses it as
+        # the values() table function with a single argument list
+        self.validate_identity(
+            "SELECT * FROM (VALUES (1, 'x'), (2, 'y')) AS t(a, b)",
+            "SELECT * FROM (VALUES ((1), ('x')), ((2), ('y'))) AS t(a, b)",
+        )
+        self.validate_identity("SELECT * FROM (VALUES ((1), ('x')), ((2), ('y'))) AS t(a, b)")
+        self.validate_identity(
+            "SELECT * FROM numbers(1) AS n CROSS JOIN (VALUES (1), (2)) "
+            "SETTINGS joined_subquery_requires_alias = 0",
+            "SELECT * FROM numbers(1) AS n CROSS JOIN (VALUES ((1)), ((2))) "
+            "SETTINGS joined_subquery_requires_alias = 0",
+        )
+        self.validate_identity(
+            "WITH t(a, b) AS (VALUES (1, 'x'), (2, 'y')) SELECT * FROM t",
+            "WITH t(a, b) AS (SELECT * FROM (VALUES ((1), ('x')), ((2), ('y'))) AS _values) SELECT * FROM t",
+        )
+        self.validate_all(
+            "WITH t(a, b) AS (SELECT * FROM (VALUES (1, 'x'), (2, 'y')) AS _values) SELECT * FROM t",
+            read={
+                "duckdb": "WITH t(a, b) AS (VALUES (1, 'x'), (2, 'y')) SELECT * FROM t",
+                "postgres": "WITH t(a, b) AS (VALUES (1, 'x'), (2, 'y')) SELECT * FROM t",
+                "trino": "WITH t(a, b) AS (VALUES (1, 'x'), (2, 'y')) SELECT * FROM t",
+            },
         )
 
         self.validate_all(
@@ -954,6 +1453,11 @@ ORDER BY (
         self.validate_identity(ctas_alias)
 
     def test_ddl(self):
+        self.validate_identity(
+            "CREATE TABLE t (`projection` Int8)",
+            'CREATE TABLE t ("projection" Int8)',
+        )
+
         db_table_expr = exp.Table(this=None, db=exp.to_identifier("foo"), catalog=None)
         create_with_cluster = exp.Create(
             this=db_table_expr,
@@ -1018,6 +1522,7 @@ ORDER BY (
             "CREATE TABLE a ENGINE=Memory AS SELECT 1 AS c COMMENT 'foo'",
             "CREATE TABLE a ENGINE=Memory AS (SELECT 1 AS c) COMMENT 'foo'",
         )
+        self.validate_identity("CREATE TABLE a ENGINE=Memory AS (SELECT 1 AS c) COMMENT 'foo'")
         self.validate_identity(
             'CREATE TABLE t1 ("x" UInt32, "y" Dynamic, "z" Dynamic(max_types = 10)) ENGINE=MergeTree ORDER BY x'
         )
@@ -1432,6 +1937,10 @@ LIFETIME(MIN 0 MAX 0)""",
         def extract_agg_func(query):
             return parse_one(query, read="clickhouse").selects[0].this
 
+        self.validate_identity(
+            "SELECT quantileExactInclusive(0.25)(number) AS x FROM numbers(5)"
+        ).selects[0].this.assert_is(exp.ParameterizedAgg)
+
         self.assertIsInstance(
             extract_agg_func("select quantileGK(100, 0.95) OVER (PARTITION BY id) FROM table"),
             exp.AnonymousAggFunc,
@@ -1707,6 +2216,16 @@ LIFETIME(MIN 0 MAX 0)""",
         self.validate_identity(
             "SELECT * FROM arrays_test ARRAY JOIN [1, 2, 3] AS arr_external1, ['a', 'b', 'c'] AS arr_external2, splitByString(',', 'asd,qwerty,zxc') AS arr_external3"
         )
+        self.validate_identity(
+            "CREATE MATERIALIZED VIEW mv TO dst AS SELECT x FROM t "
+            "ARRAY JOIN (JSONExtractKeysAndValuesRaw(s)).2 AS x"
+        ).assert_is(exp.Create)
+        self.validate_identity("SELECT x FROM t ARRAY JOIN JSONExtractKeysAndValuesRaw(s).2 AS x")
+        self.validate_identity("SELECT x, y FROM t LEFT ARRAY JOIN tup.2 AS x, arr[1] AS y")
+        self.validate_identity(
+            "SELECT x, y FROM t INNER ARRAY JOIN (identity(arr))[1] AS x, identity(tup).a AS y"
+        )
+        self.validate_identity("SELECT x FROM t ARRAY JOIN arr ARRAY JOIN arr AS x")
 
     def test_traverse_scope(self):
         sql = "SELECT * FROM t FINAL"
@@ -1768,6 +2287,15 @@ LIFETIME(MIN 0 MAX 0)""",
         self.validate_identity(
             "SELECT TRANSFORM(foo, [1, 2], ['first', 'second'], 'default') FROM table"
         )
+        self.validate_identity("arrayMap(x -> x + 1, arr)").assert_is(exp.Transform)
+        self.validate_identity("arrayFilter(x -> x > 0, arr)").assert_is(exp.ArrayFilter)
+        self.validate_identity(
+            "SELECT arrayMap((a, b) -> a * b, [1, 2, 3], [10, 20, 30]) AS products"
+        ).expressions[0].this.assert_is(exp.Anonymous)
+        self.validate_identity("arrayMap((x, y, z) -> x + y + z, [1, 2], [3, 4], [5, 6])")
+        self.validate_identity("arrayFilter((x, y) -> y, [1, 2, 3], [1, 0, 1])").assert_is(
+            exp.Anonymous
+        )
 
     def test_array_offset(self):
         with self.assertLogs(helper_logger) as cm:
@@ -1820,11 +2348,45 @@ LIFETIME(MIN 0 MAX 0)""",
             },
         )
 
+        # camelCase dateTrunc is emitted by this dialect, so it must parse back
+        self.validate_all(
+            "dateTrunc('MONTH', x)",
+            read={
+                "clickhouse": "dateTrunc('MONTH', x)",
+            },
+            write={
+                "clickhouse": "dateTrunc('MONTH', x)",
+                "databricks": "TRUNC(x, 'MONTH')",
+                "duckdb": "DATE_TRUNC('MONTH', x)",
+                "presto": "DATE_TRUNC('MONTH', x)",
+                "spark": "TRUNC(x, 'MONTH')",
+            },
+        )
+
         self.validate_all(
             "date_trunc('WEEK', today())",
             write={
                 "clickhouse, version=23.8": "dateTrunc('week', today())",
                 "clickhouse, version=24.1": "dateTrunc('WEEK', today())",
+            },
+        )
+
+    def test_array_sort(self):
+        self.validate_identity("SELECT arraySort(y -> -y, x), arrayReverseSort(y -> -y, x)")
+
+    def test_array_remove(self):
+        self.validate_all(
+            "arrayFilter(_u -> NOT has([NULL], _u), [[1], [2]])",
+            read={"starrocks": "ARRAY_REMOVE([[1], [2]], NULL)"},
+        )
+
+    def test_logical_and_or(self):
+        self.validate_all(
+            "SELECT minOrNull(x <> 0), maxOrNull(x <> 0) FROM t",
+            read={
+                "duckdb": "SELECT BOOL_AND(x), BOOL_OR(x) FROM t",
+                "postgres": "SELECT BOOL_AND(x), BOOL_OR(x) FROM t",
+                "snowflake": "SELECT BOOLAND_AGG(x), BOOLOR_AGG(x) FROM t",
             },
         )
 
@@ -1862,9 +2424,16 @@ LIFETIME(MIN 0 MAX 0)""",
         )
         self.validate_identity("SELECT * FROM file('path', Parquet) WHERE x > 1")
         self.validate_identity("SELECT * FROM file('path', Parquet)")
+        self.validate_identity("SELECT x FROM view(SELECT 1 AS x)")
+        self.validate_identity(
+            "SELECT country, sum(installs) AS installs FROM cluster('default', view(SELECT 'US' AS country, count() AS installs FROM numbers(1) GROUP BY country)) GROUP BY country"
+        )
 
     def test_sql_security(self):
         stmts = [
+            "CREATE VIEW v (a Int32) DEFINER=default SQL SECURITY DEFINER AS SELECT 1 AS a",
+            "CREATE VIEW v DEFINER=alice SQL SECURITY DEFINER AS SELECT 1",
+            'CREATE VIEW v DEFINER="Alice-Smith" SQL SECURITY DEFINER AS SELECT 1',
             "CREATE VIEW v DEFINER='alice' SQL SECURITY DEFINER AS SELECT 1",
             "CREATE VIEW v SQL SECURITY DEFINER DEFINER='alice' AS SELECT 1",
             "CREATE VIEW v SQL SECURITY DEFINER DEFINER=CURRENT_USER AS SELECT 1",
@@ -1878,4 +2447,40 @@ LIFETIME(MIN 0 MAX 0)""",
         ]
         for stmt in stmts:
             with self.subTest(stmt):
-                self.validate_identity(stmt)
+                self.assertIsInstance(self.validate_identity(stmt), (exp.Create, exp.Alter))
+
+    def test_refreshable_materialized_view(self):
+        statements = [
+            "CREATE MATERIALIZED VIEW v REFRESH EVERY 30 SECOND AS SELECT 1",
+            "CREATE MATERIALIZED VIEW v REFRESH AFTER 5 MINUTE AS SELECT 1",
+            "CREATE MATERIALIZED VIEW v REFRESH DEPENDS ON db.x, db.y APPEND TO db.t AS SELECT 1",
+            "CREATE MATERIALIZED VIEW v ON CLUSTER '{cluster}' REFRESH EVERY 1 MONTH OFFSET 5 DAY 2 HOUR RANDOMIZE FOR 1 HOUR DEPENDS ON db.x, db.y SETTINGS refresh_retries = 5 APPEND TO db.t AS SELECT 1",
+            "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 HOUR (id UInt64) AS SELECT 1 AS id",
+            "CREATE MATERIALIZED VIEW v REFRESH DEPENDS ON dep (id UInt64) AS SELECT 1",
+        ]
+
+        for statement in statements:
+            with self.subTest(statement):
+                self.validate_identity(statement).assert_is(exp.Create)
+
+        self.validate_identity("CREATE MATERIALIZED VIEW v TO db.t AS SELECT 1").assert_is(
+            exp.Create
+        )
+        self.validate_identity(
+            "CREATE MATERIALIZED VIEW v REFRESH AS SELECT 1", check_command_warning=True
+        ).assert_is(exp.Command)
+
+    def test_number_like_identifiers(self):
+        # ClickHouse identifiers may start with a digit, so a token that begins with one
+        # stays a single identifier even when it looks like a number with a separator
+        self.validate_identity(
+            "SELECT 1e_5foo FROM (SELECT 7 AS `1e_5foo`)",
+            'SELECT 1e_5foo FROM (SELECT 7 AS "1e_5foo")',
+        )
+        self.validate_identity(
+            "SELECT 1__2, 1_, 1e_5 FROM (SELECT 7 AS `1__2`, 8 AS `1_`, 9 AS `1e_5`)",
+            'SELECT 1__2, 1_, 1e_5 FROM (SELECT 7 AS "1__2", 8 AS "1_", 9 AS "1e_5")',
+        )
+
+        # Digit separators still apply to actual numbers
+        self.validate_identity("SELECT 1_000", "SELECT 1000")

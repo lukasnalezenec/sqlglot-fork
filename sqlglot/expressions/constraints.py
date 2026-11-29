@@ -41,6 +41,10 @@ class ZeroFillColumnConstraint(ColumnConstraint):
     arg_types = {}
 
 
+class BinaryColumnConstraint(ColumnConstraint):
+    arg_types = {}
+
+
 class PeriodForSystemTimeConstraint(Expression, ColumnConstraintKind):
     arg_types = {"this": True, "expression": True}
 
@@ -149,7 +153,7 @@ class MaskingPolicyColumnConstraint(Expression, ColumnConstraintKind):
 
 
 class NotNullColumnConstraint(Expression, ColumnConstraintKind):
-    arg_types = {"allow_null": False}
+    arg_types = {"allow_null": False, "on_conflict": False}
 
 
 class OnUpdateColumnConstraint(Expression, ColumnConstraintKind):
@@ -157,7 +161,7 @@ class OnUpdateColumnConstraint(Expression, ColumnConstraintKind):
 
 
 class PrimaryKeyColumnConstraint(Expression, ColumnConstraintKind):
-    arg_types = {"desc": False, "options": False}
+    arg_types = {"desc": False, "options": False, "include": False, "on_conflict": False}
 
 
 class TitleColumnConstraint(Expression, ColumnConstraintKind):
@@ -171,6 +175,7 @@ class UniqueColumnConstraint(Expression, ColumnConstraintKind):
         "on_conflict": False,
         "nulls": False,
         "options": False,
+        "include": False,
     }
 
 
@@ -204,6 +209,7 @@ class Constraint(Expression):
 
 class ForeignKey(Expression):
     arg_types = {
+        "this": False,
         "expressions": False,
         "reference": False,
         "delete": False,
@@ -218,6 +224,11 @@ class ColumnPrefix(Expression):
 
 class PrimaryKey(Expression):
     arg_types = {"this": False, "expressions": True, "options": False, "include": False}
+
+
+# https://docs.databricks.com/aws/en/sql/language-manual/sql-ref-syntax-ddl-create-table-constraint
+class TimeseriesKey(Expression):
+    pass
 
 
 class IndexParameters(Expression):

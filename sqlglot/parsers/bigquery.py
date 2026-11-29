@@ -8,6 +8,7 @@ from sqlglot.dialects.dialect import (
     binary_from_function,
     build_date_delta_with_interval,
     build_formatted_time,
+    regexp_capture_group_count,
 )
 from sqlglot.helper import seq_get, split_num_words
 from sqlglot.tokens import TokenType
@@ -28,19 +29,29 @@ def _build_date(args: list) -> exp.Date | exp.DateFromParts:
     return expr_type.from_arg_list(args)
 
 
-def build_date_diff(args: list) -> exp.Expr:
-    expr = exp.DateDiff(
-        this=seq_get(args, 0),
-        expression=seq_get(args, 1),
-        unit=seq_get(args, 2),
-        date_part_boundary=True,
-    )
-
+def _normalize_bare_week(expr: E) -> E:
+    # In BigQuery, a bare WEEK date part is equivalent to WEEK(SUNDAY)
     unit = expr.args.get("unit")
-    if isinstance(unit, exp.Var) and unit.name.upper() == "WEEK":
+    if isinstance(unit, (exp.Literal, exp.Var)) and unit.name.upper() == "WEEK":
         expr.set("unit", exp.WeekStart(this=exp.var("SUNDAY")))
 
     return expr
+
+
+def build_date_diff(
+    expr_type: type[exp.DateDiff | exp.DatetimeDiff],
+) -> t.Callable[[list], exp.Expr]:
+    def _builder(args: list) -> exp.Expr:
+        return _normalize_bare_week(
+            expr_type(
+                this=seq_get(args, 0),
+                expression=seq_get(args, 1),
+                unit=seq_get(args, 2),
+                date_part_boundary=True,
+            )
+        )
+
+    return _builder
 
 
 def _build_datetime(args: list) -> exp.Func:
@@ -92,9 +103,16 @@ def _build_levenshtein(args: list) -> exp.Levenshtein:
     )
 
 
+def _build_parse_date(args: list, dialect: Dialect) -> exp.StrToDate:
+    this = build_formatted_time(exp.StrToDate)([seq_get(args, 1), seq_get(args, 0)], dialect)
+    this.set("default_year", exp.Literal.number(1970))
+    return this
+
+
 def _build_parse_timestamp(args: list, dialect: Dialect) -> exp.StrToTime:
     this = build_formatted_time(exp.StrToTime)([seq_get(args, 1), seq_get(args, 0)], dialect)
     this.set("zone", seq_get(args, 2))
+    this.set("default_year", exp.Literal.number(1970))
     return this
 
 
@@ -106,19 +124,20 @@ def _build_parse_datetime(args: list, dialect: Dialect) -> exp.ParseDatetime:
 
 def _build_regexp_extract(expr_type: type[E], default_group: exp.Expr | None = None) -> t.Callable:
     def _builder(args: list, dialect: Dialect) -> E:
-        try:
-            group = re.compile(args[1].name).groups == 1
-        except re.error:
-            group = False
-
         return expr_type(
             this=seq_get(args, 0),
             expression=seq_get(args, 1),
             position=seq_get(args, 2),
             occurrence=seq_get(args, 3),
-            group=exp.Literal.number(1) if group else default_group,
+            group=exp.Literal.number(1)
+            if regexp_capture_group_count(seq_get(args, 1)) == 1
+            else default_group,
             **(
-                {"null_if_pos_overflow": dialect.REGEXP_EXTRACT_POSITION_OVERFLOW_RETURNS_NULL}
+                {
+                    "null_if_pos_overflow": dialect.REGEXP_EXTRACT_POSITION_OVERFLOW_RETURNS_NULL,
+                    "null_if_no_match": dialect.REGEXP_EXTRACT_NO_MATCH_RETURNS_NULL,
+                    "empty_if_group_missing": dialect.REGEXP_EXTRACT_MISSING_GROUP_RETURNS_EMPTY,
+                }
                 if expr_type is exp.RegexpExtract
                 else {}
             ),
@@ -170,10 +189,14 @@ MAKE_INTERVAL_KWARGS = ["year", "month", "day", "hour", "minute", "second"]
 
 
 class BigQueryParser(parser.Parser):
+    EXTRACT_FUNCTIONS = {"DAYOFWEEK": exp.DayOfWeek.from_arg_list}
+
     PREFIXED_PIVOT_COLUMNS: t.ClassVar = True
     LOG_DEFAULTS_TO_LN: t.ClassVar = True
     SUPPORTS_IMPLICIT_UNNEST: t.ClassVar = True
     JOINS_HAVE_EQUAL_PRECEDENCE: t.ClassVar = True
+    ADJACENT_STRINGS_CANNOT_BE_CONNECTED: t.ClassVar = True
+    SUPPORTS_DIGIT_PREFIXED_FIELD_NAMES: t.ClassVar = True
 
     # BigQuery does not allow ASC/DESC to be used as an identifier, allows GRANT as an identifier
     ID_VAR_TOKENS: t.ClassVar = {
@@ -184,7 +207,7 @@ class BigQueryParser(parser.Parser):
     ALIAS_TOKENS: t.ClassVar = {
         *parser.Parser.ALIAS_TOKENS,
         TokenType.GRANT,
-    } - {TokenType.ASC, TokenType.DESC}
+    } - {TokenType.ASC, TokenType.DESC, *parser.Parser.JOIN_SIDES}
 
     TABLE_ALIAS_TOKENS: t.ClassVar = {
         *parser.Parser.TABLE_ALIAS_TOKENS,
@@ -214,16 +237,20 @@ class BigQueryParser(parser.Parser):
         "CONTAINS_SUBSTR": _build_contains_substring,
         "DATE": _build_date,
         "DATE_ADD": build_date_delta_with_interval(exp.DateAdd),
-        "DATE_DIFF": build_date_diff,
+        "DATE_DIFF": build_date_diff(exp.DateDiff),
         "DATE_SUB": build_date_delta_with_interval(exp.DateSub),
-        "DATE_TRUNC": lambda args: exp.DateTrunc(
-            unit=seq_get(args, 1),
-            this=seq_get(args, 0),
-            zone=seq_get(args, 2),
+        "DATE_TRUNC": lambda args: _normalize_bare_week(
+            exp.DateTrunc(
+                unit=seq_get(args, 1),
+                this=seq_get(args, 0),
+                zone=seq_get(args, 2),
+            )
         ),
         "DATETIME": _build_datetime,
         "DATETIME_ADD": build_date_delta_with_interval(exp.DatetimeAdd),
+        "DATETIME_DIFF": build_date_diff(exp.DatetimeDiff),
         "DATETIME_SUB": build_date_delta_with_interval(exp.DatetimeSub),
+        "DATETIME_TRUNC": lambda args: _normalize_bare_week(exp.DatetimeTrunc.from_arg_list(args)),
         "DIV": binary_from_function(exp.IntDiv),
         "EDIT_DISTANCE": _build_levenshtein,
         "EMBED": exp.AIEmbed.from_arg_list,
@@ -239,6 +266,7 @@ class BigQueryParser(parser.Parser):
         "JSON_STRIP_NULLS": _build_json_strip_nulls,
         "JSON_VALUE": _build_extract_json_with_default_path(exp.JSONExtractScalar),
         "JSON_VALUE_ARRAY": _build_extract_json_with_default_path(exp.JSONValueArray),
+        "LAST_DAY": lambda args: _normalize_bare_week(exp.LastDay.from_arg_list(args)),
         "LENGTH": lambda args: exp.Length(this=seq_get(args, 0), binary=True),
         "MD5": exp.MD5Digest.from_arg_list,
         "SHA1": exp.SHA1Digest.from_arg_list,
@@ -247,9 +275,7 @@ class BigQueryParser(parser.Parser):
         ),
         "OCTET_LENGTH": exp.ByteLength.from_arg_list,
         "TO_HEX": _build_to_hex,
-        "PARSE_DATE": lambda args, dialect: build_formatted_time(exp.StrToDate)(
-            [seq_get(args, 1), seq_get(args, 0)], dialect
-        ),
+        "PARSE_DATE": _build_parse_date,
         "PARSE_TIME": lambda args, dialect: build_formatted_time(exp.ParseTime)(
             [seq_get(args, 1), seq_get(args, 0)], dialect
         ),
@@ -264,7 +290,9 @@ class BigQueryParser(parser.Parser):
         "SHA256": lambda args: exp.SHA2Digest(
             this=seq_get(args, 0), length=exp.Literal.number(256)
         ),
-        "SHA512": lambda args: exp.SHA2(this=seq_get(args, 0), length=exp.Literal.number(512)),
+        "SHA512": lambda args: exp.SHA2Digest(
+            this=seq_get(args, 0), length=exp.Literal.number(512)
+        ),
         "SIMILARITY": exp.AISimilarity.from_arg_list,
         "SPLIT": lambda args: exp.Split(
             # https://cloud.google.com/bigquery/docs/reference/standard-sql/string_functions#split
@@ -277,6 +305,14 @@ class BigQueryParser(parser.Parser):
         "TIME_SUB": build_date_delta_with_interval(exp.TimeSub),
         "TIMESTAMP": _build_timestamp,
         "TIMESTAMP_ADD": build_date_delta_with_interval(exp.TimestampAdd),
+        "TIMESTAMP_DIFF": lambda args: _normalize_bare_week(
+            exp.TimestampDiff(
+                this=seq_get(args, 0),
+                expression=seq_get(args, 1),
+                unit=seq_get(args, 2),
+                boundary_for_date=True,
+            )
+        ),
         "TIMESTAMP_SUB": build_date_delta_with_interval(exp.TimestampSub),
         "TIMESTAMP_MICROS": lambda args: exp.UnixToTime(
             this=seq_get(args, 0), scale=exp.UnixToTime.MICROS
@@ -285,6 +321,9 @@ class BigQueryParser(parser.Parser):
             this=seq_get(args, 0), scale=exp.UnixToTime.MILLIS
         ),
         "TIMESTAMP_SECONDS": lambda args: exp.UnixToTime(this=seq_get(args, 0)),
+        "TIMESTAMP_TRUNC": lambda args: _normalize_bare_week(
+            exp.TimestampTrunc.from_arg_list(args)
+        ),
         "TO_JSON": lambda args: exp.JSONFormat(
             this=seq_get(args, 0), options=seq_get(args, 1), to_json=True
         ),
@@ -331,9 +370,6 @@ class BigQueryParser(parser.Parser):
 
     PROPERTY_PARSERS: t.ClassVar = {
         **parser.Parser.PROPERTY_PARSERS,
-        "NOT DETERMINISTIC": lambda self: self.expression(
-            exp.StabilityProperty(this=exp.Literal.string("VOLATILE"))
-        ),
         "OPTIONS": lambda self: self._parse_with_property(),
     }
 
@@ -358,7 +394,6 @@ class BigQueryParser(parser.Parser):
         TokenType.END: lambda self: self._parse_as_command(self._prev),
         TokenType.FOR: lambda self: self._parse_for_in(),
         TokenType.EXPORT: lambda self: self._parse_export_data(),
-        TokenType.DECLARE: lambda self: self._parse_declare(),
     }
 
     BRACKET_OFFSETS: t.ClassVar = {
@@ -367,6 +402,19 @@ class BigQueryParser(parser.Parser):
         "SAFE_OFFSET": (0, True),
         "SAFE_ORDINAL": (1, True),
     }
+
+    def _pivot_column_value_name(self, field: exp.Expr, has_prefix: bool) -> str:
+        value = field.unnest()
+        if type(value) is exp.Cast and value.is_type(exp.DType.DATE) and value.this.is_string:
+            # Add leading 0s to month and day in YYYY-M-D date strings
+            if match := re.fullmatch(r"([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})", value.name):
+                year, month, day = (int(part) for part in match.groups())
+                name = f"{year}_{month:02}_{day:02}"
+            else:
+                name = value.name.replace("-", "_")
+            return name if has_prefix else f"_{name}"
+
+        return super()._pivot_column_value_name(field, has_prefix)
 
     def _parse_for_in(self) -> exp.ForIn | exp.Command:
         index = self._index
@@ -492,6 +540,7 @@ class BigQueryParser(parser.Parser):
             table.set("this", new_this)
             table.set("db", seq_get(table_parts, -3))
             table.set("catalog", seq_get(table_parts, -4))
+            table.meta["quoted_table"] = True
 
         return table
 
@@ -500,13 +549,14 @@ class BigQueryParser(parser.Parser):
         if isinstance(column, exp.Column):
             parts = column.parts
             if any("." in p.name for p in parts):
-                catalog, db, table, this, *rest = (
+                catalog, db, table, this_id, *rest = (
                     exp.to_identifier(p, quoted=True)
                     for p in _split_qualified_name(".".join(p.name for p in parts), 4)
                 )
 
+                this: exp.Expr | None = this_id
                 if rest and this:
-                    this = exp.Dot.build([this, *rest])  # type: ignore
+                    this = exp.Dot.build([this, *rest])  # type: ignore[list-item]
 
                 column = exp.Column(this=this, table=table, db=db, catalog=catalog)
                 column.meta["quoted_column"] = True
@@ -613,16 +663,30 @@ class BigQueryParser(parser.Parser):
 
         return expr
 
+    def _parse_lambda(self, alias: bool = False) -> exp.Expr | None:
+        start = self._curr
+        arg = super()._parse_lambda(alias=alias)
+        # TABLE can also name a column, as in f(table + 1) or f(table IS NULL).
+        if (
+            start.token_type == TokenType.TABLE
+            and self._prev is start
+            and self._curr.token_type in self.ID_VAR_TOKENS
+        ):
+            return self._parse_table_argument(start)
+
+        return arg
+
     def _parse_ml(self, expr_type: type[E], **kwargs: t.Any) -> E:
         self._match_text_seq("MODEL")
         this = self._parse_table()
 
         self._match(TokenType.COMMA)
-        self._match_text_seq("TABLE")
 
         # Certain functions like ML.FORECAST require a STRUCT argument but not a TABLE/SELECT one
         expression = (
-            self._parse_table() if not self._match(TokenType.STRUCT, advance=False) else None
+            self._parse_table_argument()
+            if not self._match(TokenType.STRUCT, advance=False)
+            else None
         )
 
         self._match(TokenType.COMMA)
@@ -639,10 +703,8 @@ class BigQueryParser(parser.Parser):
 
         self._match(TokenType.COMMA)
 
-        if self._match_text_seq("TABLE"):
-            expression = self._parse_table()
-        elif self._match(TokenType.L_PAREN, advance=False):
-            expression = self._parse_table()
+        if self._curr.token_type in (TokenType.TABLE, TokenType.L_PAREN):
+            expression = self._parse_table_argument()
         else:
             expression = self._parse_bitwise()
 
@@ -668,8 +730,7 @@ class BigQueryParser(parser.Parser):
 
         # AI.FORECAST is a TVF, where the first argument is either TABLE <table>
         # or a parenthesized query statement, followed by named arguments.
-        self._match(TokenType.TABLE)
-        this = self._parse_table()
+        this = self._parse_table_argument()
         if not this:
             self.raise_error("Expected table or query statement")
 
@@ -685,8 +746,7 @@ class BigQueryParser(parser.Parser):
         return expr
 
     def _parse_features_at_time(self) -> exp.FeaturesAtTime:
-        self._match(TokenType.TABLE)
-        this = self._parse_table()
+        this = self._parse_table_argument()
 
         expr = self.expression(exp.FeaturesAtTime(this=this))
 
@@ -701,16 +761,14 @@ class BigQueryParser(parser.Parser):
         return expr
 
     def _parse_vector_search(self) -> exp.VectorSearch:
-        self._match(TokenType.TABLE)
-        base_table = self._parse_table()
+        base_table = self._parse_table_argument()
 
         self._match(TokenType.COMMA)
 
         column_to_search = self._parse_bitwise()
         self._match(TokenType.COMMA)
 
-        self._match(TokenType.TABLE)
-        query_table = self._parse_table()
+        query_table = self._parse_table_argument()
 
         expr = self.expression(
             exp.VectorSearch(

@@ -6,7 +6,6 @@ import typing as t
 from sqlglot.optimizer.annotate_types import TypeAnnotator
 
 from sqlglot import exp, jsonpath, tokens
-from sqlglot._typing import E
 from sqlglot.parsers.bigquery import BigQueryParser
 from sqlglot.generators.bigquery import BigQueryGenerator
 from sqlglot.dialects.dialect import (
@@ -28,13 +27,14 @@ class BigQuery(Dialect):
     HEX_LOWERCASE = True
     FORCE_EARLY_ALIAS_REF_EXPANSION = True
     EXPAND_ONLY_GROUP_ALIAS_REF = True
-    PRESERVE_ORIGINAL_NAMES = True
+    ORIGINAL_NAME_META_KEY = "bigquery_name"
     HEX_STRING_IS_INTEGER_TYPE = True
     BYTE_STRING_IS_BYTES_TYPE = True
     UUID_IS_STRING_TYPE = True
     ANNOTATE_ALL_SCOPES = True
     PROJECTION_ALIASES_SHADOW_SOURCE_NAMES = True
     TABLES_REFERENCEABLE_AS_COLUMNS = True
+    TABLE_ALIASES_SHADOW_COLUMN_NAMES = True
     SUPPORTS_STRUCT_STAR_EXPANSION = True
     EXCLUDES_PSEUDOCOLUMNS_FROM_STAR = True
     QUERY_RESULTS_ARE_STRUCTS = True
@@ -49,7 +49,8 @@ class BigQuery(Dialect):
     INITCAP_DEFAULT_DELIMITER_CHARS = ' \t\n\r\f\v\\[\\](){}/|<>!?@"^#$&~_,.:;*%+\\-'
 
     # https://cloud.google.com/bigquery/docs/reference/standard-sql/lexical#case_sensitivity
-    NORMALIZATION_STRATEGY = NormalizationStrategy.CASE_INSENSITIVE
+    NORMALIZATION_STRATEGY = NormalizationStrategy.CASE_INSENSITIVE_EXCEPT_TABLES
+    ASCII_ONLY_NORMALIZATION = True
 
     # bigquery udfs are case sensitive
     NORMALIZE_FUNCTIONS = False
@@ -69,6 +70,9 @@ class BigQuery(Dialect):
         # Preserve %E6S instead of expanding to %T.%f - since both %E6S & %T.%f are semantically different in BigQuery
         # %E6S is semantically different from %T.%f: %E6S works as a single atomic specifier for seconds with microseconds, while %T.%f expands incorrectly and fails to parse.
         "%H:%M:%S.%f": "%H:%M:%E6S",
+        # Milliseconds are only written, so BigQuery's own %E3S is read and kept as is
+        "%S.%f_three": "%E3S",
+        "%H:%M:%S.%f_three": "%H:%M:%E3S",
     }
 
     FORMAT_MAPPING = {
@@ -129,35 +133,6 @@ class BigQuery(Dialect):
 
     EXPRESSION_METADATA = EXPRESSION_METADATA.copy()
 
-    def normalize_identifier(self, expression: E) -> E:
-        if (
-            isinstance(expression, exp.Identifier)
-            and self.normalization_strategy is NormalizationStrategy.CASE_INSENSITIVE
-        ):
-            parent = expression.parent
-            while isinstance(parent, exp.Dot):
-                parent = parent.parent
-
-            # In BigQuery, CTEs are case-insensitive, but UDF and table names are case-sensitive
-            # by default. The following check uses a heuristic to detect tables based on whether
-            # they are qualified. This should generally be correct, because tables in BigQuery
-            # must be qualified with at least a dataset, unless @@dataset_id is set.
-            case_sensitive = (
-                isinstance(parent, exp.UserDefinedFunction)
-                or (
-                    isinstance(parent, exp.Table)
-                    and parent.db
-                    and (parent.meta_get("quoted_table") or not parent.meta_get("maybe_column"))
-                )
-                or expression.meta_get("is_table")
-            )
-            if not case_sensitive:
-                expression.set("this", expression.this.lower())
-
-            return t.cast(E, expression)
-
-        return super().normalize_identifier(expression)
-
     class JSONPathTokenizer(jsonpath.JSONPathTokenizer):
         VAR_TOKENS = {
             *jsonpath.JSONPathTokenizer.VAR_TOKENS,
@@ -166,9 +141,18 @@ class BigQuery(Dialect):
         }
 
     class Tokenizer(tokens.Tokenizer):
+        NUMERIC_ESCAPES = {
+            "x": (16, 2, 2, 0xFF),
+            "X": (16, 2, 2, 0xFF),
+            "u": (16, 4, 4, 0xFFFF),
+            "U": (16, 8, 8, 0x10FFFF),
+            "0": (8, 3, 3, 0xFF),
+        }
+        DROP_UNKNOWN_ESCAPES = True
         QUOTES = ["'", '"', '"""', "'''"]
         COMMENTS = ["--", "#", ("/*", "*/")]
         IDENTIFIERS = ["`"]
+        IDENTIFIER_ESCAPES = ["\\"]
         STRING_ESCAPES = ["\\"]
 
         HEX_STRINGS = [("0x", ""), ("0X", "")]
@@ -193,16 +177,14 @@ class BigQuery(Dialect):
             "EXCEPTION": TokenType.COMMAND,
             "EXPORT": TokenType.EXPORT,
             "FLOAT64": TokenType.DOUBLE,
-            "FOR SYSTEM TIME": TokenType.TIMESTAMP_SNAPSHOT,
-            "FOR SYSTEM_TIME": TokenType.TIMESTAMP_SNAPSHOT,
             "LOOP": TokenType.COMMAND,
             "MODEL": TokenType.MODEL,
-            "NOT DETERMINISTIC": TokenType.VOLATILE,
             "RECORD": TokenType.STRUCT,
             "REPEAT": TokenType.COMMAND,
             "TIMESTAMP": TokenType.TIMESTAMPTZ,
             "WHILE": TokenType.COMMAND,
         }
+        KEYWORDS.pop("ISNULL")
         KEYWORDS.pop("DIV")
         KEYWORDS.pop("VALUES")
         KEYWORDS.pop("/*+")

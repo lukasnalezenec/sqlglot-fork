@@ -1,6 +1,12 @@
+import json
+import sqlite3
+import sys
+import tempfile
 import unittest
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed, wait
+from decimal import MAX_EMAX
 from functools import partial
+from multiprocessing import get_context
 from unittest.mock import patch
 
 import duckdb
@@ -9,15 +15,18 @@ from pandas.testing import assert_frame_equal
 import sqlglot
 from sqlglot import exp, optimizer, parse_one
 from sqlglot.errors import ANSI_RESET, ANSI_UNDERLINE, OptimizeError, SchemaError
-from sqlglot.optimizer.annotate_types import annotate_types
+from sqlglot.optimizer.annotate_types import TypeAnnotator, annotate_types
 from sqlglot.optimizer.canonicalize_internal_names import canonicalize_internal_names
+from sqlglot.optimizer.journal import record, revert
 from sqlglot.optimizer.normalize import normalization_distance
 from sqlglot.optimizer.qualify import qualify
+from sqlglot.optimizer.resolver import Resolver
 from sqlglot.optimizer.scope import build_scope, traverse_scope, walk_in_scope
 from sqlglot.schema import MappingSchema
 from tests.helpers import (
     TPCDS_SCHEMA,
     TPCH_SCHEMA,
+    _extract_meta,
     assert_logger_contains,
     load_sql_fixture_pairs,
     load_sql_fixtures,
@@ -26,7 +35,16 @@ from tests.helpers import (
 
 
 def parse_and_optimize(func, sql, read_dialect, **kwargs):
-    return func(parse_one(sql, read=read_dialect), **kwargs)
+    optimized = func(parse_one(sql, read=read_dialect), **kwargs)
+
+    for expression in optimized.walk():
+        for arg_key, arg in expression.args.items():
+            for child in arg if isinstance(arg, list) else [arg]:
+                if isinstance(child, exp.Expr):
+                    assert child.arg_key == arg_key, f"{child.sql()} isn't {arg_key}"
+                    assert child.parent is expression, f"{child.sql()} isn't a child of its parent"
+
+    return optimized
 
 
 def qualify_then_canonicalize(expression, **qualify_kwargs):
@@ -36,7 +54,6 @@ def qualify_then_canonicalize(expression, **qualify_kwargs):
 def qualify_columns(expression, validate_qualify_columns=True, **kwargs):
     expression = optimizer.qualify.qualify(
         expression,
-        infer_schema=True,
         validate_qualify_columns=validate_qualify_columns,
         identify=False,
         **kwargs,
@@ -46,8 +63,11 @@ def qualify_columns(expression, validate_qualify_columns=True, **kwargs):
 
 def pushdown_projections(expression, **kwargs):
     expression = optimizer.qualify_tables.qualify_tables(expression)
-    expression = optimizer.qualify_columns.qualify_columns(expression, infer_schema=True, **kwargs)
-    expression = optimizer.pushdown_projections.pushdown_projections(expression, **kwargs)
+    expression = optimizer.normalize_identifiers.normalize_identifiers(
+        expression, dialect=kwargs.get("dialect")
+    )
+    expression = optimizer.qualify_columns.qualify_columns(expression, **kwargs)
+    expression = optimizer.pushdown_projections.pushdown_projections(expression)
     return expression
 
 
@@ -63,7 +83,7 @@ def simplify(expression, **kwargs):
     dialect = kwargs.get("dialect")
     schema = kwargs.get("schema")
 
-    expression = annotate_types(expression, schema=schema)
+    expression = annotate_types(expression, schema=schema, dialect=dialect)
     return optimizer.simplify.simplify(
         expression, constant_propagation=True, coalesce_simplification=True, dialect=dialect
     )
@@ -88,6 +108,8 @@ class TestOptimizer(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        cls.pool = ProcessPoolExecutor(mp_context=get_context("spawn"))
+        cls.addClassCleanup(cls.pool.shutdown)
         sqlglot.schema = MappingSchema()
         cls.conn = duckdb.connect()
         cls.conn.execute(
@@ -116,6 +138,19 @@ class TestOptimizer(unittest.TestCase):
         INSERT INTO y VALUES (null, null);
 
         INSERT INTO w VALUES ('a', 'b');
+
+        CREATE TABLE unpivotable (id INT, jan INT, feb INT, north INT, south INT);
+        INSERT INTO unpivotable VALUES (1, 100, 200, 7, 8);
+        INSERT INTO unpivotable VALUES (2, 300, 400, 9, 10);
+
+        CREATE TABLE pivotable (id INT, cat TEXT, val INT, kind TEXT, amt INT);
+        INSERT INTO pivotable VALUES (1, 'a', 10, 'x', 5);
+        INSERT INTO pivotable VALUES (1, 'b', 20, 'x', 5);
+
+        CREATE TABLE comparisons AS
+        SELECT * FROM (VALUES (1), (2), (NULL)) AS x(a)
+        CROSS JOIN (VALUES (1), (2), (NULL)) AS y(b)
+        CROSS JOIN (VALUES (TRUE), (FALSE), (NULL)) AS z(c);
         """
         )
 
@@ -124,6 +159,11 @@ class TestOptimizer(unittest.TestCase):
             "x": {
                 "a": "INT",
                 "b": "INT",
+            },
+            # non-nullable columns, for rewrites that are only valid when a value can't be NULL
+            "nn": {
+                "a": exp.DataType.build("INT", nullable=False),
+                "b": exp.DataType.build("INT", nullable=False),
             },
             "y": {
                 "b": "INT",
@@ -148,6 +188,26 @@ class TestOptimizer(unittest.TestCase):
             },
             "t_bool": {
                 "a": "BOOLEAN",
+                "b": "BOOLEAN",
+            },
+            "comparisons": {
+                "a": "INT",
+                "b": "INT",
+                "c": "BOOLEAN",
+            },
+            "unpivotable": {
+                "id": "INT",
+                "jan": "INT",
+                "feb": "INT",
+                "north": "INT",
+                "south": "INT",
+            },
+            "pivotable": {
+                "id": "INT",
+                "cat": "TEXT",
+                "val": "INT",
+                "kind": "TEXT",
+                "amt": "INT",
             },
         }
 
@@ -156,49 +216,56 @@ class TestOptimizer(unittest.TestCase):
         file,
         func,
         pretty=False,
-        execute=False,
+        execute=None,
         only=None,
         **kwargs,
     ):
-        with ProcessPoolExecutor() as pool:
-            results = {}
+        results = {}
 
-            for i, (meta, sql, expected) in enumerate(
-                load_sql_fixture_pairs(f"optimizer/{file}.sql"), start=1
-            ):
-                title = meta.get("title") or f"{i}, {sql}"
-                if only and title != only:
-                    continue
+        for i, (meta, sql, expected) in enumerate(
+            load_sql_fixture_pairs(f"optimizer/{file}.sql"), start=1
+        ):
+            title = meta.get("title") or f"{i}, {sql}"
+            if only and title != only:
+                continue
 
-                dialect = meta.get("dialect")
-                leave_tables_isolated = meta.get("leave_tables_isolated")
-                validate_qualify_columns = meta.get("validate_qualify_columns")
-                canonicalize_table_aliases = meta.get("canonicalize_table_aliases")
+            dialect = meta.get("dialect")
+            leave_tables_isolated = meta.get("leave_tables_isolated")
+            validate_qualify_columns = meta.get("validate_qualify_columns")
+            canonicalize_table_aliases = meta.get("canonicalize_table_aliases")
+            func_kwargs = kwargs.copy()
 
-                func_kwargs = kwargs.copy()
+            if schema := meta.get("schema"):
+                func_kwargs["schema"] = json.loads(schema)
 
-                if leave_tables_isolated is not None:
-                    func_kwargs["leave_tables_isolated"] = string_to_bool(leave_tables_isolated)
+            if leave_tables_isolated is not None:
+                func_kwargs["leave_tables_isolated"] = string_to_bool(leave_tables_isolated)
 
-                if validate_qualify_columns is not None:
-                    func_kwargs["validate_qualify_columns"] = string_to_bool(
-                        validate_qualify_columns
-                    )
-                if dialect:
-                    func_kwargs["dialect"] = dialect
-                if canonicalize_table_aliases is not None:
-                    func_kwargs["canonicalize_table_aliases"] = string_to_bool(
-                        canonicalize_table_aliases
-                    )
-
-                future = pool.submit(parse_and_optimize, func, sql, dialect, **func_kwargs)
-                results[future] = (
-                    sql,
-                    title,
-                    expected,
-                    dialect,
-                    execute if meta.get("execute") is None else False,
+            if validate_qualify_columns is not None:
+                func_kwargs["validate_qualify_columns"] = string_to_bool(validate_qualify_columns)
+            if dialect:
+                func_kwargs["dialect"] = dialect
+            if canonicalize_table_aliases is not None:
+                func_kwargs["canonicalize_table_aliases"] = string_to_bool(
+                    canonicalize_table_aliases
                 )
+
+            fixture_execute = False if execute is False else meta.get("execute", execute)
+            if min_python := meta.get("execute_min_python"):
+                fixture_execute = string_to_bool(fixture_execute) and sys.version_info >= tuple(
+                    map(int, min_python.split("."))
+                )
+
+            future = self.pool.submit(parse_and_optimize, func, sql, dialect, **func_kwargs)
+            results[future] = (
+                sql,
+                title,
+                expected,
+                dialect,
+                fixture_execute,
+            )
+
+        wait(results)
 
         for future in as_completed(results):
             sql, title, expected, dialect, execute = results[future]
@@ -210,19 +277,14 @@ class TestOptimizer(unittest.TestCase):
                     expected,
                     actual,
                 )
-                for expression in optimized.walk():
-                    for arg_key, arg in expression.args.items():
-                        if isinstance(arg, exp.Expr):
-                            self.assertEqual(arg_key, arg.arg_key)
-                            self.assertIs(arg.parent, expression)
-
                 if string_to_bool(execute):
                     with self.subTest(f"(execute) {title}"):
-                        df1 = self.conn.execute(
-                            sqlglot.transpile(sql, read=dialect, write="duckdb")[0]
-                        ).df()
-                        df2 = self.conn.execute(optimized.sql(dialect="duckdb")).df()
-                        assert_frame_equal(df1, df2)
+                        dfs = []
+                        for expression in (parse_one(sql, read=dialect), optimized):
+                            if not isinstance(expression, (exp.Query, exp.Values)):
+                                expression = exp.select(exp.alias_(expression, "_col_0"))
+                            dfs.append(self.conn.execute(expression.sql(dialect="duckdb")).df())
+                        assert_frame_equal(*dfs)
 
     @patch("sqlglot.generator.logger")
     def test_optimize(self, logger):
@@ -238,11 +300,51 @@ class TestOptimizer(unittest.TestCase):
         self.check_file(
             "optimizer",
             optimizer.optimize,
-            infer_schema=True,
             pretty=True,
             execute=True,
             schema=schema,
         )
+
+    def test_optimize_built_is_not(self):
+        query = exp.select("x").from_("(VALUES (TRUE), (FALSE), (NULL)) AS t(x)")
+        for operand, expected in (
+            (exp.null(), [(True,), (False,)]),
+            (exp.true(), [(False,), (None,)]),
+            (exp.false(), [(True,), (None,)]),
+        ):
+            with self.subTest(operand=operand):
+                filtered = query.where(exp.column("x").is_(exp.not_(operand)))
+                optimized = optimizer.optimize(filtered, dialect="duckdb").sql("duckdb")
+                self.assertCountEqual(self.conn.execute(optimized).fetchall(), expected)
+
+    def test_optimize_copy(self):
+        sql = "SELECT a + 1 + 1 AS b FROM x"
+        expression = parse_one(sql)
+        optimized = optimizer.optimize(expression, schema=self.schema)
+
+        self.assertIsNot(optimized, expression)
+        self.assertEqual(expression.sql(), sql)
+        self.assertNotEqual(optimized, expression)
+
+        for copy in (True, False):
+            with self.subTest(copy=copy):
+                expression = parse_one(sql)
+                result = optimizer.optimize(expression, schema=self.schema, copy=copy)
+                self.assertEqual(result, optimized)
+                if copy:
+                    self.assertIsNot(result, expression)
+                    self.assertEqual(expression.sql(), sql)
+                else:
+                    self.assertIs(result, expression)
+                    self.assertNotEqual(expression.sql(), sql)
+
+                self.assertEqual(optimizer.optimize(sql, schema=self.schema, copy=copy), optimized)
+
+    def test_optimize_copy_root_replacement(self):
+        expression = parse_one("1 + 1")
+        optimized = optimizer.optimize(expression, copy=False)
+        self.assertIsNot(optimized, expression)
+        self.assertEqual(optimized.sql(), "2")
 
     def test_isolate_table_selects(self):
         self.check_file(
@@ -259,6 +361,16 @@ class TestOptimizer(unittest.TestCase):
             on_qualify=lambda t: tables.add(t.name),
         )
         self.assertEqual(tables, {"bar", "baz"})
+
+        # Tables referenced by lateral sources (e.g. UNNEST) must only be qualified once
+        qualified = []
+        optimizer.qualify_tables.qualify_tables(
+            parse_one("SELECT a, x FROM t, UNNEST(arr) AS x"),
+            db="db",
+            catalog="c",
+            on_qualify=lambda t: qualified.append(t.sql()),
+        )
+        self.assertEqual(qualified, ["c.db.t AS t"])
 
         self.assertEqual(
             optimizer.qualify.qualify(
@@ -353,6 +465,170 @@ class TestOptimizer(unittest.TestCase):
 
         self.check_file("normalize", normalize, schema=self.schema)
 
+    def test_qualify_columns_struct_field_and_source_alias(self):
+        schema = {
+            "customer": {
+                "id": "INT",
+                "address": "STRUCT<state TEXT, location STRUCT<state TEXT>>",
+            },
+            "addresses": {"id": "INT", "state": "TEXT"},
+            "other": {"id": "INT"},
+        }
+        qualified = qualify(
+            parse_one(
+                "SELECT c.address.state FROM customer AS c "
+                "JOIN addresses AS address ON c.id = address.id"
+            ),
+            schema=schema,
+            identify=False,
+        )
+        struct_field = exp.Dot.build([exp.column("address", table="c"), exp.to_identifier("state")])
+        self.assertEqual(qualified.find(exp.Dot), struct_field)
+
+        nested = qualify(
+            parse_one(
+                "SELECT c.address.location.state FROM customer AS c "
+                "CROSS JOIN addresses AS location"
+            ),
+            schema=schema,
+            identify=False,
+        )
+        self.assertEqual(
+            nested.find(exp.Dot),
+            exp.Dot.build(
+                [
+                    exp.column("address", table="c"),
+                    exp.to_identifier("location"),
+                    exp.to_identifier("state"),
+                ]
+            ),
+        )
+
+        correlated = qualify(
+            parse_one(
+                "SELECT (SELECT c.address.state FROM addresses AS address "
+                "WHERE address.id = c.id) FROM customer AS c"
+            ),
+            schema=schema,
+            identify=False,
+        )
+        self.assertEqual(correlated.find(exp.Dot), struct_field)
+
+        physical = qualify(
+            parse_one(
+                "SELECT db.address.state FROM db.address AS address "
+                "JOIN db.other AS db ON address.id = db.id"
+            ),
+            schema={
+                "db": {
+                    "address": {"id": "INT", "state": "TEXT"},
+                    "other": {"id": "INT"},
+                }
+            },
+            identify=False,
+        )
+        self.assertEqual(physical.find(exp.Column), exp.column("state", table="address"))
+
+    def test_qualify_semi_anti_join_alias_shadowing_column(self):
+        for column_type, values in (
+            ("STRUCT(k INT)", "(1, 10, {'k': 10}), (2, 20, {'k': 99}), (3, 30, {'k': 30})"),
+            ("VARCHAR", "(1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')"),
+        ):
+            schema = {
+                "t1": {"id": "INT", "k": "INT", "s": column_type},
+                "t2": {"k": "INT", "payload": "STRUCT(k INT, nested STRUCT(k INT))"},
+            }
+            with duckdb.connect() as connection:
+                connection.execute(f"CREATE TABLE t1 (id INT, k INT, s {column_type})")
+                connection.execute(f"INSERT INTO t1 VALUES {values}")
+                connection.execute(
+                    "CREATE TABLE t2 (k INT, payload STRUCT(k INT, nested STRUCT(k INT)))"
+                )
+                connection.execute("INSERT INTO t2 VALUES (20, {'k': 20, 'nested': {'k': 20}})")
+
+                for kind, expected in (("SEMI", [(2,)]), ("ANTI", [(1,), (3,)])):
+                    for prefix, source in (
+                        ("", "t2 AS s"),
+                        ("", "(SELECT DISTINCT * FROM t2) AS s"),
+                        ("WITH s AS (SELECT * FROM t2) ", "s"),
+                    ):
+                        for column in ("s.k", "s.payload.k", "s.payload.nested.k"):
+                            sql = (
+                                f"{prefix}SELECT t1.id FROM t1 {kind} JOIN {source} "
+                                f"ON t1.k = {column}"
+                            )
+                            with self.subTest(column_type=column_type, sql=sql):
+                                self.assertCountEqual(connection.execute(sql).fetchall(), expected)
+                                for transform in (qualify, optimizer.optimize):
+                                    with self.subTest(transform=transform.__name__):
+                                        transformed = transform(
+                                            parse_one(sql, read="duckdb"),
+                                            schema=schema,
+                                            dialect="duckdb",
+                                        )
+                                        self.assertCountEqual(
+                                            connection.execute(
+                                                transformed.sql("duckdb")
+                                            ).fetchall(),
+                                            expected,
+                                        )
+
+    def test_qualify_semi_anti_join_column_aliases(self):
+        schema = {
+            "t1": {"id": "INT", "k": "INT", "s": "STRUCT(v INT)"},
+            "t2": {"k": "INT"},
+        }
+        with duckdb.connect() as connection:
+            connection.execute("CREATE TABLE t1 (id INT, k INT, s STRUCT(v INT))")
+            connection.execute(
+                "INSERT INTO t1 VALUES (1, 10, {'v': 10}), (2, 20, {'v': 99}), (3, 30, {'v': 30})"
+            )
+            connection.execute("CREATE TABLE t2 (k INT)")
+            connection.execute("INSERT INTO t2 VALUES (20)")
+
+            for kind, expected in (("SEMI", [(2,)]), ("ANTI", [(1,), (3,)])):
+                for prefix, source in (
+                    ("", "t2 AS s(v)"),
+                    ("WITH cte AS (SELECT * FROM t2) ", "cte AS s(v)"),
+                ):
+                    sql = f"{prefix}SELECT t1.id FROM t1 {kind} JOIN {source} ON t1.k = s.v"
+                    with self.subTest(sql=sql):
+                        self.assertCountEqual(connection.execute(sql).fetchall(), expected)
+                        for transform in (qualify, optimizer.optimize):
+                            with self.subTest(transform=transform.__name__):
+                                transformed = transform(
+                                    parse_one(sql, read="duckdb"), schema=schema, dialect="duckdb"
+                                )
+                                self.assertCountEqual(
+                                    connection.execute(transformed.sql("duckdb")).fetchall(),
+                                    expected,
+                                )
+
+    def test_qualify_correlated_shadowed_struct_path(self):
+        schema = {
+            "customer": {"address": "STRUCT<state TEXT>"},
+            "other": {"id": "INT"},
+            "addresses": {"id": "INT", "state": "TEXT"},
+        }
+        query = (
+            "SELECT (SELECT c.address.state FROM other AS c "
+            "JOIN addresses AS address ON c.id = address.id) AS state "
+            "FROM customer AS c"
+        )
+        qualified = qualify(parse_one(query), schema=schema, identify=False)
+
+        with duckdb.connect() as connection:
+            connection.execute("CREATE TABLE customer (address STRUCT(state TEXT))")
+            connection.execute("CREATE TABLE other (id INT)")
+            connection.execute("CREATE TABLE addresses (id INT, state TEXT)")
+            connection.execute("INSERT INTO customer VALUES ({'state': 'CA'})")
+            connection.execute("INSERT INTO other VALUES (1)")
+            connection.execute("INSERT INTO addresses VALUES (1, 'NY')")
+            self.assertEqual(
+                connection.execute(qualified.sql(dialect="duckdb")).fetchall(),
+                connection.execute(query).fetchall(),
+            )
+
     @patch("sqlglot.generator.logger")
     def test_qualify_columns(self, logger):
         self.assertEqual(
@@ -384,6 +660,7 @@ class TestOptimizer(unittest.TestCase):
             ).sql(dialect="bigquery"),
             "SELECT `teams`.`name` AS `name`, count(*) AS `_col_1` FROM `raw`.`TeamMemberships` AS `teammemberships` JOIN `raw`.`Teams` AS `teams` ON `teams`.`id` = `teammemberships`.`teamid` GROUP BY `teams`.`name`",
         )
+
         self.assertEqual(
             optimizer.qualify.qualify(
                 parse_one(
@@ -395,13 +672,107 @@ class TestOptimizer(unittest.TestCase):
             "SELECT `my_table`.`my_column` AS `my_column` FROM `my_db.my_table` AS `my_table`",
         )
 
+        # Alias pushdown reaches VALUES set operation operands, since the parser wraps them in
+        # selects; the union's output names come from its left branch, so this is required for
+        # the CTE's column list to propagate correctly
+        self.assertEqual(
+            optimizer.qualify.qualify(
+                parse_one("WITH t(a) AS (VALUES (1) UNION ALL SELECT 2) SELECT t.a FROM t")
+            ).sql(),
+            'WITH "t" AS (SELECT "_values"."_col_0" AS "a" FROM (VALUES (1)) AS "_values"("_col_0") UNION ALL SELECT 2 AS "a") SELECT "t"."a" AS "a" FROM "t" AS "t"',
+        )
+
+        # In the recursive branch of a recursive CTE, an unqualified column that matches one of
+        # the CTE's columns must not be expanded to the projection alias it shadows, e.g. here
+        # `n < 5` refers to t.n, not to `n + 1` (tested in Postgres and DuckDB)
+        self.assertEqual(
+            optimizer.qualify.qualify(
+                parse_one(
+                    "WITH RECURSIVE t(n) AS (SELECT 1 AS n UNION ALL SELECT n + 1 AS n FROM t WHERE n < 5) SELECT * FROM t"
+                )
+            ).sql(),
+            'WITH RECURSIVE "t"("n") AS (SELECT 1 AS "n" UNION ALL SELECT "t"."n" + 1 AS "n" FROM "t" AS "t" WHERE "t"."n" < 5) SELECT "t"."n" AS "n" FROM "t" AS "t"',
+        )
+
+        # Same, but with a parenthesized recursive part: its scope is the inner query, so the
+        # union's right arm must be unnested for the check above to kick in
+        self.assertEqual(
+            optimizer.qualify.qualify(
+                parse_one(
+                    "WITH RECURSIVE t(n) AS (SELECT 1 AS n UNION ALL (SELECT n + 1 AS n FROM t WHERE n < 5)) SELECT * FROM t"
+                )
+            ).sql(),
+            'WITH RECURSIVE "t"("n") AS (SELECT 1 AS "n" UNION ALL (SELECT "t"."n" + 1 AS "n" FROM "t" AS "t" WHERE "t"."n" < 5)) SELECT "t"."n" AS "n" FROM "t" AS "t"',
+        )
+
+        # Programmatic set operations with VALUES operands must not crash the Query-typed
+        # left/right accessors in compiled builds
+        with self.assertRaises(OptimizeError):
+            optimizer.qualify.qualify(
+                exp.select("*").from_(
+                    exp.Union(
+                        this=exp.select("a").from_("x"),
+                        expression=parse_one("VALUES (2)"),
+                        distinct=False,
+                        side="LEFT",
+                    ).subquery("s")
+                )
+            )
+
+        self.assertEqual(
+            optimizer.qualify.qualify(
+                parse_one(
+                    "SELECT pos, val FROM t CROSS JOIN LATERAL (SELECT pos - 1 AS pos, val FROM UNNEST(t.arr) WITH ORDINALITY AS _t0(val, pos))",
+                    read="duckdb",
+                ),
+                schema={"t": {"arr": "ARRAY<VARCHAR>"}},
+                dialect="duckdb",
+            ).sql(dialect="duckdb"),
+            'SELECT "_0"."pos" AS "pos", "_0"."val" AS "val" FROM "t" AS "t" CROSS JOIN LATERAL (SELECT "_t0"."pos" - 1 AS "pos", "_t0"."val" AS "val" FROM UNNEST("t"."arr") WITH ORDINALITY AS "_t0"("val", pos)) AS "_0"',
+        )
+
+        self.assertEqual(
+            optimizer.qualify.qualify(
+                parse_one(
+                    "SELECT * FROM t CROSS JOIN LATERAL (SELECT 1 AS x, 2 AS y) AS foo",
+                    read="duckdb",
+                ),
+                schema={"t": {"k": "INT"}},
+                dialect="duckdb",
+            ).sql(dialect="duckdb"),
+            'SELECT "t"."k" AS "k", "foo"."x" AS "x", "foo"."y" AS "y" FROM "t" AS "t" CROSS JOIN LATERAL (SELECT 1 AS "x", 2 AS "y") AS "foo"',
+        )
+
+        self.assertEqual(
+            optimizer.qualify.qualify(
+                parse_one(
+                    "SELECT c, d FROM t CROSS JOIN LATERAL (SELECT 1 AS a, 2 AS b) AS x(c, d)",
+                    read="duckdb",
+                ),
+                schema={"t": {"k": "INT"}},
+                dialect="duckdb",
+            ).sql(dialect="duckdb"),
+            'SELECT "x"."c" AS "c", "x"."d" AS "d" FROM "t" AS "t" CROSS JOIN LATERAL (SELECT 1 AS "a", 2 AS "b") AS "x"("c", "d")',
+        )
+
+        self.assertEqual(
+            optimizer.qualify.qualify(
+                parse_one(
+                    "SELECT * FROM t CROSS JOIN LATERAL (SELECT 1 AS a, 2 AS b) AS x(c)",
+                    read="duckdb",
+                ),
+                schema={"t": {"k": "INT"}},
+                dialect="duckdb",
+            ).sql(dialect="duckdb"),
+            'SELECT "t"."k" AS "k", "x"."c" AS "c", "x"."b" AS "b" FROM "t" AS "t" CROSS JOIN LATERAL (SELECT 1 AS "a", 2 AS "b") AS "x"("c")',
+        )
+
         self.assertEqual(
             optimizer.qualify_columns.qualify_columns(
                 parse_one(
                     "WITH RECURSIVE t AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM t AS child WHERE x < 10) SELECT * FROM t"
                 ),
                 schema={},
-                infer_schema=False,
             ).sql(),
             "WITH RECURSIVE t AS (SELECT 1 AS x UNION ALL SELECT child.x + 1 AS _col_0 FROM t AS child WHERE child.x < 10) SELECT t.x AS x FROM t",
         )
@@ -419,7 +790,6 @@ class TestOptimizer(unittest.TestCase):
             optimizer.qualify_columns.qualify_columns(
                 parse_one("WITH x AS (SELECT a FROM db.y) SELECT z FROM db.x"),
                 schema={"db": {"x": {"z": "int"}, "y": {"a": "int"}}},
-                infer_schema=False,
             ).sql(),
             "WITH x AS (SELECT y.a AS a FROM db.y) SELECT x.z AS z FROM db.x",
         )
@@ -428,9 +798,49 @@ class TestOptimizer(unittest.TestCase):
             optimizer.qualify_columns.qualify_columns(
                 parse_one("select y from x"),
                 schema={},
-                infer_schema=False,
             ).sql(),
             "SELECT y AS y FROM x",
+        )
+
+        # Aliases derived from quoted projections keep their exact spelling, even for
+        # dialects that fold quoted identifiers (e.g. Trino), so that running this rule
+        # without `normalize_identifiers` doesn't desync the alias from its source
+        self.assertEqual(
+            optimizer.qualify_columns.qualify_columns(
+                parse_one('SELECT "C1" FROM t', read="trino"),
+                schema={},
+                dialect="trino",
+            ).sql(dialect="trino"),
+            'SELECT "C1" AS "C1" FROM t',
+        )
+
+        self.assertEqual(
+            optimizer.qualify_columns.qualify_columns(
+                parse_one('SELECT ("C1") FROM t', read="trino"),
+                schema={},
+                dialect="trino",
+            ).sql(dialect="trino"),
+            'SELECT ("C1") AS "C1" FROM t',
+        )
+
+        self.assertEqual(
+            optimizer.qualify_columns.qualify_columns(
+                parse_one('SELECT t.s."Ff" FROM t', read="duckdb"),
+                schema={"t": {"s": 'STRUCT("Ff" INT)'}},
+                dialect="duckdb",
+            ).sql(dialect="duckdb"),
+            'SELECT t.s."Ff" AS "Ff" FROM t',
+        )
+
+        # Same for unquoted identifiers: folding only the derived alias would leave the
+        # outer scope unable to resolve (and qualify) references to the inner output
+        self.assertEqual(
+            optimizer.qualify_columns.qualify_columns(
+                parse_one("SELECT Cc FROM (SELECT Cc FROM t) AS s", read="snowflake"),
+                schema={},
+                dialect="snowflake",
+            ).sql(dialect="snowflake"),
+            "SELECT s.Cc AS Cc FROM (SELECT Cc AS Cc FROM t) AS s",
         )
 
         self.assertEqual(
@@ -692,6 +1102,373 @@ class TestOptimizer(unittest.TestCase):
             "IN ((`produce`.`q1`, `produce`.`q2`) AS 'h1', (`produce`.`q3`, `produce`.`q4`) AS 'h2')) AS `produce`",
         )
 
+    def test_resolver_column_context(self):
+        get_table = Resolver.get_table
+
+        def check_context(resolver, column):
+            self.assertIsInstance(column, (exp.Column, exp.Identifier))
+            self.assertIs(column.root(), expression)
+            node = column
+            while node.parent:
+                self.assertTrue(any(child is node for child in node.parent.iter_expressions()))
+                node = node.parent
+            return get_table(resolver, column)
+
+        for dialect, sql in (
+            ("duckdb", "SELECT payload.field AS payload FROM READ_PARQUET('f') AS r"),
+            ("duckdb", "SELECT a FROM x GROUP BY a HAVING SUM(b) > 0"),
+            ("duckdb", "SELECT SUM(a) AS a FROM x ORDER BY SUM(a)"),
+            (
+                "bigquery",
+                "WITH t AS (SELECT [STRUCT('a' AS email)] AS items) "
+                "SELECT (SELECT email FROM UNNEST(items)) FROM t",
+            ),
+            (
+                "clickhouse",
+                "WITH data AS (SELECT 1 AS id, 2 AS my_id, 'a' AS name, 'b' AS full_name) "
+                "SELECT id AS my_id, CONCAT(my_id, name) AS full_name FROM data "
+                "WHERE my_id = 1 GROUP BY my_id, full_name HAVING my_id = 1",
+            ),
+        ):
+            with self.subTest(dialect=dialect, sql=sql):
+                expression = parse_one(sql, dialect=dialect)
+                with patch.object(Resolver, "get_table", check_context):
+                    qualify(
+                        expression,
+                        dialect=dialect,
+                        schema={"x": {"a": "INT", "b": "INT", "c": "TEXT"}},
+                    )
+
+        expression = parse_one(
+            "SELECT * FROM (SELECT a, b, c FROM x) PIVOT(SUM(b) FOR c IN ('x', 'y'))"
+        )
+        with patch.object(Resolver, "get_table", check_context):
+            optimizer.qualify_columns.qualify_columns(
+                expression, schema={"x": {"a": "INT", "b": "INT", "c": "TEXT"}}
+            )
+
+    def test_group_by_all_having_with_unexpanded_star(self):
+        for star in ("*", "x.* EXCLUDE (a)"):
+            with self.subTest(star=star):
+                sql = f"SELECT {star}, SUM(b) AS a FROM x GROUP BY ALL HAVING a = 2"
+                qualified = qualify(
+                    parse_one(sql, read="duckdb"),
+                    dialect="duckdb",
+                    schema=self.schema,
+                    expand_stars=False,
+                    identify=False,
+                )
+                self.assertEqual(
+                    qualified.sql("duckdb"),
+                    f"SELECT {star}, SUM(x.b) AS a FROM x AS x GROUP BY ALL HAVING a = 2",
+                )
+
+    def test_qualify_unknown_tvf_table_reference(self):
+        for sql in (
+            "SELECT r FROM range(3) AS r",
+            "SELECT range + 1 FROM range(3) AS range",
+            "SELECT r FROM (SELECT * FROM READ_PARQUET('f')) AS r",
+        ):
+            with self.subTest(sql=sql):
+                expression = qualify(
+                    parse_one(sql, dialect="duckdb"),
+                    dialect="duckdb",
+                    validate_qualify_columns=False,
+                )
+                self.assertIsNone(expression.find(exp.TableColumn))
+
+    def test_qualify_parquet_alias_collision(self):
+        with tempfile.TemporaryDirectory() as directory, duckdb.connect() as conn:
+            for source, schema, expected in (
+                ("SELECT * FROM (VALUES (0), (1)) AS t(x)", {"x": "INT"}, [(2,)]),
+                (
+                    "SELECT * FROM (VALUES (0, 100), (1, -100)) AS t(x, y)",
+                    {"x": "INT", "y": "INT"},
+                    [(1,)],
+                ),
+            ):
+                with self.subTest(schema=schema):
+                    path = f"{directory}/{len(schema)}.parquet"
+                    conn.execute(f"COPY ({source}) TO ? (FORMAT PARQUET)", [path])
+                    expression = exp.replace_placeholders(
+                        parse_one(
+                            "SELECT x + 1 AS y FROM READ_PARQUET(:path) AS r WHERE y > 1",
+                            dialect="duckdb",
+                        ),
+                        path=exp.Literal.string(path),
+                    )
+                    self.assertEqual(conn.execute(expression.sql("duckdb")).fetchall(), expected)
+                    with self.assertRaisesRegex(OptimizeError, "due to missing source schemas"):
+                        qualify(expression.copy(), dialect="duckdb")
+
+                    conn.execute(
+                        "CREATE OR REPLACE TEMP TABLE t AS SELECT * FROM READ_PARQUET(?)", [path]
+                    )
+                    qualified = qualify(
+                        parse_one("SELECT x + 1 AS y FROM t WHERE y > 1", dialect="duckdb"),
+                        dialect="duckdb",
+                        schema={"t": schema},
+                    )
+                    self.assertEqual(conn.execute(qualified.sql("duckdb")).fetchall(), expected)
+
+    def test_starrocks_pivot_columns(self):
+        for aggregation, expected in (
+            ("SUM(price) AS total", ["'prop'", "'rudder'"]),
+            ("SUM(price), MAX(price)", ["*"]),
+            ("SUM(price) AS total, MAX(price)", ["*"]),
+            (
+                "SUM(price) AS total, MAX(price) AS maximum",
+                ["'prop'_total", "'prop'_maximum", "'rudder'_total", "'rudder'_maximum"],
+            ),
+        ):
+            with self.subTest(aggregation=aggregation):
+                expression = parse_one(
+                    "SELECT * FROM (SELECT 'prop' AS partname, 10 AS price) AS t "
+                    f"PIVOT ({aggregation} FOR partname IN ('prop', 'rudder'))",
+                    dialect="starrocks",
+                )
+                self.assertEqual(qualify(expression, dialect="starrocks").named_selects, expected)
+
+    def test_unknown_pivot_columns(self):
+        schema = {"quarterly_sales": {"empid": "INT", "amount": "INT", "quarter": "TEXT"}}
+        expression = qualify(
+            parse_one(
+                "SELECT empid FROM quarterly_sales "
+                "PIVOT(SUM(amount), MAX(amount) FOR quarter IN ('Q1', 'Q2'))",
+                read="starrocks",
+            ),
+            dialect="starrocks",
+            schema=schema,
+        )
+        self.assertTrue(
+            annotate_types(expression, dialect="starrocks", schema=schema)
+            .selects[0]
+            .is_type(exp.DType.INT)
+        )
+
+        for source in ("a CROSS JOIN b", "(a CROSS JOIN b)"):
+            with self.subTest(source=source):
+                expression = parse_one(
+                    "WITH a AS (SELECT 'prop' AS partname, 10 AS price), "
+                    "b AS (SELECT 20 AS quality) "
+                    f"SELECT * FROM {source} "
+                    "PIVOT (AVG(price), MAX(quality) FOR partname IN ('prop'))",
+                    dialect="starrocks",
+                )
+                self.assertEqual(qualify(expression, dialect="starrocks").named_selects, ["*"])
+
+        expression = parse_one(
+            "SELECT * FROM quarterly_sales PIVOT(SUM(amount) AS total FOR quarter IN (ANY))",
+            dialect="snowflake",
+        )
+        passthrough = expression.select("empid", append=False)
+        self.assertEqual(
+            qualify(
+                expression,
+                dialect="snowflake",
+                schema=schema,
+            ).named_selects,
+            ["*"],
+        )
+        self.assertTrue(
+            annotate_types(
+                qualify(passthrough, dialect="snowflake", schema=schema),
+                dialect="snowflake",
+                schema=schema,
+            )
+            .selects[0]
+            .is_type(exp.DType.INT)
+        )
+
+    def test_multiple_pivots_annotate_types(self):
+        # NOTE: the value column takes the type of the first IN-list entry, so the columns
+        # folded by a single operator are kept uniformly typed here
+        schema = {
+            "t": {"id": "int", "jan": "int", "feb": "int", "north": "double", "south": "double"}
+        }
+        expression = annotate_types(
+            optimizer.qualify.qualify(
+                parse_one(
+                    """
+                    SELECT * FROM t
+                    UNPIVOT(revenue FOR month IN (jan, feb))
+                    UNPIVOT(headcount FOR region IN (north, south))
+                    """,
+                    dialect="snowflake",
+                ),
+                schema=schema,
+                dialect="snowflake",
+            ),
+            schema=schema,
+            dialect="snowflake",
+        )
+
+        # Types flow through every operator, not just the last one: the name columns are
+        # text and each value column takes the type of the columns it was folded from
+        self.assertEqual(
+            [(s.alias_or_name, s.type.sql()) for s in expression.selects],
+            [
+                ("ID", "INT"),
+                ("MONTH", "VARCHAR"),
+                ("REVENUE", "INT"),
+                ("REGION", "VARCHAR"),
+                ("HEADCOUNT", "DOUBLE"),
+            ],
+        )
+
+        pivot_schema = {
+            "t": {"id": "int", "cat": "text", "val": "int", "kind": "text", "amt": "double"}
+        }
+        expression = annotate_types(
+            optimizer.qualify.qualify(
+                parse_one(
+                    """
+                    SELECT * FROM t
+                    PIVOT(SUM(val) FOR cat IN ('a' AS a, 'b' AS b))
+                    PIVOT(SUM(amt) FOR kind IN ('x' AS x, 'y' AS y))
+                    """,
+                    dialect="snowflake",
+                ),
+                schema=pivot_schema,
+                dialect="snowflake",
+            ),
+            schema=pivot_schema,
+            dialect="snowflake",
+        )
+
+        # Each PIVOT's outputs take the type of its own aggregate
+        self.assertEqual(
+            [(s.alias_or_name, s.type.sql()) for s in expression.selects],
+            [("ID", "INT"), ("A", "BIGINT"), ("B", "BIGINT"), ("X", "DOUBLE"), ("Y", "DOUBLE")],
+        )
+
+    def test_unpivot_cte_annotate_types(self):
+        # An unaliased operator takes the CTE's name, shadowing it in scope.sources, so
+        # the source types must be resolved through the CTE's scope instead
+        schema = {"t": {"id": "int", "jan": "int", "feb": "int"}}
+        expression = annotate_types(
+            optimizer.qualify.qualify(
+                parse_one(
+                    "WITH c AS (SELECT id, jan, feb FROM t) "
+                    "SELECT * FROM c UNPIVOT(v FOR m IN (jan, feb))",
+                    dialect="duckdb",
+                ),
+                schema=schema,
+                dialect="duckdb",
+            ),
+            schema=schema,
+            dialect="duckdb",
+        )
+
+        self.assertEqual(
+            [(s.alias_or_name, s.type.sql()) for s in expression.selects],
+            [("id", "INT"), ("m", "VARCHAR"), ("v", "INT")],
+        )
+
+    def test_correlated_unnest_projection_types(self):
+        for sql, schema, expected in (
+            (
+                """
+                WITH t AS (
+                    SELECT [STRUCT('a' AS email, CAST(2 AS FLOAT64) AS magnitude)] AS items
+                )
+                SELECT
+                    (SELECT email FROM UNNEST(items)) AS linked_email,
+                    (SELECT MAX(magnitude) FROM UNNEST(items)) AS gallons
+                FROM t
+                """,
+                {},
+                ["STRING", "FLOAT64"],
+            ),
+            (
+                """
+                WITH t AS (
+                    SELECT [STRUCT([STRUCT(CAST(2 AS FLOAT64) AS magnitude)] AS segments)] AS legs
+                )
+                SELECT (
+                    SELECT MAX(segments[SAFE_OFFSET(0)].magnitude) FROM UNNEST(legs)
+                ) AS gallons
+                FROM t
+                """,
+                {},
+                ["FLOAT64"],
+            ),
+            (
+                """
+                WITH t AS (SELECT [STRUCT(1 AS b)] AS a FROM tbl)
+                SELECT (SELECT b FROM UNNEST(a)) AS x FROM t
+                """,
+                {"tbl": {"a": "INT64"}},
+                ["INT64"],
+            ),
+        ):
+            with self.subTest(sql=sql):
+                expression = annotate_types(
+                    optimizer.qualify.qualify(
+                        parse_one(sql, dialect="bigquery"), dialect="bigquery", schema=schema
+                    ),
+                    schema=schema,
+                    dialect="bigquery",
+                )
+                self.assertEqual([s.type.sql("bigquery") for s in expression.selects], expected)
+
+        with self.assertRaisesRegex(OptimizeError, "Column 'missing' could not be resolved"):
+            optimizer.qualify.qualify(
+                parse_one(
+                    "WITH t AS (SELECT [STRUCT('a' AS email)] AS items) "
+                    "SELECT (SELECT missing FROM UNNEST(items)) FROM t",
+                    dialect="bigquery",
+                ),
+                dialect="bigquery",
+            )
+
+    def test_unnest_type_trace_is_memoized(self):
+        """Tracing an UNNEST's element type must not re-walk shared parts of the scope graph.
+
+        qualify resolves an unnested column's type by walking it back to a base table
+        (Resolver._get_column_type_from_scope). Each order_attrs_k joins order_attrs_{k-1}
+        back to the shared `orders` CTE, which does not hold `attrs`, so the walk cannot
+        short-circuit and revisits it through every path. Without memoization the trace is
+        called ~93k times at 12 levels; with it, ~90.
+        """
+        from sqlglot.optimizer import resolver as resolver_module
+
+        n_levels = 12
+        ctes = [
+            "order_attrs0 AS (SELECT id, [STRUCT('color' AS key, 'red' AS value)] AS attrs FROM orders)"
+        ]
+        for k in range(1, n_levels):
+            prev = f"order_attrs{k - 1}"
+            ctes.append(
+                f"order_attrs{k} AS (SELECT a.id AS id, "
+                f"array_concat(a.attrs, [STRUCT('size' AS key, 'large' AS value)]) AS attrs "
+                f"FROM {prev} AS a JOIN orders AS o ON a.id = o.id)"
+            )
+        ctes.append(
+            f"non_null_attrs AS (SELECT ARRAY(SELECT x FROM UNNEST(attrs) AS x "
+            f"WHERE NOT x.value IS NULL) AS attrs FROM order_attrs{n_levels - 1})"
+        )
+        sql = "WITH " + ", ".join(ctes) + " SELECT * FROM non_null_attrs"
+
+        original = resolver_module.Resolver._get_column_type_from_scope
+        with patch.object(
+            resolver_module.Resolver,
+            "_get_column_type_from_scope",
+            autospec=True,
+            side_effect=original,
+        ) as traced:
+            optimizer.qualify.qualify(
+                parse_one(sql, dialect="bigquery"),
+                schema={"orders": {"id": "INT64"}},
+                dialect="bigquery",
+            )
+
+        self.assertLess(
+            traced.call_count,
+            1000,
+            f"got {traced.call_count} trace calls -- memoization may be broken",
+        )
+
     def test_validate_columns(self):
         with self.assertRaisesRegex(
             OptimizeError, "Column 'foo' could not be resolved. Line: 1, Col: 10"
@@ -766,7 +1543,9 @@ class TestOptimizer(unittest.TestCase):
 
         # Resolving an unqualified lateral column whose table is missing from the schema must
         # raise instead of recursing infinitely
-        with self.assertRaisesRegex(OptimizeError, "Column 'ITEMS' could not be resolved"):
+        with self.assertRaisesRegex(
+            OptimizeError, "Cannot resolve 'ITEMS' due to missing source schemas"
+        ):
             optimizer.qualify.qualify(
                 parse_one(
                     "SELECT f.value AS v FROM my_db.raw.events, LATERAL FLATTEN(items) AS f",
@@ -775,6 +1554,543 @@ class TestOptimizer(unittest.TestCase):
                 schema={"my_db": {"other": {"some_view": {"v": "VARIANT"}}}},
                 dialect="snowflake",
             )
+
+    def test_qualify_columns_struct_star_expansion_types(self):
+        # Struct star expansion annotates a scope and then replaces its projections; the
+        # stale annotation caches must not prevent the new projections from being typed
+        qualified = optimizer.qualify.qualify(
+            parse_one(
+                "WITH cte AS (SELECT t.s.* FROM t UNION ALL SELECT t.s.* FROM t) SELECT cte.x FROM cte",
+                read="bigquery",
+            ),
+            schema={"t": {"s": "STRUCT<x INT64, y STRING>"}},
+            dialect="bigquery",
+        )
+
+        union = qualified.find(exp.Union)
+        assert union
+        self.assertEqual(
+            [s.type.sql("bigquery") if s.type else None for s in union.selects],
+            ["INT64", "STRING"],
+        )
+        self.assertEqual(
+            [s.type.sql("bigquery") if s.type else None for s in union.expression.selects],
+            ["INT64", "STRING"],
+        )
+        self.assertEqual(qualified.selects[0].type.sql("bigquery"), "INT64")
+
+    def test_qualify_order_by_alias_nodes(self):
+        qualified = qualify(
+            parse_one(
+                "SELECT a + 1 AS v FROM t GROUP BY 1 ORDER BY a + 1, a + 1 DESC",
+                dialect="duckdb",
+            ),
+            schema={"t": {"a": "INT"}},
+            dialect="duckdb",
+        )
+        first, second = qualified.args["order"].expressions
+        self.assertEqual(first.this, second.this)
+        self.assertIsNot(first.this, second.this)
+        self.assertIs(first.this.parent, first)
+        self.assertIs(second.this.parent, second)
+        first.this.set("this", exp.to_identifier("changed"))
+        self.assertEqual(second.this.name, "v")
+
+    def test_qualify_preserves_unsupported_struct_star_operands(self):
+        for operand in ("IF(TRUE, s, NULL)", "STRUCT(s AS nested)", "(SELECT s FROM t LIMIT 1)"):
+            with self.subTest(operand=operand):
+                qualified = qualify(
+                    parse_one(f"SELECT {operand}.* FROM t", dialect="bigquery"),
+                    schema={"t": {"s": "STRUCT<x INT64>"}},
+                    dialect="bigquery",
+                )
+                self.assertTrue(qualified.selects[0].is_star)
+                self.assertEqual(
+                    qualified.selects[0].this.sql("bigquery"),
+                    qualify(
+                        parse_one(f"SELECT {operand} AS value FROM t", dialect="bigquery"),
+                        schema={"t": {"s": "STRUCT<x INT64>"}},
+                        dialect="bigquery",
+                    )
+                    .selects[0]
+                    .this.sql("bigquery"),
+                )
+
+    def test_qualify_positional_references_types(self):
+        schema = MappingSchema({"t": {"s": "STRUCT<x INT64>"}}, dialect="bigquery")
+
+        for modifier in ("ORDER BY 1", "GROUP BY 1", "GROUP BY 1 ORDER BY 1"):
+            with self.subTest(modifier=modifier):
+                qualified = qualify(
+                    parse_one(
+                        f"WITH c AS (SELECT s.* FROM t {modifier}) SELECT _PARTITIONTIME FROM t, c",
+                        dialect="bigquery",
+                    ),
+                    schema=schema,
+                    dialect="bigquery",
+                )
+
+                cte = qualified.find(exp.CTE)
+                assert cte is not None
+                for key in ("group", "order"):
+                    if modifier_node := cte.this.args.get(key):
+                        for node in modifier_node.expressions:
+                            node = node.this if isinstance(node, exp.Ordered) else node
+                            self.assertTrue(node.is_type(exp.DType.BIGINT))
+
+                pseudo = qualified.find(exp.Pseudocolumn)
+                assert pseudo is not None
+                self.assertTrue(pseudo.is_type(exp.DType.UNKNOWN))
+
+    def test_qualify_struct_star_source_types(self):
+        for sql, expected in (
+            ("WITH c AS (SELECT s FROM t) SELECT (s).* FROM c", [(1,)]),
+            ("SELECT (s).* FROM (SELECT s FROM t) AS c", [(1,)]),
+            (
+                "WITH c AS (SELECT CAST(NULL AS STRUCT<x INT>) AS s) SELECT (s).* FROM c",
+                [(None,)],
+            ),
+            (
+                "WITH c AS (SELECT s FROM t UNION ALL SELECT s FROM t) SELECT (s).* FROM c",
+                [(1,), (1,)],
+            ),
+            ("WITH c AS (SELECT (s).*, s AS whole FROM t) SELECT (whole).* FROM c", [(1,)]),
+            (
+                "WITH RECURSIVE c AS (SELECT s FROM t UNION ALL SELECT s FROM c WHERE FALSE) SELECT (s).* FROM c",
+                [(1,)],
+            ),
+        ):
+            with self.subTest(sql=sql):
+                qualified = qualify(
+                    parse_one(sql, dialect="risingwave"),
+                    schema={"t": {"s": "STRUCT<x INT>"}},
+                    dialect="risingwave",
+                )
+                self.assertEqual(qualified.named_selects, ["x"])
+                with duckdb.connect() as connection:
+                    connection.execute("CREATE TABLE t AS SELECT STRUCT_PACK(x := 1) AS s")
+                    self.assertEqual(
+                        connection.execute(qualified.sql("duckdb")).fetchall(),
+                        expected,
+                    )
+
+        qualified = qualify(
+            parse_one(
+                "SELECT r.nested.* FROM UNNEST([STRUCT(STRUCT(1 AS x) AS nested)]) AS r",
+                dialect="bigquery",
+            ),
+            dialect="bigquery",
+        )
+        self.assertEqual(qualified.named_selects, ["x"])
+        self.assertTrue(qualified.selects[0].is_type(exp.DType.INT))
+
+    def test_qualify_struct_star_long_cte_chain(self):
+        for join in ("", "JOIN", "SEMI JOIN", "CORRELATED"):
+            with self.subTest(join=join):
+                ctes = ["c0 AS (SELECT s FROM t)"]
+                for i in range(1, 250):
+                    source = "t AS l" if join == "SEMI JOIN" else f"c{i - 1} AS l"
+                    if join == "CORRELATED":
+                        projection = "(SELECT l.s) AS s"
+                    else:
+                        projection = "l.s"
+                        if join:
+                            source += f" {join} c{i - 1} AS r ON l.s = r.s"
+                    ctes.append(f"c{i} AS (SELECT {projection} FROM {source})")
+                qualified = qualify(
+                    parse_one(
+                        f"WITH {', '.join(ctes)} SELECT (s).* FROM c249", dialect="risingwave"
+                    ),
+                    schema={"t": {"s": "STRUCT<x INT>"}},
+                    dialect="risingwave",
+                )
+                self.assertEqual(qualified.named_selects, ["x"])
+                annotate_types(
+                    qualified, schema={"t": {"s": "STRUCT<x INT>"}}, dialect="risingwave"
+                )
+                self.assertTrue(qualified.selects[0].is_type(exp.DType.INT))
+
+    def test_qualify_skips_unneeded_annotation(self):
+        schema = MappingSchema({"t": {"s": "STRUCT<x INT>"}}, dialect="risingwave")
+        for sql in (
+            "SELECT s FROM t",
+            "SELECT * FROM t",
+            "SELECT t.* FROM t",
+            "WITH c AS (SELECT s FROM t) SELECT s FROM c",
+        ):
+            with self.subTest(sql=sql):
+                annotator = TypeAnnotator(schema)
+                with patch(
+                    "sqlglot.optimizer.qualify_columns.TypeAnnotator", return_value=annotator
+                ):
+                    qualify(
+                        parse_one(sql, dialect="risingwave"), schema=schema, dialect="risingwave"
+                    )
+                self.assertFalse(annotator._visited)
+
+    def test_qualify_star_replace_types(self):
+        schema = {"t": {"s": "STRUCT<x INT64>", "a": "INT64"}, "u": {"c": "FLOAT64"}}
+        for sql, expected in (
+            ("SELECT s.*, * REPLACE ((SELECT MAX(c) FROM u) AS a) FROM t", "FLOAT64"),
+            ("SELECT s.* REPLACE (t AS x) FROM t", "STRUCT<s STRUCT<x INT64>, a INT64>"),
+        ):
+            with self.subTest(sql=sql):
+                qualified = qualify(
+                    parse_one(sql, dialect="bigquery"), schema=schema, dialect="bigquery"
+                )
+                self.assertEqual(qualified.selects[-1].type.sql("bigquery"), expected)
+
+    def test_qualify_struct_star_json_ordering(self):
+        schema = {"t": {"s": "STRUCT<x INT64>", "j": "JSON"}}
+        for key in ("Foo", "foo"):
+            with self.subTest(key=key):
+                sql = (
+                    "SELECT s.*, ANY_VALUE(JSON_VALUE(j.Foo)) AS v FROM t "
+                    f"GROUP BY 1 ORDER BY ANY_VALUE(JSON_VALUE(j.{key}))"
+                )
+                original = parse_one(sql, dialect="bigquery")
+                qualified = qualify(original.copy(), schema=schema, dialect="bigquery")
+                with duckdb.connect() as connection:
+                    connection.execute(
+                        "CREATE TABLE t AS SELECT struct_pack(x := x) AS s, j FROM (VALUES "
+                        '(1, JSON \'{"Foo":"z","foo":"a"}\'), '
+                        '(2, JSON \'{"Foo":"a","foo":"z"}\')) AS d(x, j)'
+                    )
+                    expected = [(2, "a"), (1, "z")] if key == "Foo" else [(1, "z"), (2, "a")]
+                    self.assertEqual(
+                        connection.execute(original.sql("duckdb")).fetchall(), expected
+                    )
+                    self.assertEqual(
+                        connection.execute(qualified.sql("duckdb")).fetchall(), expected
+                    )
+
+    def test_qualify_order_by_expression_types(self):
+        schema = MappingSchema({"t": {"s": "STRUCT<x INT64>", "a": "INT64"}}, dialect="bigquery")
+
+        for sql, dtype in (
+            ("SELECT s.*, a + 1 AS v FROM t GROUP BY 1, 2 ORDER BY a + 1", exp.DType.BIGINT),
+            ("SELECT s.*, FOO(a) AS v FROM t GROUP BY 1, 2 ORDER BY FOO(a)", exp.DType.UNKNOWN),
+            ("SELECT s.*, FOO(a) AS v FROM t ORDER BY 2", exp.DType.UNKNOWN),
+        ):
+            with self.subTest(sql=sql):
+                qualified = qualify(
+                    parse_one(sql, dialect="bigquery"), schema=schema, dialect="bigquery"
+                )
+                order = qualified.args["order"].expressions[0].this
+                self.assertEqual(order.name, "v")
+                self.assertTrue(order.is_type(dtype))
+
+    def test_qualify_order_by_source_columns(self):
+        schema = {"t": {"id": "INT", "email": "VARCHAR"}}
+        sql = "SELECT id AS email FROM t ORDER BY email LIKE 'a%' DESC, id"
+
+        for dialect in ("duckdb", "postgres"):
+            with self.subTest(dialect=dialect):
+                qualified = qualify(parse_one(sql, dialect=dialect), schema=schema, dialect=dialect)
+                self.assertEqual(
+                    qualified.sql(dialect),
+                    'SELECT "t"."id" AS "email" FROM "t" AS "t" ORDER BY "t"."email" LIKE \'a%\' DESC, "t"."id"',
+                )
+                scope = build_scope(qualified)
+                assert scope is not None
+                self.assertEqual(
+                    [column.sql() for column in scope.columns],
+                    ['"t"."id"', '"t"."email"', '"t"."id"'],
+                )
+                annotate_types(qualified, schema=schema)
+                order = qualified.args["order"].expressions[0].this
+                self.assertTrue(order.this.is_type(exp.DType.VARCHAR))
+                self.assertEqual(exp.Expr.load(json.loads(json.dumps(qualified.dump()))), qualified)
+
+                with duckdb.connect() as connection:
+                    connection.execute("CREATE TABLE t (id INT, email VARCHAR)")
+                    connection.execute("INSERT INTO t VALUES (1, 'b@x'), (2, 'a@x'), (3, 'c@x')")
+                    self.assertEqual(connection.execute(sql).fetchall(), [(2,), (1,), (3,)])
+                    self.assertEqual(
+                        connection.execute(qualified.sql("duckdb")).fetchall(), [(2,), (1,), (3,)]
+                    )
+
+    def test_qualify_order_by_alias_fallback(self):
+        qualified = qualify(parse_one("SELECT 1 AS x ORDER BY x + 1"), dialect="duckdb")
+        annotate_types(qualified, dialect="duckdb")
+        self.assertTrue(qualified.args["order"].expressions[0].this.is_type(exp.DType.INT))
+
+    def test_qualify_duckdb_collated_alias(self):
+        for order, expected in (
+            ("email COLLATE NOCASE", [("x",), ("y",)]),
+            ("(email) COLLATE NOCASE", [("x",), ("y",)]),
+            ("(email COLLATE NOCASE)", [("x",), ("y",)]),
+            ("email COLLATE NOCASE COLLATE NOCASE", [("y",), ("x",)]),
+            ("(email || '') COLLATE NOCASE", [("y",), ("x",)]),
+            ("(email COLLATE NOCASE) || ''", [("y",), ("x",)]),
+            ("t.email COLLATE NOCASE", [("y",), ("x",)]),
+        ):
+            with self.subTest(order=order):
+                sql = (
+                    "SELECT id AS email FROM (VALUES ('x', 'z'), ('y', 'a')) t(id, email) "
+                    f"ORDER BY {order}"
+                )
+                qualified = qualify(parse_one(sql, dialect="duckdb"), dialect="duckdb")
+                with duckdb.connect() as connection:
+                    self.assertEqual(connection.execute(sql).fetchall(), expected)
+                    self.assertEqual(
+                        connection.execute(qualified.sql("duckdb")).fetchall(), expected
+                    )
+
+        for distinct, expected in (
+            ("email COLLATE NOCASE", [("x",), ("y",)]),
+            ("(email || '') COLLATE NOCASE", [("x",)]),
+        ):
+            with self.subTest(distinct=distinct):
+                sql = (
+                    f"SELECT DISTINCT ON ({distinct}) id AS email "
+                    "FROM (VALUES ('x', 'a'), ('y', 'a')) t(id, email) ORDER BY id"
+                )
+                qualified = qualify(parse_one(sql, dialect="duckdb"), dialect="duckdb")
+                with duckdb.connect() as connection:
+                    self.assertEqual(connection.execute(sql).fetchall(), expected)
+                    self.assertEqual(
+                        connection.execute(qualified.sql("duckdb")).fetchall(), expected
+                    )
+
+    def test_qualify_order_by_ambiguous_alias(self):
+        for dialect in ("duckdb", "postgres"):
+            with self.subTest(dialect=dialect):
+                with self.assertRaisesRegex(OptimizeError, "Ambiguous column: email"):
+                    qualify(
+                        parse_one("SELECT t.id AS email FROM t CROSS JOIN u ORDER BY email || ''"),
+                        schema={
+                            "t": {"id": "INT", "email": "VARCHAR"},
+                            "u": {"email": "VARCHAR"},
+                        },
+                        dialect=dialect,
+                    )
+
+    def test_qualify_order_by_using_column(self):
+        sql = (
+            "SELECT t.email AS id, 0 AS email FROM (VALUES ('a')) t(email) "
+            "FULL JOIN (VALUES ('b')) u(email) USING (email) ORDER BY email || ''"
+        )
+        for dialect in ("duckdb", "postgres"):
+            with self.subTest(dialect=dialect):
+                qualified = qualify(parse_one(sql, dialect=dialect), dialect=dialect)
+                self.assertIsInstance(
+                    qualified.args["order"].expressions[0].this.this, exp.Coalesce
+                )
+                with duckdb.connect() as connection:
+                    self.assertEqual(connection.execute(sql).fetchall(), [("a", 0), (None, 0)])
+                    self.assertEqual(
+                        connection.execute(qualified.sql("duckdb")).fetchall(),
+                        [("a", 0), (None, 0)],
+                    )
+
+    def test_qualify_order_by_using_column_collision(self):
+        sql = (
+            "SELECT t.id AS email FROM (VALUES (1, 'b'), (2, 'a')) t(id, email) "
+            "JOIN (VALUES ('a'), ('b')) u(email) USING (email) "
+            "CROSS JOIN (VALUES ('z')) v(email) ORDER BY email || '', t.id"
+        )
+        with self.assertRaisesRegex(OptimizeError, "Ambiguous column: email"):
+            qualify(parse_one(sql, dialect="postgres"), dialect="postgres")
+
+        qualified = qualify(parse_one(sql, dialect="duckdb"), dialect="duckdb")
+        with duckdb.connect() as connection:
+            self.assertEqual(connection.execute(sql).fetchall(), [(2,), (1,)])
+            self.assertEqual(connection.execute(qualified.sql("duckdb")).fetchall(), [(2,), (1,)])
+
+    def test_qualify_order_by_alias_in_subquery(self):
+        sql = (
+            "SELECT id AS email FROM (VALUES (1, 'b'), (2, 'a')) t(id, email) "
+            "ORDER BY id - (SELECT id AS email FROM (VALUES (1), (4)) u(id) "
+            "ORDER BY email DESC LIMIT 1) * id, id"
+        )
+        for dialect in ("duckdb", "postgres"):
+            with self.subTest(dialect=dialect):
+                qualified = qualify(parse_one(sql, dialect=dialect), dialect=dialect)
+                subquery = qualified.find(exp.Subquery)
+                assert subquery is not None
+                self.assertFalse(subquery.this.args["order"].expressions[0].this.table)
+                with duckdb.connect() as connection:
+                    self.assertEqual(connection.execute(sql).fetchall(), [(2,), (1,)])
+                    self.assertEqual(
+                        connection.execute(qualified.sql("duckdb")).fetchall(), [(2,), (1,)]
+                    )
+
+    def test_qualify_json_path_argument_order(self):
+        expression = "ANY_VALUE(JSON_VALUE(j.Foo, '$') || JSON_VALUE(j.foo, '$'))"
+        tree = parse_one(
+            f"SELECT {expression} AS v FROM t GROUP BY k ORDER BY {expression}",
+            dialect="duckdb",
+        )
+        # Equal ASTs can have different argument insertion orders.
+        for node in tree.args["order"].walk():
+            node.args = dict(reversed(node.args.items()))
+        qualified = qualify(tree, schema={"t": {"k": "INT", "j": "JSON"}}, dialect="duckdb")
+        self.assertEqual(qualified.args["order"].sql("duckdb"), 'ORDER BY "v"')
+
+    def test_qualify_order_by_subquery_types(self):
+        schema = {"t": {"x": "STRING", "s": "STRUCT<a INT64>"}, "u": {"x": "INT64"}}
+
+        for table_alias in ("t", "u"):
+            for projection, ordinal in (("x", ""), ("s.*", "1, ")):
+                with self.subTest(table_alias=table_alias, projection=projection):
+                    qualified = qualify(
+                        parse_one(
+                            f"SELECT {table_alias}.{projection} FROM t AS {table_alias} "
+                            f"ORDER BY {ordinal}(SELECT MAX(u.x) FROM u)",
+                            dialect="bigquery",
+                        ),
+                        schema=schema,
+                        dialect="bigquery",
+                    )
+                    subquery = qualified.find(exp.Subquery)
+                    assert subquery is not None
+                    column = subquery.find(exp.Column)
+                    assert column is not None
+                    self.assertTrue(column.is_type(exp.DType.BIGINT))
+                    self.assertTrue(subquery.this.selects[0].is_type(exp.DType.BIGINT))
+
+    def test_qualify_snowflake_positional_column_with_visible_schema(self):
+        visible_schema = MappingSchema(
+            {"t": {"hidden": "INT", "HAS SPACE": "INT"}},
+            visible={"T": {"HAS SPACE"}},
+            dialect="snowflake",
+        )
+        self.assertEqual(
+            qualify(
+                parse_one("SELECT t.$1 FROM t", dialect="snowflake"),
+                dialect="snowflake",
+                quote_identifiers=False,
+                schema=visible_schema,
+            ).sql("snowflake"),
+            'SELECT T."HAS SPACE" AS "HAS SPACE" FROM T AS T',
+        )
+
+    def test_qualify_positional_columns_is_snowflake_only(self):
+        expression = parse_one(
+            "WITH t AS (SELECT 1 AS a) SELECT t.$1 FROM t",
+            dialect="postgres",
+        )
+
+        self.assertEqual(
+            qualify(
+                expression,
+                dialect="postgres",
+                allow_partial_qualification=True,
+                quote_identifiers=False,
+            ).sql("postgres"),
+            "WITH t AS (SELECT 1 AS a) SELECT t.$1 AS _col_0 FROM t AS t",
+        )
+
+    def test_qualify_snowflake_positional_column_out_of_range(self):
+        sql = "WITH t AS (SELECT 1 AS a) SELECT t.$2 FROM t"
+
+        with self.assertRaisesRegex(
+            OptimizeError, r"Positional reference \$2 is out of range for source 'T'"
+        ):
+            qualify(
+                parse_one(sql, dialect="snowflake"),
+                dialect="snowflake",
+            )
+
+        expression = qualify(
+            parse_one(sql, dialect="snowflake"),
+            dialect="snowflake",
+            allow_partial_qualification=True,
+            quote_identifiers=False,
+        )
+
+        self.assertEqual(
+            expression.sql("snowflake"),
+            "WITH T AS (SELECT 1 AS A) SELECT T.$2 AS _COL_0 FROM T AS T",
+        )
+
+    def test_qualify_star_rename_unexpanded(self):
+        for sql, expand_stars in (
+            ("SELECT * RENAME(b AS new_b) FROM x FULL JOIN y USING (b)", False),
+            (
+                "SELECT * RENAME(b AS new_b) FROM (SELECT a, a, b FROM x) AS x "
+                "FULL JOIN y USING (b)",
+                True,
+            ),
+        ):
+            with self.subTest(sql=sql):
+                qualified = qualify(
+                    parse_one(sql),
+                    schema=self.schema,
+                    expand_stars=expand_stars,
+                    quote_identifiers=False,
+                )
+                self.assertEqual(qualified.expressions[0].sql(), "* RENAME (b AS new_b)")
+
+    def test_qualify_star_replace_rename_unexpanded(self):
+        qualified = qualify(
+            parse_one(
+                "SELECT * REPLACE(b * 2 AS b) RENAME(b AS new_b) "
+                "FROM x FULL JOIN y USING (b) CROSS JOIN (SELECT 1 AS c, 2 AS c) AS z",
+                dialect="snowflake",
+            ),
+            schema=self.schema,
+            dialect="snowflake",
+            quote_identifiers=False,
+        )
+        self.assertEqual(
+            qualified.expressions[0].sql("snowflake"),
+            "* REPLACE (COALESCE(X.B, Y.B) * 2 AS B) RENAME (B AS NEW_B)",
+        )
+
+    def test_qualify_star_rename_quoted(self):
+        schema = {"x": {"b": "INT"}, "y": {"b": "INT"}}
+        for source, selection, qualified_source in (
+            ("x", "X.B", "X AS X"),
+            (
+                "x FULL JOIN y USING (b)",
+                "COALESCE(X.B, Y.B)",
+                "X AS X FULL JOIN Y AS Y ON X.B = Y.B",
+            ),
+        ):
+            for name in ("mixedCase", "B"):
+                for replace in (False, True):
+                    with self.subTest(source=source, name=name, replace=replace):
+                        modifier = " REPLACE(b * 2 AS b)" if replace else ""
+                        sql = f'SELECT *{modifier} RENAME(b AS "{name}") FROM {source}'
+                        qualified = qualify(
+                            parse_one(sql, dialect="snowflake"),
+                            schema=schema,
+                            dialect="snowflake",
+                            quote_identifiers=False,
+                        )
+                        expected = selection + " * 2" if replace else selection
+                        self.assertEqual(
+                            qualified.sql("snowflake"),
+                            f'SELECT {expected} AS "{name}" FROM {qualified_source}',
+                        )
+
+    def test_qualify_columns_using_after_outer_join(self):
+        source = "(VALUES (1, 'c1'), (2, 'c2'), (2, 'c3'), (3, 'c4'), (NULL, 'cn')) AS c(k, vc)"
+        for side in ("FULL", "RIGHT"):
+            for join in (
+                f"JOIN {source} USING (k)",
+                f"LEFT JOIN {source} USING (k)",
+                f"FULL JOIN {source} USING (k)",
+                f"SEMI JOIN {source} USING (k)",
+                f"ANTI JOIN {source} USING (k)",
+                f"ANTI JOIN (VALUES (0)) AS d(k) USING (k) JOIN {source} USING (k)",
+                f"NATURAL JOIN {source}",
+            ):
+                with self.subTest(side=side, join=join):
+                    sql = (
+                        "SELECT * FROM (VALUES (1, 'a1'), (NULL, 'an')) AS a(k, va) "
+                        f"{side} JOIN (VALUES (1, 'b1'), (2, 'b2'), (NULL, 'bn')) AS b(k, vb) "
+                        f"USING (k) {join}"
+                    )
+                    expected = self.conn.execute(sql).fetchall()
+                    for transform in (qualify, optimizer.optimize):
+                        with self.subTest(transform=transform.__name__):
+                            transformed = transform(parse_one(sql, read="duckdb"), dialect="duckdb")
+                            self.assertCountEqual(
+                                self.conn.execute(transformed.sql("duckdb")).fetchall(), expected
+                            )
 
     def test_qualify_columns__with_invisible(self):
         schema = MappingSchema(self.schema, {"x": {"a"}, "y": {"b"}, "z": {"b"}})
@@ -788,10 +2104,12 @@ class TestOptimizer(unittest.TestCase):
 
     def test_qualify_columns__invalid(self):
         for sql in load_sql_fixtures("optimizer/qualify_columns__invalid.sql"):
-            with self.subTest(sql):
+            sql, meta = _extract_meta(sql)
+            dialect = meta.get("dialect")
+            with self.subTest(sql=sql, dialect=dialect):
                 with self.assertRaises((OptimizeError, SchemaError)):
                     expression = optimizer.qualify_columns.qualify_columns(
-                        parse_one(sql), schema=self.schema
+                        parse_one(sql, dialect=dialect), schema=self.schema, dialect=dialect
                     )
                     optimizer.qualify_columns.validate_qualify_columns(expression)
 
@@ -844,6 +2162,11 @@ class TestOptimizer(unittest.TestCase):
         self.assertIn("Column 'nonexistent' could not be resolved", error_msg)
         self.assertNotIn(f"{ANSI_UNDERLINE}nonexistent{ANSI_RESET}", error_msg)
 
+    def test_extract_meta_schema_directive(self):
+        sql, meta = _extract_meta('# schema: {"t": {"a": "INT", "b": "TEXT"}}\nSELECT a FROM t')
+        self.assertEqual(sql, "SELECT a FROM t")
+        self.assertEqual(json.loads(meta["schema"]), {"t": {"a": "INT", "b": "TEXT"}})
+
     def test_normalize_identifiers(self):
         self.check_file(
             "normalize_identifiers",
@@ -868,6 +2191,15 @@ class TestOptimizer(unittest.TestCase):
         union_sql = "SELECT 1 UNION ALL " * 1000 + "SELECT 1"
         expression = parse_one(union_sql)
         self.assertEqual(optimizer.simplify.simplify(expression).sql(), union_sql)
+
+        expression = parse_one(
+            "CAST('2020-01-01' AS DATE) + INTERVAL '1' DAY = CAST('2020-01-02' AS DATE)"
+        )
+        expression.find(exp.Interval).set("this", exp.Literal.number("1e1000000000"))
+        self.assertEqual(
+            simplify(expression).sql(),
+            "CAST('2020-01-01' AS DATE) + INTERVAL 1e1000000000 DAY = CAST('2020-01-02' AS DATE)",
+        )
 
         # Ensure simplify mutates the AST properly
         expression = parse_one("SELECT 1 + 2")
@@ -903,6 +2235,18 @@ class TestOptimizer(unittest.TestCase):
             "CONCAT_WS(' ', a, NULL, 'b c')", simplified_concat_ws.sql(dialect="duckdb")
         )
 
+        # DuckDB's || coerces its args to strings, so the "safe" flag must survive simplification
+        # for the transpiled CONCAT to keep coercing in stricter dialects like Presto
+        dpipe = parse_one("x || 'a' || 'b'", read="duckdb")
+        simplified_dpipe = optimizer.simplify.simplify(dpipe)
+
+        self.assertEqual(simplified_dpipe.args["safe"], True)
+        self.assertEqual("x || 'ab'", simplified_dpipe.sql(dialect="duckdb"))
+        self.assertEqual(
+            "CONCAT(CAST(x AS VARCHAR), CAST('ab' AS VARCHAR))",
+            simplified_dpipe.sql(dialect="presto"),
+        )
+
         anon_unquoted_str = parse_one("anonymous(x, y)")
         self.assertEqual(optimizer.simplify.gen(anon_unquoted_str), "ANONYMOUS(x,y)")
 
@@ -917,6 +2261,21 @@ class TestOptimizer(unittest.TestCase):
 
         anon_quoted = parse_one('"anonymous"(x, y)')
         self.assertEqual(optimizer.simplify.gen(anon_quoted), '"anonymous"(x,y)')
+
+        # Literal and identifier content must be escaped so it can't forge structure,
+        # e.g. the single literal 'x'',''y' vs the two literals 'x', 'y'
+        self.assertNotEqual(
+            optimizer.simplify.gen(parse_one("v IN ('x'',''y')")),
+            optimizer.simplify.gen(parse_one("v IN ('x', 'y')")),
+        )
+        self.assertEqual(optimizer.simplify.gen(parse_one("'''a'''")), "'''a'''")
+        self.assertEqual(optimizer.simplify.gen(parse_one('"a""b"')), '"a""b"')
+        self.assertEqual(optimizer.simplify.gen(parse_one('"an""on"(x)')), '"an""on"(x)')
+
+        raw_in = parse_one("v IN (r'a', r'b')", read="spark")
+        forged = parse_one("v IN (r'x')", read="spark")
+        forged.find(exp.RawString).set("this", "a,RAWSTRING :this,b")
+        self.assertNotEqual(optimizer.simplify.gen(raw_in), optimizer.simplify.gen(forged))
 
         with self.assertRaises(ValueError) as e:
             anon_invalid = exp.Anonymous(this=5)
@@ -945,13 +2304,79 @@ class TestOptimizer(unittest.TestCase):
         self.assertEqual(
             optimizer.simplify.gen(sql),
             """
-SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:expression,SELECT :expressions,2,:distinct,True,:alias, AS cte,CTE :this,SELECT :expressions,WINDOW :this,ROW(),:partition_by,y,:over,OVER,:from_,FROM ((SELECT :expressions,1):limit,LIMIT :expression,10),:alias, AS cte2,:expressions,STAR,a + 1,a DIV 1,FILTER("B",LAMBDA :this,x + y,:expressions,x,y),:from_,FROM (z AS z:joins,JOIN :this,z,:kind,CROSS) AS f(a),:joins,JOIN :this,a.b.c.d.e.f.g,:side,LEFT,:using,n,:order,ORDER :expressions,ORDERED :this,1,:nulls_first,True
+SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:expression,SELECT :expressions,2,:distinct,True,:alias, AS cte,CTE :this,SELECT :expressions,WINDOW :this,ROW(),:partition_by,y,:over,'OVER',:from_,FROM ((SELECT :expressions,1):limit,LIMIT :expression,10),:alias, AS cte2,:expressions,STAR,a + 1,a DIV 1,FILTER("B",LAMBDA :this,x + y,:expressions,x,y),:from_,FROM (z AS z:joins,JOIN :this,z,:kind,'CROSS') AS f(a),:joins,JOIN :this,a.b.c.d.e.f.g,:side,'LEFT',:using,n,:order,ORDER :expressions,ORDERED :this,1,:nulls_first,True
 """.strip(),
         )
         self.assertEqual(
             optimizer.simplify.gen(parse_one("select item_id /* description */"), comments=True),
             "SELECT :expressions,item_id /* description */",
         )
+
+    def test_simplify_conditional_result_type(self):
+        for sql, folds in (
+            ("IF(TRUE, 7, 2)", True),
+            ("IF(TRUE, 7, 1.5)", False),
+            ("IF(TRUE, 7::DECIMAL(5, 2), 2::DECIMAL(5, 2))", False),
+            ("CASE WHEN FALSE THEN 0::BIGINT ELSE 2147483647::INT END", False),
+        ):
+            with self.subTest(sql=sql):
+                expr = parse_one(sql, read="duckdb")
+                self.assertEqual(optimizer.simplify.simplify(expr.copy(), dialect="duckdb"), expr)
+                annotated = annotate_types(expr.copy(), dialect="duckdb")
+                reduced = optimizer.simplify.simplify(annotated, dialect="duckdb")
+                self.assertEqual(reduced != expr, folds)
+
+        partial = annotate_types(parse_one("CASE WHEN p THEN 1 WHEN TRUE THEN 2 ELSE 3 END"))
+        partial.args["ifs"][0].args["true"].type = None
+        self.assertEqual(optimizer.simplify.simplify(partial.copy()), partial)
+
+    def test_sqlite_date_datetime_comparison(self):
+        sql = "SELECT DATE('2024-02-01') = CAST('2024-02-01 00:00:00' AS DATETIME)"
+        optimized = optimizer.optimize(sql, dialect="sqlite").sql("sqlite")
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        self.assertEqual(connection.execute(sql).fetchone(), (0,))
+        self.assertEqual(connection.execute(optimized).fetchone(), (0,))
+
+    def test_simplify_temporal_comparison_without_types(self):
+        expr = parse_one("TO_DATE('2024-02-01') < TO_DATE('2024-02-02')", read="databricks")
+        self.assertEqual(optimizer.simplify.simplify(expr.copy(), dialect="databricks"), expr)
+        annotate_types(expr, dialect="databricks")
+        self.assertEqual(optimizer.simplify.simplify(expr, dialect="databricks"), exp.true())
+
+    def test_simplify_string_comparisons(self):
+        with duckdb.connect() as conn:
+            for dtype in (None, "UNKNOWN", "INT", "DECIMAL(10, 2)", "TEXT"):
+                column_type = dtype if dtype not in (None, "UNKNOWN") else "INT"
+                conn.execute(f"CREATE OR REPLACE TABLE x (a {column_type})")
+                conn.execute("INSERT INTO x VALUES (9), (10), (11), (NULL)")
+                schema = {"x": {"a": dtype}} if dtype else None
+
+                for predicate, text_expected in (
+                    ("x.a > '10' AND x.a > '9'", "x.a > '9'"),
+                    ("x.a > '10' OR x.a > '9'", "x.a > '10'"),
+                    ("x.a < '10' AND x.a < '9'", "x.a < '10'"),
+                    ("x.a < '10' OR x.a < '9'", "x.a < '9'"),
+                    ("x.a < '9' AND x.a = '10'", "x.a = '10'"),
+                ):
+                    with self.subTest(dtype=dtype, predicate=predicate):
+                        sql = f"SELECT x.a, {predicate} AS p FROM x ORDER BY x.a"
+                        expression = parse_one(sql, dialect="duckdb")
+                        if dtype:
+                            annotate_types(expression, schema=schema, dialect="duckdb")
+
+                        simplified = optimizer.simplify.simplify(expression, dialect="duckdb")
+                        self.assertEqual(
+                            simplified.selects[1].this.sql(),
+                            text_expected if dtype == "TEXT" else predicate,
+                        )
+                        expected = conn.execute(sql).fetchall()
+                        self.assertEqual(
+                            conn.execute(simplified.sql("duckdb")).fetchall(), expected
+                        )
+
+                        optimized = optimizer.optimize(sql, schema=schema, dialect="duckdb")
+                        self.assertEqual(conn.execute(optimized.sql("duckdb")).fetchall(), expected)
 
     def test_simplify_nested(self):
         sql = """
@@ -976,8 +2401,393 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
     def test_unnest_subqueries(self):
         self.check_file("unnest_subqueries", optimizer.unnest_subqueries.unnest_subqueries)
 
+    def test_unnest_trino_group_by_auto(self):
+        for query in (
+            "SELECT x.a, (SELECT COUNT(*) AS n FROM y WHERE y.b = x.a GROUP BY AUTO) FROM x",
+            "SELECT x.a FROM x WHERE EXISTS (SELECT COUNT(*) FROM y WHERE y.b = x.a GROUP BY ALL y.b, AUTO)",
+        ):
+            with self.subTest(query):
+                expression = parse_one(query, dialect="trino")
+                self.assertEqual(
+                    optimizer.unnest_subqueries.unnest_subqueries(expression.copy()), expression
+                )
+
+    def test_unnest_scalar_cardinality(self):
+        sql = "SELECT (SELECT y.b FROM y) + 1 AS c, RANK() OVER (ORDER BY x.a) AS r FROM x ORDER BY x.a"
+        rewritten = optimizer.optimize(sql, dialect="sqlite", schema=self.schema).sql("sqlite")
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.executescript(
+            "CREATE TABLE x(a INT); INSERT INTO x VALUES (1), (2); CREATE TABLE y(b INT)"
+        )
+        for values, expected in (
+            ([], [(None, 1), (None, 2)]),
+            ([(None,)], [(None, 1), (None, 2)]),
+            ([(4,), (4,)], [(5, 1), (5, 2)]),
+        ):
+            with self.subTest(values=values):
+                conn.execute("DELETE FROM y")
+                conn.executemany("INSERT INTO y VALUES (?)", values)
+                self.assertEqual(conn.execute(sql).fetchall(), expected)
+                self.assertEqual(conn.execute(rewritten).fetchall(), expected)
+
+    def test_unnest_case_when_where(self):
+        for condition in (
+            "x.a IN (SELECT y.b FROM y)",
+            "x.a IN (SELECT y.b FROM y WHERE FALSE)",
+            "(x.a = ANY (SELECT y.b FROM y)) AND x.b > 1 OR x.b = 1",
+        ):
+            sql = f"SELECT x.a FROM x WHERE CASE WHEN {condition} THEN 1 ELSE 0 END = 1"
+            with self.subTest(sql=sql):
+                expression = qualify(parse_one(sql), schema=self.schema)
+                rewritten = optimizer.unnest_subqueries.unnest_subqueries(expression)
+                self.assertIsNone(rewritten.find(exp.In, exp.Any))
+                self.assertCountEqual(
+                    self.conn.execute(rewritten.sql("duckdb")).fetchall(),
+                    self.conn.execute(sql).fetchall(),
+                )
+
+    def test_unnest_case_when_scope(self):
+        predicate = "x.a IN (SELECT y.b FROM y)"
+        case = f"CASE WHEN {predicate} THEN 1 ELSE 0 END"
+        for sql in (
+            f"SELECT x.a FROM x WHERE CASE FALSE WHEN ({predicate}) THEN TRUE ELSE FALSE END",
+            f"SELECT x.a FROM x WHERE CASE WHEN TRUE THEN ({predicate}) ELSE FALSE END",
+            f"SELECT x.a FROM x WHERE CASE WHEN FALSE THEN TRUE ELSE ({predicate}) END",
+            f"SELECT x.a FROM x WHERE CASE WHEN NOT ({predicate}) THEN 1 ELSE 0 END = 1",
+            f"SELECT x.a, {case} FROM x GROUP BY x.a",
+            f"SELECT x.a FROM x JOIN x AS x2 ON {case} = 0",
+        ):
+            with self.subTest(sql=sql):
+                expression = qualify(parse_one(sql), schema=self.schema)
+                self.assertEqual(
+                    optimizer.unnest_subqueries.unnest_subqueries(expression.copy()), expression
+                )
+
+    def test_optimize_scalar_subquery_predicates(self):
+        schema = {"x": {"id": "INT", "ref": "INT"}, "y": {"id": "INT", "val": "INT"}}
+        with duckdb.connect() as connection:
+            connection.execute("CREATE TABLE x (id INT, ref INT)")
+            connection.execute("INSERT INTO x VALUES (1, 10), (2, 20), (3, NULL), (4, 30)")
+            connection.execute("CREATE TABLE y (id INT, val INT)")
+            connection.execute("INSERT INTO y VALUES (10, NULL), (20, 5)")
+            for value in ("y.val", "y.val + 1"):
+                for predicate, expected in (
+                    ("IS NULL", [(1,), (3,), (4,)]),
+                    ("> 1", [(2,)]),
+                    ("IN (5, 6)", [(2,)]),
+                    ("= ANY (SELECT 5 UNION ALL SELECT 6)", [(2,)]),
+                    ("< ANY (SELECT y2.id FROM y AS y2 WHERE y2.id = x.ref)", [(2,)]),
+                    ("> ANY (SELECT y2.val - 1 FROM y AS y2 WHERE y2.id = x.ref)", [(2,)]),
+                    (
+                        "< ALL (SELECT y2.id FROM y AS y2 WHERE y2.id = x.ref)",
+                        [(2,), (3,), (4,)],
+                    ),
+                    (
+                        "< ALL (SELECT y2.val + 2 FROM y AS y2 WHERE y2.id = x.ref)",
+                        [(2,), (3,), (4,)],
+                    ),
+                ):
+                    for group in ("", " GROUP BY y.id, y.val"):
+                        sql = (
+                            "SELECT x.id FROM x WHERE "
+                            f"(SELECT {value} FROM y WHERE y.id = x.ref{group}) {predicate}"
+                        )
+                        with self.subTest(sql=sql):
+                            self.assertCountEqual(connection.execute(sql).fetchall(), expected)
+                            optimized = optimizer.optimize(sql, schema=schema, dialect="duckdb")
+                            self.assertCountEqual(
+                                connection.execute(optimized.sql("duckdb")).fetchall(), expected
+                            )
+
+    def test_optimize_scalar_subquery_predicate_multiple_rows(self):
+        schema = {"x": {"id": "INT"}, "y": {"id": "INT", "val": "INT"}}
+        with duckdb.connect() as connection:
+            connection.execute("CREATE TABLE x (id INT)")
+            connection.execute("INSERT INTO x VALUES (1)")
+            connection.execute("CREATE TABLE y (id INT, val INT)")
+            connection.execute("INSERT INTO y VALUES (1, NULL), (1, 5)")
+            for predicate in (
+                "IS NULL",
+                "> 1",
+                "IN (5, 6)",
+                "= ANY (SELECT 5)",
+                "> ANY (SELECT y2.id FROM y AS y2 WHERE y2.id = x.id)",
+                "< ALL (SELECT y2.id FROM y AS y2 WHERE y2.id = x.id)",
+            ):
+                sql = (
+                    f"SELECT x.id FROM x WHERE (SELECT y.val FROM y WHERE y.id = x.id) {predicate}"
+                )
+                optimized = optimizer.optimize(sql, schema=schema, dialect="duckdb").sql("duckdb")
+                for query in (sql, optimized):
+                    with self.subTest(query=query):
+                        with self.assertRaisesRegex(
+                            duckdb.InvalidInputException, "More than one row"
+                        ):
+                            connection.execute(query).fetchall()
+
+    def test_optimize_scalar_subquery_key_predicates(self):
+        schema = {"x": {"id": "INT", "ref": "INT"}, "y": {"id": "INT"}}
+        with duckdb.connect() as connection:
+            connection.execute("CREATE TABLE x (id INT, ref INT)")
+            connection.execute("INSERT INTO x VALUES (2, 10), (10, 10)")
+            connection.execute("CREATE TABLE y (id INT)")
+            connection.execute("INSERT INTO y VALUES (10)")
+
+            for values in (
+                "(SELECT y.id FROM y WHERE y.id = x.ref), 2",
+                "(SELECT y.id FROM y WHERE y.id = x.ref), (SELECT 2)",
+                "(SELECT 2), (SELECT y.id FROM y WHERE y.id = x.ref)",
+                "(SELECT 10), (SELECT 2)",
+            ):
+                sql = f"SELECT x.id FROM x WHERE x.id IN ({values})"
+                optimized = optimizer.optimize(sql, schema=schema, dialect="duckdb").sql("duckdb")
+                for query in (sql, optimized):
+                    with self.subTest(query=query):
+                        self.assertCountEqual(connection.execute(query).fetchall(), [(2,), (10,)])
+
+            connection.execute("INSERT INTO y VALUES (10)")
+            sql = "SELECT x.id FROM x WHERE (SELECT y.id FROM y WHERE y.id = x.ref) > 1"
+            optimized = optimizer.optimize(sql, schema=schema, dialect="duckdb").sql("duckdb")
+            for query in (sql, optimized):
+                with self.subTest(query=query):
+                    with self.assertRaisesRegex(duckdb.InvalidInputException, "More than one row"):
+                        connection.execute(query).fetchall()
+
+    def test_unnest_positional_join_predicates(self):
+        for dialect, kind in (("duckdb", "POSITIONAL"), ("clickhouse", "PASTE")):
+            for predicate in (
+                "y.b IN (SELECT z.b AS b FROM z)",
+                "y.b = ANY (SELECT z.b AS b FROM z)",
+            ):
+                sql = f"SELECT x.a, w.d FROM x JOIN y ON x.a = y.b AND {predicate} {kind} JOIN w"
+                with self.subTest(sql=sql, dialect=dialect):
+                    expression = parse_one(sql, dialect=dialect)
+                    self.assertEqual(
+                        optimizer.unnest_subqueries.unnest_subqueries(expression.copy()), expression
+                    )
+
+            expression = parse_one(
+                f"SELECT x.a, w.d FROM x {kind} JOIN w "
+                "JOIN y ON x.a = y.b AND y.b IN (SELECT z.b AS b FROM z)",
+                dialect=dialect,
+            )
+            self.assertIsNone(
+                optimizer.unnest_subqueries.unnest_subqueries(expression).find(exp.In)
+            )
+
+    def test_optimize_in_nulls(self):
+        for where in (
+            "",
+            " WHERE y.b IS NOT NULL",
+            " WHERE y.b IS NULL",
+            " WHERE FALSE",
+            " WHERE y.c = x.a",
+            " WHERE y.b = x.a",
+        ):
+            for predicate in (
+                f"x.a IN (SELECT y.b FROM y{where})",
+                f"x.a = ANY (SELECT y.b FROM y{where})",
+            ):
+                for sql in (
+                    f"SELECT x.a, {predicate} AS r FROM x",
+                    f"SELECT x.a, NOT ({predicate}) AS r FROM x",
+                    f"SELECT x.a, ({predicate}) AND x.a > 1 AS r FROM x",
+                    f"SELECT x.a, ({predicate}) OR x.a > 1 AS r FROM x",
+                    f"SELECT x.a FROM x WHERE NOT ({predicate})",
+                    f"SELECT x.a FROM x WHERE NOT (({predicate}) AND x.a > 1)",
+                    f"SELECT x.a FROM x WHERE ({predicate}) IS NULL",
+                    f"SELECT x.a FROM x WHERE COALESCE(({predicate}), TRUE)",
+                    f"SELECT x.a FROM x WHERE ({predicate}) = FALSE",
+                    f"SELECT x.a FROM x WHERE ({predicate}) AND x.a > 1",
+                    f"SELECT x.a FROM x WHERE ({predicate}) OR x.a > 1",
+                    f"SELECT x.a FROM x JOIN x AS x2 ON x.b = x2.b AND ({predicate}) = FALSE",
+                    "SELECT x.a FROM x QUALIFY ROW_NUMBER() OVER (ORDER BY x.a) > 0 "
+                    f"AND ({predicate}) = FALSE",
+                    f"SELECT x.a FROM x GROUP BY x.a HAVING ({predicate}) IS NULL",
+                    f"SELECT x.a FROM x ORDER BY ({predicate}), x.a",
+                ):
+                    with self.subTest(sql=sql):
+                        optimized = optimizer.optimize(sql, schema=self.schema, dialect="duckdb")
+                        expected = self.conn.execute(sql).fetchall()
+                        actual = self.conn.execute(optimized.sql("duckdb")).fetchall()
+                        if "ORDER BY" in sql:
+                            self.assertEqual(actual, expected)
+                        else:
+                            self.assertCountEqual(actual, expected)
+
+    def test_optimize_uncorrelated_exists(self):
+        for subquery in (
+            "SELECT y.b FROM y",
+            "SELECT y.b FROM y WHERE y.b IS NULL",
+            "SELECT y.b FROM y WHERE FALSE",
+            "SELECT SUM(y.b) FROM y WHERE FALSE",
+            "SELECT y.b FROM y LIMIT 0",
+            "SELECT y.b FROM y LIMIT 1 OFFSET 1",
+            "SELECT y.b FROM y UNION ALL SELECT z.b FROM z",
+        ):
+            for sql in (
+                f"SELECT x.a, COUNT(*) AS n, EXISTS ({subquery}) AS e FROM x GROUP BY x.a",
+                f"SELECT COUNT(*) AS n, EXISTS ({subquery}) AS e FROM x",
+                f"SELECT COUNT(*) AS n, EXISTS ({subquery}) AS e FROM x WHERE FALSE",
+                f"SELECT COUNT(*), SUM(CASE WHEN EXISTS ({subquery}) THEN 1 ELSE 0 END) FROM x",
+                f"SELECT COUNT(*), SUM(CASE WHEN NOT EXISTS ({subquery}) THEN 1 ELSE 0 END) FROM x",
+                f"SELECT x.a, COUNT(*) AS n FROM x GROUP BY x.a HAVING EXISTS ({subquery})",
+            ):
+                with self.subTest(sql=sql):
+                    optimized = optimizer.optimize(sql, schema=self.schema, dialect="duckdb")
+                    self.assertCountEqual(
+                        self.conn.execute(sql).fetchall(),
+                        self.conn.execute(optimized.sql("duckdb")).fetchall(),
+                    )
+
+    def test_optimize_correlated_all(self):
+        with duckdb.connect() as connection:
+            connection.execute("CREATE TABLE x (a INT, b INT)")
+            connection.execute("CREATE TABLE y (b INT, c INT)")
+            connection.execute(
+                "INSERT INTO x VALUES (1, 1), (2, 2), (3, 3), (NULL, 4), "
+                "(5, 5), (6, 6), (NULL, 7), (8, NULL)"
+            )
+            connection.execute(
+                "INSERT INTO y VALUES (1, 1), (NULL, 2), (0, 4), "
+                "(1, 5), (NULL, 5), (7, 6), (NULL, 6)"
+            )
+            for column in ("b", "c"):
+                for op in ("=", "<>", ">", ">=", "<", "<="):
+                    predicate = f"x.a {op} ALL (SELECT y.{column} FROM y WHERE y.c = x.b)"
+                    for sql in (
+                        f"SELECT x.a, x.b, {predicate} AS r FROM x",
+                        f"SELECT x.a, x.b, {predicate} AND x.b = 1 AS r FROM x",
+                        f"SELECT x.a, x.b FROM x WHERE {predicate}",
+                        f"SELECT x.a, x.b FROM x WHERE NOT ({predicate})",
+                        f"SELECT x.a, x.b FROM x WHERE NOT {predicate}",
+                    ):
+                        with self.subTest(sql=sql):
+                            optimized = optimizer.optimize(
+                                sql, schema=self.schema, dialect="duckdb"
+                            )
+                            self.assertIsNone(optimized.find(exp.All))
+                            self.assertCountEqual(
+                                connection.execute(sql).fetchall(),
+                                connection.execute(optimized.sql("duckdb")).fetchall(),
+                            )
+
+    def test_optimize_subqueries_in_aggregates(self):
+        for projection in (
+            "SUM(CASE WHEN x.a = (SELECT LENGTH(w.d) FROM w WHERE w.e = 'b') THEN 1 ELSE 0 END)",
+            "SUM((SELECT LENGTH(w.d) FROM w WHERE w.e = 'b'))",
+        ):
+            for group_by in ("", " GROUP BY x.b"):
+                sql = f"SELECT {projection} FROM x{group_by}"
+                with self.subTest(sql=sql):
+                    optimized = optimizer.optimize(sql, schema=self.schema, dialect="duckdb")
+                    self.assertCountEqual(
+                        self.conn.execute(sql).fetchall(),
+                        self.conn.execute(optimized.sql("duckdb")).fetchall(),
+                    )
+
+    def test_optimize_subqueries_in_join_on(self):
+        for sql in (
+            "SELECT x.a, y.b FROM x LEFT JOIN y ON x.a = y.b "
+            "AND y.b IN (SELECT z.b FROM y AS z WHERE z.b = 2)",
+            "SELECT x.a, y.b FROM x JOIN y ON x.a = y.b "
+            "OR y.b IN (SELECT z.b FROM y AS z WHERE z.b > 100)",
+            "SELECT x.a, y.b FROM x LEFT JOIN y "
+            "ON y.b = (SELECT MAX(z.b) FROM y AS z WHERE z.b = x.a)",
+            "SELECT x.a, y.b FROM x LEFT JOIN y ON y.b = (SELECT MAX(z.b) FROM y AS z)",
+        ):
+            with self.subTest(sql=sql):
+                optimized = optimizer.optimize(sql, schema=self.schema, dialect="duckdb")
+                self.assertCountEqual(
+                    self.conn.execute(sql).fetchall(),
+                    self.conn.execute(optimized.sql("duckdb")).fetchall(),
+                )
+
     def test_pushdown_predicates(self):
         self.check_file("pushdown_predicates", optimizer.pushdown_predicates.pushdown_predicates)
+
+    def test_optimize_distinct_on_predicates(self):
+        subquery = (
+            "SELECT DISTINCT ON (k) id, k, v FROM "
+            "(VALUES (1, 1, 0), (2, 1, 1), (3, 2, 0), (4, 2, 3)) AS t(id, k, v) "
+            "ORDER BY k, id"
+        )
+        for dialect in ("duckdb", "postgres"):
+            for sql in (
+                f"SELECT sub.id, sub.v FROM ({subquery}) AS sub WHERE sub.v > 0",
+                f"WITH sub AS ({subquery}) SELECT sub.id, sub.v FROM sub WHERE sub.v > 0",
+                f"SELECT sub.id, sub.v FROM ({subquery}) AS sub "
+                "WHERE (sub.k = 1 AND sub.v > 0) OR (sub.k = 2 AND sub.v > 1)",
+                f"SELECT x.k, sub.id FROM (VALUES (1), (2)) AS x(k) JOIN ({subquery}) AS sub "
+                "ON x.k = sub.k AND sub.v > 0",
+                f"SELECT x.k, sub.id FROM (VALUES (1), (2)) AS x(k) LEFT JOIN ({subquery}) AS sub "
+                "ON x.k = sub.k AND sub.v > 0",
+            ):
+                with self.subTest(sql=sql, dialect=dialect):
+                    optimized = optimizer.optimize(sql, dialect=dialect)
+                    self.assertCountEqual(
+                        self.conn.execute(sql).fetchall(),
+                        self.conn.execute(optimized.sql("duckdb")).fetchall(),
+                    )
+
+    def test_optimize_special_joins(self):
+        for sql in (
+            "SELECT x.a, y.b FROM x ASOF JOIN y ON x.a >= y.b WHERE y.b = 2",
+            "SELECT x.a, y.b FROM x ASOF JOIN (SELECT b FROM y) AS y ON x.a >= y.b WHERE y.b = 2",
+            "SELECT x.a, y.b FROM x ASOF LEFT JOIN y ON x.a >= y.b "
+            "WHERE (x.a = 2 AND y.b = 2) OR (x.a = 3 AND y.b = 2)",
+            "SELECT x.a, y.b FROM x CROSS JOIN y AS z ASOF JOIN y ON x.a >= y.b AND z.c = y.c",
+            "SELECT x.a, y.b FROM x POSITIONAL JOIN y WHERE y.b = 3",
+            "SELECT x.a, y.b FROM x POSITIONAL JOIN (SELECT b FROM y) AS y WHERE y.b = 3",
+            "SELECT x.a, y.b FROM (SELECT a FROM x) AS x POSITIONAL JOIN y WHERE x.a = 3",
+            "SELECT x.a, y.b FROM x POSITIONAL JOIN y "
+            "WHERE (x.a = 2 AND y.b = 2) OR (x.a = 3 AND y.b = 4)",
+            "SELECT x.a, y.b FROM x POSITIONAL JOIN (SELECT b FROM y WHERE b = 3) AS y",
+            "SELECT x.a, y.b FROM (SELECT a FROM x WHERE a = 2) AS x POSITIONAL JOIN y",
+            "WITH s AS (SELECT b FROM y WHERE b = 3) SELECT x.a, s.b FROM x POSITIONAL JOIN s",
+            "WITH s AS (SELECT a FROM x WHERE a = 2) SELECT s.a, y.b FROM s POSITIONAL JOIN y",
+            "SELECT y.b, x.v FROM y POSITIONAL JOIN (SELECT COALESCE(a, 0) AS v FROM x) AS x",
+            "SELECT x.v, y.b FROM (SELECT COALESCE(a, 0) AS v FROM x) AS x POSITIONAL JOIN y",
+            "SELECT x.a, y.b FROM x POSITIONAL JOIN (SELECT b FROM y ORDER BY b DESC) AS y",
+            "SELECT z.b FROM z POSITIONAL JOIN (SELECT 1 AS a) AS x",
+            "SELECT x.a, y.b FROM ((SELECT a FROM x WHERE a = 2) AS x POSITIONAL JOIN y)",
+            "SELECT x.a, y.b FROM (x POSITIONAL JOIN (SELECT b FROM y WHERE b = 3) AS y)",
+            "WITH s AS (SELECT a FROM x WHERE a = 2) SELECT s.a, y.b FROM (s POSITIONAL JOIN y)",
+            "SELECT x.a, y.b FROM (x POSITIONAL JOIN y) JOIN y AS z ON x.a = z.b WHERE y.b = 3",
+            "SELECT x.a, y.b FROM (x POSITIONAL JOIN y) JOIN y AS z ON x.a = z.b "
+            "WHERE (x.a = 2 AND y.b = 3) OR (x.a = 3 AND y.b = 4)",
+            "SELECT x.a, y.b FROM (x ASOF JOIN y ON x.a >= y.b) "
+            "JOIN y AS z ON x.a = z.b WHERE y.b = 2",
+            "SELECT x.a, w.d FROM x JOIN y ON x.a = y.b "
+            "AND y.b IN (SELECT z.b FROM y AS z WHERE z.b = 3) POSITIONAL JOIN w",
+            "SELECT x.a, w.d FROM x JOIN y ON x.a = y.b "
+            "AND y.b IN (SELECT z.b FROM y AS z WHERE z.b > 100) POSITIONAL JOIN w",
+            "SELECT x.a, w.d FROM x JOIN y ON x.a = y.b "
+            "AND y.b = ANY (SELECT z.b FROM y AS z WHERE z.b = 3) POSITIONAL JOIN w",
+            "SELECT x.a, w.d FROM x JOIN y ON x.a = y.b "
+            "AND y.b = ANY (SELECT z.b FROM y AS z WHERE z.b > 100) POSITIONAL JOIN w",
+        ):
+            with self.subTest(sql=sql):
+                optimized = optimizer.optimize(sql, schema=self.schema, dialect="duckdb")
+                self.assertCountEqual(
+                    self.conn.execute(sql).fetchall(),
+                    self.conn.execute(optimized.sql("duckdb")).fetchall(),
+                )
+
+    def test_pushdown_dnf_many_predicates(self):
+        n = 50
+        condition = " OR ".join(f"(x.a = {i:03d} AND x.b = {i:03d})" for i in range(n))
+        sql = f"SELECT x.a FROM (SELECT * FROM x) AS x WHERE {condition}"
+        with patch.object(exp, "column_table_names", wraps=exp.column_table_names) as table_names:
+            optimized = optimizer.pushdown_predicates.pushdown_predicates(parse_one(sql))
+
+        # Allow linear scans of both the outer and pushed-down predicates.
+        self.assertLessEqual(table_names.call_count, 4 * n)
+        self.assertEqual(
+            optimized.sql(),
+            f"SELECT x.a FROM (SELECT * FROM x WHERE {condition}) AS x WHERE {condition}",
+        )
 
     def test_expand_alias_refs(self):
         # check negative integer literal as group by column
@@ -986,9 +2796,11 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
             'SELECT -99 AS "e" GROUP BY 1',
         )
 
-        # check order of lateral expansion with no schema
         self.assertEqual(
-            optimizer.optimize("SELECT a + 1 AS d, d + 1 AS e FROM x WHERE e > 1 GROUP BY e").sql(),
+            optimizer.optimize(
+                "SELECT a + 1 AS d, d + 1 AS e FROM x WHERE e > 1 GROUP BY e",
+                schema={"x": {"a": "INT"}},
+            ).sql(),
             'SELECT "x"."a" + 1 AS "d", "x"."a" + 1 + 1 AS "e" FROM "x" AS "x" WHERE ("x"."a" + 2) > 1 GROUP BY "x"."a" + 1 + 1',
         )
 
@@ -997,7 +2809,6 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
             optimizer.qualify_columns.qualify_columns(
                 parse_one("SELECT CAST(x AS INT) AS y FROM z AS z"),
                 schema=unused_schema,
-                infer_schema=False,
             ).sql(),
             "SELECT CAST(x AS INT) AS y FROM z AS z",
         )
@@ -1040,11 +2851,100 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
             "SELECT x.a AS a, MAX(x.b) AS x FROM x AS x GROUP BY 1 HAVING x > 1",
         )
 
+    def test_projection_alias_flags(self):
+        dialect = sqlglot.Dialect.get_or_raise("clickhouse")
+        schema = {"t": {"x": "INT", "src": "INT", "s": "Tuple(f Int32)", "obj": "Tuple(f Int32)"}}
+        sql = "SELECT src * 2 AS derived, t.x AS src, t.s AS obj FROM t WHERE obj.f > 0"
+        for forward, dotted, src, obj in ((True, False, "x", "obj"), (False, True, "src", "s")):
+            with (
+                self.subTest(forward=forward, dotted=dotted),
+                patch.multiple(
+                    dialect,
+                    SUPPORTS_FORWARD_ALIAS_REFS=forward,
+                    PREFER_PROJECTION_ALIASES_IN_DOT_PATHS=dotted,
+                ),
+            ):
+                qualified = qualify(
+                    parse_one(sql, dialect), schema=schema, dialect=dialect, identify=False
+                )
+                self.assertEqual(
+                    qualified.sql(dialect),
+                    f"SELECT t.{src} * 2 AS derived, t.x AS src, t.s AS obj FROM t AS t WHERE t.{obj}.f > 0",
+                )
+
     def test_optimize_joins(self):
         self.check_file(
             "optimize_joins",
             optimizer.optimize_joins.optimize_joins,
         )
+
+    def test_optimize_positional_joins(self):
+        for dialect, kind in (("clickhouse", "PASTE"), ("duckdb", "POSITIONAL")):
+            for sql in (
+                f"SELECT * FROM x {kind} JOIN y",
+                f"SELECT * FROM x {kind} JOIN y JOIN z ON x.a = z.a AND y.a = z.a",
+                f"SELECT * FROM x JOIN z ON x.a = z.a AND z.a = 2 {kind} JOIN y",
+            ):
+                for rule in (
+                    optimizer.optimize_joins.optimize_joins,
+                    optimizer.optimize_joins.reorder_joins,
+                ):
+                    with self.subTest(sql=sql, rule=rule.__name__):
+                        expression = parse_one(sql, dialect=dialect)
+                        self.assertEqual(rule(expression.copy()), expression)
+
+    def test_optimize_match_selecting_joins(self):
+        for dialect, kind, condition in (
+            ("duckdb", "ASOF", "x.a >= y.b"),
+            ("clickhouse", "ASOF", "x.a >= y.b AND x.b = y.c"),
+            ("clickhouse", "ANY", "x.a = y.b"),
+        ):
+            for sql in (
+                f"SELECT x.a, y.b FROM x CROSS JOIN z {kind} JOIN y ON {condition} AND z.c = y.c",
+                f"SELECT x.a, y.b FROM x JOIN z ON x.a = z.b {kind} JOIN y ON {condition}",
+            ):
+                for rule in (
+                    optimizer.optimize_joins.optimize_joins,
+                    optimizer.optimize_joins.reorder_joins,
+                ):
+                    with self.subTest(sql=sql, dialect=dialect, rule=rule.__name__):
+                        expression = parse_one(sql, dialect=dialect)
+                        self.assertEqual(rule(expression.copy()), expression)
+
+    def test_optimize_snowflake_asof_without_on(self):
+        expression = parse_one(
+            "SELECT x.a, y.b FROM x ASOF JOIN y MATCH_CONDITION (x.a >= y.b)",
+            dialect="snowflake",
+        )
+        self.assertEqual(optimizer.optimize_joins.optimize_joins(expression.copy()), expression)
+        optimized = optimizer.optimize(expression, schema=self.schema, dialect="snowflake")
+        self.assertIsNone(optimized.find(exp.Join).args.get("on"))
+        self.assertCountEqual(
+            self.conn.execute(expression.sql("duckdb")).fetchall(),
+            self.conn.execute(optimized.sql("duckdb")).fetchall(),
+        )
+
+    def test_nearest_joins(self):
+        for sql in (
+            "SELECT a.id, b.id FROM a JOIN b NEAREST 1 BY DISTANCE ABS(a.id - b.id)",
+            "SELECT a.id, b.id FROM a LEFT JOIN b NEAREST 1 BY DISTANCE ABS(a.id - b.id)",
+            "SELECT a.id, b.id FROM a JOIN b NEAREST 1 BY DISTANCE ABS(a.id - b.id) "
+            "JOIN c ON a.id = c.id AND b.id = c.id WHERE b.id > 1",
+            "SELECT a.id, b.id FROM a JOIN (SELECT id FROM b WHERE id > 1) AS b "
+            "NEAREST 1 BY DISTANCE ABS(a.id - b.id)",
+            "SELECT a.id FROM a JOIN (SELECT 1 AS id) AS b NEAREST 1 BY DISTANCE ABS(a.id)",
+            "SELECT a.id, b.id FROM (SELECT id FROM a WHERE id > 1) AS a "
+            "JOIN b APPROX NEAREST 2 BY SIMILARITY a.id * b.id WHERE b.id > 1",
+        ):
+            for rule in (
+                optimizer.optimize_joins.optimize_joins,
+                optimizer.pushdown_predicates.pushdown_predicates,
+                optimizer.eliminate_joins.eliminate_joins,
+                optimizer.merge_subqueries.merge_subqueries,
+            ):
+                with self.subTest(sql=sql, rule=rule.__name__):
+                    expression = parse_one(sql, dialect="duckdb")
+                    self.assertEqual(rule(expression.copy()), expression)
 
     def test_eliminate_joins(self):
         self.check_file(
@@ -1053,12 +2953,154 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
             pretty=True,
         )
 
+        positional_sql = "SELECT empty_x.a FROM (SELECT x.a FROM x WHERE FALSE) AS empty_x POSITIONAL JOIN (SELECT 1 AS b) AS y"
+        optimized_positional = optimizer.eliminate_joins.eliminate_joins(
+            parse_one(positional_sql, read="duckdb")
+        ).sql("duckdb")
+        self.assertEqual(optimized_positional, positional_sql)
+        self.assertEqual(self.conn.execute(optimized_positional).fetchall(), [(None,)])
+
+    def test_eliminate_positional_joins(self):
+        for dialect, kind in (("duckdb", "POSITIONAL"), ("clickhouse", "PASTE")):
+            for source in ("SELECT 1 AS b", "SELECT COUNT(*) AS b FROM y"):
+                sql = f"SELECT x.a FROM x {kind} JOIN ({source}) AS y"
+                with self.subTest(sql=sql):
+                    expression = parse_one(sql, dialect=dialect)
+                    self.assertEqual(
+                        optimizer.eliminate_joins.eliminate_joins(expression.copy()), expression
+                    )
+
     def test_eliminate_ctes(self):
         self.check_file(
             "eliminate_ctes",
             optimizer.eliminate_ctes.eliminate_ctes,
             pretty=True,
         )
+
+    def test_table_argument_sources(self):
+        call = "SELECT * FROM ML.VALIDATE_DATA_DRIFT(TABLE t, TABLE t) AS t"
+        sql = f"WITH t AS (SELECT 1 AS x) {call}"
+        query = parse_one(sql, dialect="bigquery")
+        scope = build_scope(query)
+        self.assertEqual(list(scope.selected_sources), ["t"])
+        self.assertIsInstance(scope.selected_sources["t"][1], exp.Table)
+        self.assertFalse(scope.subquery_scopes)
+        self.assertEqual(scope.ref_count()[id(scope.cte_sources["t"])], 2)
+        self.assertEqual(optimizer.eliminate_ctes.eliminate_ctes(query.copy()), query)
+
+        query = parse_one(
+            f"WITH t AS (SELECT 1 AS x), unused AS ({call}) SELECT 1", dialect="bigquery"
+        )
+        self.assertEqual(optimizer.eliminate_ctes.eliminate_ctes(query), exp.select("1"))
+
+        query = parse_one(
+            "WITH t AS (SELECT 1 AS x) SELECT * FROM ML.DESCRIBE_DATA(TABLE ds.t) AS t",
+            dialect="bigquery",
+        )
+        self.assertFalse(optimizer.eliminate_ctes.eliminate_ctes(query).ctes)
+
+        query = optimizer.optimize(
+            "WITH t AS (SELECT x, y FROM src) "
+            "SELECT t.x, f.name FROM t CROSS JOIN ML.DESCRIBE_DATA(TABLE t) AS f",
+            schema={"src": {"x": "INT", "y": "INT"}},
+            dialect="bigquery",
+        )
+        self.assertEqual(query.ctes[0].this.named_selects, ["x", "y"])
+
+        query = parse_one(
+            "SELECT * FROM (WITH t AS (SELECT 1 AS x), t_2 AS (SELECT 2 AS x) "
+            "SELECT * FROM ML.VALIDATE_DATA_DRIFT(TABLE t, TABLE t_2)) AS a "
+            "CROSS JOIN ML.DESCRIBE_DATA(TABLE t) AS b",
+            dialect="bigquery",
+        )
+        self.assertEqual(
+            optimizer.eliminate_subqueries.eliminate_subqueries(query).sql("bigquery"),
+            "WITH t_2 AS (SELECT 1 AS x), t_2_2 AS (SELECT 2 AS x), "
+            "a AS (SELECT * FROM ML.VALIDATE_DATA_DRIFT(TABLE t_2, TABLE t_2_2)) "
+            "SELECT * FROM a AS a CROSS JOIN ML.DESCRIBE_DATA(TABLE t) AS b",
+        )
+
+    def test_journal(self):
+        journal = []
+
+        expression = parse_one("SELECT a, b FROM x")
+        record(journal, expression, "expressions")
+        expression.set("expressions", [expression.expressions[0]])
+        self.assertEqual(expression.sql(), "SELECT a FROM x")
+
+        revert(journal)
+        self.assertEqual(expression.sql(), "SELECT a, b FROM x")
+        self.assertEqual(journal, [])
+
+        for i, selection in enumerate(expression.expressions):
+            self.assertIs(selection.parent, expression)
+            self.assertEqual(selection.arg_key, "expressions")
+            self.assertEqual(selection.index, i)
+
+        # Removing the last CTE pops the entire WITH clause
+        sql = "WITH y AS (SELECT a FROM x) SELECT a FROM z"
+        expression = parse_one(sql)
+        optimizer.eliminate_ctes.eliminate_ctes(expression, journal=journal)
+        self.assertEqual(expression.sql(), "SELECT a FROM z")
+
+        revert(journal)
+        self.assertEqual(expression.sql(), sql)
+
+        # The WITH clause survives when other CTEs remain
+        sql = "WITH y AS (SELECT a FROM x), z AS (SELECT b FROM x) SELECT b FROM z"
+        expression = parse_one(sql)
+        optimizer.eliminate_ctes.eliminate_ctes(expression, journal=journal)
+        self.assertEqual(expression.sql(), "WITH z AS (SELECT b FROM x) SELECT b FROM z")
+
+        revert(journal)
+        self.assertEqual(expression.sql(), sql)
+
+        # Chained removals record the same WITH clause multiple times
+        sql = "WITH y AS (SELECT a FROM x), z AS (SELECT a FROM y) SELECT 1 AS c"
+        expression = parse_one(sql)
+        optimizer.eliminate_ctes.eliminate_ctes(expression, journal=journal)
+        self.assertEqual(expression.sql(), "SELECT 1 AS c")
+
+        revert(journal)
+        self.assertEqual(expression.sql(), sql)
+
+        expression = optimizer.qualify.qualify(
+            parse_one("SELECT a FROM (SELECT a, b FROM x) AS t"),
+            schema=self.schema,
+            identify=False,
+        )
+        sql = expression.sql()
+        optimizer.pushdown_projections.pushdown_projections(expression, journal=journal)
+        self.assertEqual(
+            expression.sql(), "SELECT t.a AS a FROM (SELECT x.a AS a FROM x AS x) AS t"
+        )
+
+        revert(journal)
+        self.assertEqual(expression.sql(), sql)
+
+        expression = optimizer.qualify.qualify(
+            parse_one(
+                """
+                WITH x AS (
+                  SELECT z, 0 AS c, SUM(d) AS s
+                  FROM t
+                  GROUP BY z, 2, 2
+                )
+                SELECT c, s FROM x
+                """,
+                dialect="duckdb",
+            ),
+            dialect="duckdb",
+            identify=False,
+            schema={"t": {"z": "INT", "d": "INT"}},
+        )
+        original = expression.copy()
+        optimizer.pushdown_projections.pushdown_projections(expression, journal=journal)
+        group = expression.find(exp.CTE).this.args["group"]
+        self.assertEqual([e.sql() for e in group.expressions], ["t.z", "1", "1"])
+
+        revert(journal)
+        self.assertEqual(expression, original)
 
     @patch("sqlglot.generator.logger")
     def test_merge_subqueries(self, logger):
@@ -1072,6 +3114,127 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         )
 
         self.check_file("merge_subqueries", optimize, execute=True, schema=self.schema)
+
+    def test_merge_positional_join_inputs(self):
+        for dialect, kind in (("duckdb", "POSITIONAL"), ("clickhouse", "PASTE")):
+            for sql in (
+                f"SELECT x.a, y.b FROM x {kind} JOIN (SELECT b FROM y WHERE b = 3) AS y",
+                f"SELECT x.a, y.b FROM (SELECT a FROM x WHERE a = 2) AS x {kind} JOIN y",
+                f"WITH s AS (SELECT b FROM y WHERE b = 3) SELECT x.a, s.b FROM x {kind} JOIN s",
+                f"WITH s AS (SELECT a FROM x WHERE a = 2) SELECT s.a, y.b FROM s {kind} JOIN y",
+                f"SELECT x.a, y.v FROM x {kind} JOIN (SELECT COALESCE(b, 0) AS v FROM y) AS y",
+                f"SELECT x.v, y.b FROM (SELECT COALESCE(a, 0) AS v FROM x) AS x {kind} JOIN y",
+                f"SELECT x.a, y.b FROM x {kind} JOIN (SELECT b FROM y ORDER BY b DESC) AS y",
+            ):
+                with self.subTest(sql=sql):
+                    expression = parse_one(sql, dialect=dialect)
+                    self.assertEqual(
+                        optimizer.merge_subqueries.merge_subqueries(expression.copy()), expression
+                    )
+
+    def test_merge_any_join_inputs(self):
+        schema = {"x": {"id": "INT", "val": "INT"}, "y": {"id": "INT", "val": "INT"}}
+        for sql in (
+            "SELECT x.id, s.v FROM x LEFT ANY JOIN (SELECT id, val + 1 AS v FROM y) AS s "
+            "ON x.id = s.id",
+            "WITH s AS (SELECT id, val + 1 AS v FROM y) "
+            "SELECT x.id, s.v FROM x LEFT ANY JOIN s ON x.id = s.id",
+            "SELECT s.v, y.id FROM (SELECT id, val + 1 AS v FROM x) AS s "
+            "RIGHT ANY JOIN y ON s.id = y.id",
+        ):
+            with self.subTest(sql=sql):
+                expression = qualify(
+                    parse_one(sql, dialect="clickhouse"), schema=schema, dialect="clickhouse"
+                )
+                self.assertEqual(
+                    optimizer.merge_subqueries.merge_subqueries(expression.copy()), expression
+                )
+
+    def test_merge_asof_join_inputs(self):
+        schema = {"x": {"id": "INT", "ts": "INT"}, "y": {"id": "INT", "ts": "INT", "val": "INT"}}
+        with duckdb.connect() as connection:
+            connection.execute(
+                "CREATE TABLE x (id INT, ts INT); INSERT INTO x VALUES (1, 20), (2, 20); "
+                "CREATE TABLE y (id INT, ts INT, val INT); "
+                "INSERT INTO y VALUES (1, 10, 100), (1, 15, 5)"
+            )
+            for dialect in ("duckdb", "clickhouse", "snowflake"):
+                condition = (
+                    "MATCH_CONDITION (x.ts >= s.ts) ON x.id = s.id"
+                    if dialect == "snowflake"
+                    else "ON x.id = s.id AND x.ts >= s.ts"
+                )
+                for subquery in (
+                    "SELECT id, ts, val FROM y WHERE val > 10",
+                    "SELECT id, ts, COALESCE(val, 0) AS val FROM y",
+                ):
+                    for sql in (
+                        f"SELECT x.id, s.val FROM x ASOF JOIN ({subquery}) AS s {condition}",
+                        f"WITH s AS ({subquery}) SELECT x.id, s.val FROM x ASOF JOIN s {condition}",
+                    ):
+                        with self.subTest(sql=sql, dialect=dialect):
+                            expression = qualify(
+                                parse_one(sql, dialect=dialect), schema=schema, dialect=dialect
+                            )
+                            self.assertEqual(
+                                optimizer.merge_subqueries.merge_subqueries(expression.copy()),
+                                expression,
+                            )
+                            optimized = optimizer.optimize(
+                                expression, schema=schema, dialect=dialect
+                            )
+                            self.assertCountEqual(
+                                connection.execute(expression.sql("duckdb")).fetchall(),
+                                connection.execute(optimized.sql("duckdb")).fetchall(),
+                            )
+
+    def test_merge_subqueries_match(self):
+        sql = (
+            "SELECT x.a, q.c FROM x LEFT JOIN "
+            "(SELECT y.b, y.c MATCH 'hit' AS c FROM y) AS q ON x.a = q.b ORDER BY x.a"
+        )
+        optimized = optimizer.optimize(
+            sql, schema={"x": {"a": "INT"}, "y": {"b": "INT", "c": "TEXT"}}, dialect="sqlite"
+        )
+
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.create_function("match", 2, lambda term, value: int(value == term))
+        connection.executescript(
+            "CREATE TABLE x(a INT); INSERT INTO x VALUES (1), (2); "
+            "CREATE TABLE y(b INT, c TEXT); INSERT INTO y VALUES (1, 'hit');"
+        )
+        self.assertEqual(connection.execute(sql).fetchall(), [(1, 1), (2, None)])
+        self.assertEqual(
+            connection.execute(optimized.sql("sqlite")).fetchall(), [(1, 1), (2, None)]
+        )
+
+    def test_merge_subqueries_copy_budget(self):
+        # Each CTE references its source's projection twice, so merging the whole chain would
+        # double the expression at every step
+        ctes = ["q0 AS (SELECT x.a AS a FROM x AS x)"] + [
+            f"q{i} AS (SELECT q{i - 1}.a + q{i - 1}.a AS a FROM q{i - 1} AS q{i - 1})"
+            for i in range(1, 17)
+        ]
+        expression = parse_one(f"WITH {', '.join(ctes)} SELECT q16.a AS a FROM q16 AS q16")
+        input_size = sum(1 for _ in expression.walk())
+
+        merged = optimizer.merge_subqueries.merge_subqueries(expression.copy())
+        self.assertIsNotNone(merged.args.get("with_"))
+        self.assertLess(sum(1 for _ in merged.walk()), 10 * input_size)
+
+        # With no budget, only q16 is merged, since the outer query references it once
+        merged = optimizer.merge_subqueries.merge_subqueries(
+            expression.copy(), max_copy_factor=0, min_copy_budget=0
+        )
+        self.assertEqual(len(merged.args["with_"].expressions), 16)
+
+        # A None factor disables the budget, so everything is merged despite the zero minimum
+        short_chain = parse_one(f"WITH {', '.join(ctes[:5])} SELECT q4.a AS a FROM q4 AS q4")
+        merged = optimizer.merge_subqueries.merge_subqueries(
+            short_chain, max_copy_factor=None, min_copy_budget=0
+        )
+        self.assertIsNone(merged.args.get("with_"))
 
     def test_eliminate_subqueries(self):
         self.check_file("eliminate_subqueries", optimizer.eliminate_subqueries.eliminate_subqueries)
@@ -1195,6 +3358,29 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         )
         self.assertNotEqual(canon_cte_col_a.sql(), canon_cte_col_b.sql())
 
+        # VALUES as a set operation operand, e.g. in ASTs built programmatically; the compiled
+        # left/right accessors raise a TypeError for such non-Query operands
+        self.assertEqual(
+            qualify_then_canonicalize(exp.select("1").union("VALUES (2)")).sql(),
+            'SELECT 1 AS "1" UNION VALUES (2)',
+        )
+        by_name_union = exp.Union(
+            this=exp.select(exp.alias_("1", "c")),
+            expression=parse_one("VALUES (2)"),
+            distinct=False,
+            by_name=True,
+        )
+        self.assertEqual(
+            qualify_then_canonicalize(by_name_union).sql(),
+            'SELECT 1 AS "c" UNION ALL BY NAME VALUES (2)',
+        )
+
+        # For parsed SQL, VALUES operands are instead wrapped in selects and canonicalized
+        self.assertEqual(
+            qualify_then_canonicalize(parse_one("VALUES (1) UNION ALL SELECT 2")).sql(),
+            'SELECT "_t0"."_c0" AS "_col_0" FROM (VALUES (1)) AS "_t0"("_c0") UNION ALL SELECT 2 AS "_c1"',
+        )
+
         # UNION BY NAME: different column-name sets must produce different canonical forms
         # (two branches share no column name => NULL-padded) vs (both share "a" => unified)
         schema_ux = {"x": {"a": "INT"}, "y": {"a": "INT", "b": "INT"}}
@@ -1249,9 +3435,8 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         self.assertEqual(canon_pg_a, canon_pg_qa)
 
         # In Snowflake (upper-folding), unquoted `a` becomes `A`, while quoted `"a"` stays
-        # lowercase — they reference *different* columns. Base-table names are preserved,
-        # and the quote state on the lowercase column is retained because dropping it
-        # would let Snowflake re-case-fold `a` back to `A` (changing semantics).
+        # lowercase — they reference *different* columns. The generated alias for the quoted
+        # column keeps its exact spelling, since folding it would re-case-fold `a` back to `A`.
         sf_schema = {"X": {"A": "INT", '"a"': "INT"}}
         canon_sf = qualify_then_canonicalize(
             parse_one('SELECT a, "a" FROM x', dialect="snowflake"),
@@ -1315,6 +3500,18 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         self.assertEqual(len(set(outer_table_aliases)), 3, outer_table_aliases)
         self.assertEqual(len(canon_triple_scope.selected_sources), 3)
 
+        # test UNNEST whose element type is unresolved after qualify must not crash:
+        # the heuristic reads the element type and has to tolerate a missing one.
+        canon_unnest = qualify_then_canonicalize(
+            parse_one("SELECT v FROM t, UNNEST(t.arr) AS v(v)", dialect="duckdb"),
+            schema={"t": {"arr": "ARRAY<INT>"}},
+            dialect="duckdb",
+        )
+        self.assertEqual(
+            canon_unnest.sql(dialect="duckdb"),
+            'SELECT "_t1"."_c0" AS "v" FROM "_t0" AS "_t0" JOIN UNNEST("_t0"."arr") AS "_t1"("_c0") ON TRUE',
+        )
+
     def test_canonicalize(self):
         optimize = partial(
             optimizer.optimize,
@@ -1329,10 +3526,14 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
 
         # In T-SQL and Redshift, SELECT a + b can produce a NULL, so we can't transpile it
         # into a CONCAT in Postgres, because that coalesces NULL values with empty strings
-        ast = optimize("SELECT CAST(a AS TEXT) + CAST(b AS TEXT) FROM t", dialect="tsql")
+        ast = optimize(
+            "SELECT CAST(a AS TEXT) + CAST(b AS TEXT) FROM t",
+            dialect="tsql",
+            schema={"t": {"a": "TEXT", "b": "TEXT"}},
+        )
         self.assertEqual(
             ast.sql("postgres"),
-            'SELECT CAST("t"."a" AS TEXT) || CAST("t"."b" AS TEXT) AS "_col_0" FROM "t" AS "t"',
+            'SELECT ("t"."a") || ("t"."b") AS "_col_0" FROM "t" AS "t"',
         )
 
         # DateDiff args without inferred types should not crash _coerce_datediff_args.
@@ -1347,16 +3548,29 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         self.check_file("tpc-h/tpc-h", optimizer.optimize, schema=TPCH_SCHEMA, pretty=True)
 
     def test_tpcds(self):
-        self.check_file("tpc-ds/tpc-ds", optimizer.optimize, schema=TPCDS_SCHEMA, pretty=True)
+        self.check_file(
+            "tpc-ds/tpc-ds", optimizer.optimize, schema=TPCDS_SCHEMA, pretty=True, execute=False
+        )
 
     def test_file_schema(self):
         self.assertEqual(
             optimizer.optimize(
                 "SELECT * FROM foo",
                 on_qualify=lambda table: table.replace(exp.to_table("bar")),
+                schema={"bar": {"a": "INT"}},
             ).sql(),
-            'SELECT * FROM "bar"',
+            'SELECT "bar"."a" AS "a" FROM "bar"',
         )
+
+    def test_scope_star_rename(self):
+        for star in ("*", "x.*"):
+            with self.subTest(star=star):
+                scope = build_scope(
+                    parse_one(
+                        f"SELECT b AS plain_b, {star} REPLACE(b * 2 AS b) RENAME(b AS new_b) FROM x"
+                    )
+                )
+                self.assertEqual(scope.columns, [exp.column("b"), exp.column("b")])
 
     def test_scope(self):
         ast = parse_one("SELECT IF(a IN UNNEST(b), 1, 0) AS c FROM t", dialect="bigquery")
@@ -1369,6 +3583,16 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         assert all(
             x.expression is y.expression
             for x, y in zip(scopes_using_traverse, scopes_using_traverse_scope)
+        )
+
+        # Left-to-right precedence nests one parenthesized left operand per INTERSECT
+        chain = parse_one("SELECT 1" + " UNION SELECT 1 INTERSECT SELECT 1" * 1000, read="hive")
+        self.assertEqual(len(list(build_scope(chain).traverse())), 4001)
+
+        root = build_scope(parse_one("SELECT 1 UNION (SELECT 2 INTERSECT SELECT 3)"))
+        self.assertEqual(
+            [scope.expression.sql() for scope in root.set_operation_scopes],
+            ["SELECT 1", "SELECT 2 INTERSECT SELECT 3"],
         )
 
         sql = """
@@ -1430,10 +3654,10 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         for scopes in traverse_scope(expression), list(build_scope(expression).traverse()):
             self.assertEqual(len(scopes), 4)
 
-            self.assertEqual(scopes[0].expression.sql(), "t1, t2")
+            self.assertEqual(scopes[0].expression.sql(), "t1 CROSS JOIN t2")
             self.assertEqual(set(scopes[0].sources), {"t1", "t2"})
 
-            self.assertEqual(scopes[1].expression.sql(), "SELECT * FROM (t1, t2) AS t3")
+            self.assertEqual(scopes[1].expression.sql(), "SELECT * FROM (t1 CROSS JOIN t2) AS t3")
             self.assertEqual(set(scopes[1].sources), {"t3"})
 
             self.assertEqual(scopes[2].expression.sql(), "SELECT * FROM t4")
@@ -1441,7 +3665,7 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
 
             self.assertEqual(
                 scopes[3].expression.sql(),
-                "SELECT * FROM (((SELECT * FROM (t1, t2) AS t3), (SELECT * FROM t4)))",
+                "SELECT * FROM (((SELECT * FROM (t1 CROSS JOIN t2) AS t3) CROSS JOIN (SELECT * FROM t4)))",
             )
             self.assertEqual(set(scopes[3].sources), {""})
 
@@ -1466,13 +3690,119 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         sql = (
             "UPDATE customers SET total_spent = (SELECT 1 FROM t1) WHERE EXISTS (SELECT 1 FROM t2)"
         )
-        self.assertEqual(len(traverse_scope(parse_one(sql))), 3)
+        scopes = traverse_scope(parse_one(sql))
+        self.assertEqual(len(scopes), 2)
+        self.assertTrue(all(scope.is_subquery for scope in scopes))
+
+        sql = "UPDATE t1 SET x = s.x FROM (SELECT x FROM t2) AS s"
+        scopes = traverse_scope(parse_one(sql))
+        self.assertEqual(len(scopes), 2)
+        self.assertEqual(scopes[0].expression.sql(), "SELECT x FROM t2")
+        self.assertEqual(set(scopes[0].sources), {"t2"})
+        self.assertTrue(scopes[0].is_derived_table)
+        self.assertEqual(set(scopes[1].sources), {"s"})
+
+        # Joins and column lists attached to the FROM-position subquery are not lost
+        sql = "UPDATE t1 SET x = s.renamed FROM (SELECT y FROM t2) AS s(renamed) CROSS JOIN v WHERE v.id = t1.id"
+        scopes = traverse_scope(parse_one(sql))
+        self.assertEqual(len(scopes), 2)
+        self.assertEqual(scopes[0].outer_columns, ["renamed"])
+        self.assertEqual(set(scopes[1].sources), {"s", "v"})
+
+        sql = "UPDATE t1 SET x = 1 FROM (t2 JOIN v ON t2.id = v.id) WHERE t1.id = t2.id"
+        scopes = traverse_scope(parse_one(sql))
+        self.assertEqual(len(scopes), 1)
+        self.assertEqual(set(scopes[0].sources), {"t2", "v"})
 
         sql = "UPDATE tbl1 SET col = 1 WHERE EXISTS (SELECT 1 FROM tbl2 WHERE tbl1.id = tbl2.id)"
         self.assertEqual(len(traverse_scope(parse_one(sql))), 1)
 
         sql = "UPDATE tbl1 SET col = 0"
         self.assertEqual(len(traverse_scope(parse_one(sql))), 0)
+
+        # Bare tables in relation position get their own scopes, including any attached joins
+        sql = "UPDATE t1 SET x = u.x FROM c.db.u AS u"
+        scopes = traverse_scope(parse_one(sql))
+        self.assertEqual(len(scopes), 1)
+        self.assertEqual(set(scopes[0].sources), {"u"})
+
+        sql = "MERGE INTO t1 USING c.db.u AS u ON t1.id = u.id WHEN MATCHED THEN UPDATE SET x = u.x"
+        scopes = traverse_scope(parse_one(sql))
+        self.assertEqual(len(scopes), 1)
+        self.assertEqual(set(scopes[0].sources), {"u"})
+
+        sql = (
+            "WITH source AS (SELECT * FROM c.db.real) DELETE FROM t1 "
+            "USING source JOIN c.db.lookup AS l ON source.id = l.id"
+        )
+        scopes = traverse_scope(parse_one(sql, dialect="duckdb"))
+        self.assertEqual(len(scopes), 2)
+        self.assertEqual(set(scopes[0].sources), {"real"})
+        self.assertEqual(set(scopes[1].sources), {"source", "l"})
+        self.assertIs(scopes[1].sources["source"], scopes[0])
+
+        # The subquery joined to a FROM-position table is scoped by that table, not twice
+        sql = (
+            "UPDATE t1 SET x = q.x FROM c.db.u AS u JOIN (SELECT * FROM c.db.v) AS q ON u.id = q.id"
+        )
+        scopes = traverse_scope(parse_one(sql))
+        self.assertEqual(len(scopes), 2)
+        self.assertEqual(set(scopes[0].sources), {"v"})
+        self.assertEqual(set(scopes[1].sources), {"u", "q"})
+
+        # Value-position subqueries can be correlated to the DML's target table
+        sql = "UPDATE t SET x = (SELECT MAX(u.a) FROM u WHERE u.id = t.id)"
+        self.assertEqual(
+            optimizer.qualify.qualify(
+                parse_one(sql),
+                schema={"t": {"id": "int", "x": "int"}, "u": {"a": "int", "id": "int"}},
+            ).sql(),
+            'UPDATE "t" SET "x" = (SELECT MAX("u"."a") AS "_col_0" FROM "u" AS "u" WHERE "u"."id" = "t"."id")',
+        )
+
+        # The query of an INSERT / CTAS is scoped as a derived table
+        for sql in ("INSERT INTO t (SELECT a FROM x)", "CREATE TABLE t AS (SELECT a FROM x)"):
+            scopes = traverse_scope(parse_one(sql))
+            self.assertEqual(len(scopes), 2)
+            self.assertEqual(scopes[0].expression.sql(), "SELECT a FROM x")
+            self.assertEqual(set(scopes[0].sources), {"x"})
+            self.assertEqual(set(scopes[1].sources), {""})
+
+        sql = "MERGE INTO t USING (SELECT id, a FROM u) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET x = s.a"
+        scopes = traverse_scope(parse_one(sql))
+        self.assertEqual(len(scopes), 1)
+        self.assertEqual(set(scopes[0].sources), {"u"})
+        self.assertTrue(scopes[0].is_subquery)
+
+        sql = "MERGE INTO t USING (SELECT * FROM u) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET x = (SELECT MAX(w.a) FROM w WHERE w.id = t.id)"
+        self.assertEqual(
+            optimizer.qualify.qualify(
+                parse_one(sql),
+                schema={
+                    "t": {"id": "int", "x": "int"},
+                    "u": {"id": "int", "a": "int"},
+                    "w": {"id": "int", "a": "int"},
+                },
+            ).sql(),
+            'MERGE INTO "t" USING (SELECT "u"."id" AS "id", "u"."a" AS "a" FROM "u" AS "u") AS "s" '
+            'ON "t"."id" = "s"."id" WHEN MATCHED THEN UPDATE SET "x" = '
+            '(SELECT MAX("w"."a") AS "_col_0" FROM "w" AS "w" WHERE "w"."id" = "t"."id")',
+        )
+
+        # VALUES as a set operation operand, e.g. in ASTs built programmatically (the parser
+        # wraps such operands in selects); the compiled left/right accessors raise a TypeError
+        # for these non-Query operands
+        expression = exp.select("1").union("VALUES (2)")
+        for scopes in traverse_scope(expression), list(build_scope(expression).traverse()):
+            self.assertEqual(len(scopes), 3)
+            self.assertEqual(scopes[0].expression.sql(), "SELECT 1")
+            self.assertEqual(scopes[1].expression.sql(), "VALUES (2)")
+            self.assertEqual(scopes[2].expression.sql(), "SELECT 1 UNION VALUES (2)")
+
+        self.assertEqual(
+            optimizer.qualify.qualify(exp.select("1").union("VALUES (2)")).sql(),
+            'SELECT 1 AS "1" UNION VALUES (2)',
+        )
 
         sql = "SELECT * FROM t LEFT JOIN UNNEST(a) AS a1 LEFT JOIN UNNEST(a1.a) AS a2"
         scope = build_scope(parse_one(sql, read="bigquery"))
@@ -1508,6 +3838,18 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
             level="warning",
         )
 
+    def test_traverse_set_operation_invalid_operand(self):
+        for invalid_side, expression in (
+            ("left", exp.Union(this=exp.column("a"), expression=exp.select("1"))),
+            ("right", exp.Union(this=exp.select("1"), expression=exp.column("a"))),
+        ):
+            with self.subTest(invalid_side=invalid_side):
+                with patch("sqlglot.optimizer.scope.logger"):
+                    with self.assertRaisesRegex(
+                        OptimizeError, "Cannot build a scope for set operation operand"
+                    ):
+                        qualify(expression)
+
     def test_annotate_types(self):
         for i, (meta, sql, expected) in enumerate(
             load_sql_fixture_pairs("optimizer/annotate_types.sql"), start=1
@@ -1522,12 +3864,257 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
                     exp.DataType.build(expected, dialect=dialect).sql(dialect),
                 )
 
+        # Programmatic set operations with VALUES operands must not crash the Query-typed
+        # left/right accessors in compiled builds
+        annotate_types(exp.select("*").from_(exp.select("1").union("VALUES (2)").subquery("s")))
+
+        # Large numeric literal exponents exceeding decimal.MAX_EMAX must be typed as DOUBLE without error
+        self.assertEqual(
+            annotate_types(exp.Literal.number(f"1E{MAX_EMAX + 1}")).type,
+            exp.DataType.build("DOUBLE"),
+        )
+
+    def test_annotate_types_reuse(self):
+        annotator = TypeAnnotator(MappingSchema())
+        # Discard each result while retaining the annotator to exercise address reuse.
+        for _ in range(100):
+            self.assertTrue(annotator.annotate(parse_one("1")).is_type(exp.DType.INT))
+
+    def test_annotate_struct_subquery_values(self):
+        for sql, expected in (
+            ("SELECT (SELECT AS STRUCT 1 AS x) AS value", "STRUCT<x INT64>"),
+            ("SELECT (SELECT AS STRUCT 1 AS x, 'a' AS y) AS value", "STRUCT<x INT64, y STRING>"),
+            ("SELECT (SELECT 1 AS x) AS value", "INT64"),
+            ("SELECT ARRAY(SELECT AS STRUCT 1 AS x) AS value", "ARRAY<STRUCT<x INT64>>"),
+            ("SELECT ARRAY(SELECT 1 AS x) AS value", "ARRAY<INT64>"),
+        ):
+            with self.subTest(sql=sql):
+                qualified = qualify(parse_one(sql, dialect="bigquery"), dialect="bigquery")
+                self.assertEqual(qualified.selects[0].type.sql("bigquery"), expected)
+
+        qualified = qualify(
+            parse_one("SELECT r FROM (SELECT 1 AS x) AS r", dialect="duckdb"), dialect="duckdb"
+        )
+        annotate_types(qualified, dialect="duckdb")
+        self.assertEqual(qualified.selects[0].type, exp.DataType.build("STRUCT<x INT>"))
+
+    def test_reannotate_struct_subquery_values(self):
+        tree = annotate_types(
+            parse_one("SELECT (SELECT AS STRUCT 1 AS x) AS value", dialect="bigquery"),
+            dialect="bigquery",
+        )
+        for expression in (tree, tree.copy()):
+            with self.subTest(copied=expression is not tree):
+                expression.find(exp.Literal).replace(exp.column("unknown"))
+                annotate_types(expression, dialect="bigquery", overwrite_types=True)
+                self.assertTrue(expression.selects[0].is_type(exp.DType.UNKNOWN))
+
+    def test_annotate_row_types(self):
+        for sql, expected in (
+            ("SELECT r FROM (SELECT 1 AS x, 'a' AS y) AS r", "STRUCT<x INT, y VARCHAR>"),
+            ("WITH r AS (SELECT 1 AS x) SELECT r FROM r", "STRUCT<x INT>"),
+            (
+                "SELECT r FROM (SELECT 1 AS x UNION ALL SELECT CAST(2 AS DOUBLE) AS x) AS r",
+                "STRUCT<x DOUBLE>",
+            ),
+            (
+                "SELECT r FROM (SELECT 1 AS x UNION ALL BY NAME SELECT 'a' AS y) AS r",
+                "STRUCT<x INT, y VARCHAR>",
+            ),
+            (
+                "SELECT r FROM (SELECT 1 AS x UNION ALL "
+                "(SELECT 2 AS x UNION ALL SELECT CAST(3 AS DOUBLE) AS x)) AS r",
+                "STRUCT<x DOUBLE>",
+            ),
+            ("SELECT (SELECT 1 AS x)", "INT"),
+        ):
+            with self.subTest(sql=sql):
+                tree = qualify(parse_one(sql, dialect="duckdb"), dialect="duckdb")
+                annotate_types(tree, dialect="duckdb")
+                self.assertEqual(tree.selects[0].type, exp.DataType.build(expected))
+
+        tree = qualify(
+            parse_one(
+                "SELECT r FROM (SELECT 1 AS x UNION ALL SELECT 2 AS x, 3 AS y) AS r",
+                dialect="duckdb",
+            ),
+            dialect="duckdb",
+            validate_qualify_columns=False,
+        )
+        annotate_types(tree, dialect="duckdb")
+        self.assertTrue(tree.selects[0].is_type(exp.DType.UNKNOWN))
+
+        for dialect in ("bigquery", "duckdb"):
+            for kind in ("INT", "UNKNOWN"):
+                for sql in (
+                    "SELECT IF(TRUE, t, NULL) FROM t",
+                    "SELECT r FROM (SELECT a, b FROM t) AS r",
+                ):
+                    with self.subTest(dialect=dialect, kind=kind, sql=sql):
+                        schema = {"t": {"a": "INT", "b": kind}}
+                        tree = qualify(
+                            parse_one(sql, dialect=dialect), schema=schema, dialect=dialect
+                        )
+                        annotate_types(tree, schema=schema, dialect=dialect)
+                        self.assertEqual(
+                            tree.selects[0].type,
+                            exp.DataType.build(
+                                "STRUCT<a INT, b INT>" if kind == "INT" else "UNKNOWN"
+                            ),
+                        )
+
+    def test_annotate_untyped_binary_operands(self):
+        # Operands that escaped annotation have type None; treat them as UNKNOWN instead
+        # of crashing on `.type.this`
+        annotator = TypeAnnotator(MappingSchema())
+
+        binary = parse_one("a + b")
+        self.assertTrue(annotator._annotate_binary(binary).is_type(exp.DataType.Type.UNKNOWN))
+
+        div = parse_one("a / b")
+        self.assertTrue(annotator._annotate_div(div).is_type(exp.DataType.Type.UNKNOWN))
+
+    def test_annotate_json_dot_parts_preserve_meta(self):
+        # The case restoration of JSON dot parts must rename identifiers in place, so
+        # that their meta (e.g. token positions) is preserved
+        schema = {"cat": {"sch": {"t": {"id": "varchar", "payload": "json"}}}}
+        sql = "SELECT payload.CaseSensitive FROM cat.sch.t"
+
+        qualified = qualify(
+            parse_one(sql, dialect="duckdb"),
+            schema=schema,
+            dialect="snowflake",
+            quote_identifiers=False,
+        )
+        annotated = annotate_types(qualified, schema=schema, dialect="snowflake")
+
+        identifier = annotated.selects[0].this.expression
+        self.assertIsInstance(identifier, exp.Identifier)
+        self.assertEqual(identifier.name, "CaseSensitive")
+        self.assertTrue(identifier.quoted)
+        self.assertEqual(
+            sql[identifier.meta["start"] : identifier.meta["end"] + 1], "CaseSensitive"
+        )
+
+    def test_annotate_semi_structured_dot_parts(self):
+        # Dot access into semi-structured values is a case sensitive data lookup, unlike
+        # struct field access, which the engines resolve like any other identifier
+        schema = {
+            "t": {
+                "m": "MAP(VARCHAR, INT)",
+                "v": "VARIANT",
+                "j": "JSON",
+                "s": "STRUCT(Foo INT)",
+                "nested": "STRUCT<child STRUCT<payload JSON>>",
+            }
+        }
+
+        for sql, expected in (
+            ("SELECT m.Foo FROM t", 'SELECT "t"."m"."Foo" AS "foo" FROM "t" AS "t"'),
+            ("SELECT v.Foo FROM t", 'SELECT "t"."v"."Foo" AS "foo" FROM "t" AS "t"'),
+            ("SELECT j.Foo.Bar FROM t", 'SELECT "t"."j"."Foo"."Bar" AS "bar" FROM "t" AS "t"'),
+            ("SELECT s.Foo FROM t", 'SELECT "t"."s"."foo" AS "foo" FROM "t" AS "t"'),
+            (
+                "SELECT nested.child.payload.Foo FROM t",
+                'SELECT "t"."nested"."child"."payload"."Foo" AS "foo" FROM "t" AS "t"',
+            ),
+            # Roots that are already qualified drop a different number of leading dot parts
+            ("SELECT t.m.Foo FROM t", 'SELECT "t"."m"."Foo" AS "foo" FROM "t" AS "t"'),
+            ("SELECT t.j.Foo.Bar FROM t", 'SELECT "t"."j"."Foo"."Bar" AS "bar" FROM "t" AS "t"'),
+            ("SELECT x.j.Foo FROM t AS x", 'SELECT "x"."j"."Foo" AS "foo" FROM "t" AS "x"'),
+        ):
+            with self.subTest(sql):
+                qualified = qualify(
+                    parse_one(sql, dialect="duckdb"), schema=schema, dialect="duckdb"
+                )
+                # An initial pass without schema must retain the original path spellings.
+                annotate_types(qualified, dialect="duckdb")
+                annotated = annotate_types(qualified, schema=schema, dialect="duckdb")
+                self.assertEqual(annotated.sql("duckdb"), expected)
+
+    def test_annotate_dot_parts_of_non_column_roots(self):
+        # Dot access is also restored when the chain is rooted at an arbitrary expression
+        for sql, dialect, expected in (
+            (
+                "SELECT PARSE_JSON('{\"Foo\":1}').Foo",
+                "bigquery",
+                "SELECT PARSE_JSON('{\"Foo\":1}').`Foo` AS `foo`",
+            ),
+            (
+                "SELECT ('{\"Foo\":1}'::JSON).Foo",
+                "duckdb",
+                'SELECT (CAST(\'{"Foo":1}\' AS JSON))."Foo" AS "foo"',
+            ),
+            # Every part of the chain is restored, not just the innermost one
+            (
+                'SELECT PARSE_JSON(\'{"Foo":{"Bar":1}}\').Foo.Bar',
+                "bigquery",
+                'SELECT PARSE_JSON(\'{"Foo":{"Bar":1}}\').`Foo`.`Bar` AS `bar`',
+            ),
+            (
+                'SELECT (\'{"Foo":{"Bar":{"Baz":1}}}\'::JSON).Foo.Bar.Baz',
+                "duckdb",
+                'SELECT (CAST(\'{"Foo":{"Bar":{"Baz":1}}}\' AS JSON))."Foo"."Bar"."Baz" AS "baz"',
+            ),
+            # Dot access that doesn't name a key is left alone
+            (
+                "SELECT ('{\"Foo\":1}'::JSON).*",
+                "duckdb",
+                "SELECT (CAST('{\"Foo\":1}' AS JSON)).*",
+            ),
+        ):
+            with self.subTest(sql):
+                qualified = qualify(parse_one(sql, dialect=dialect), dialect=dialect)
+                annotated = annotate_types(qualified, dialect=dialect)
+                self.assertEqual(annotated.sql(dialect), expected)
+
     def test_annotate_types_caches_schema_lookups(self):
         schema = MappingSchema({"t": {"a": "INT"}})
         qualified = qualify(parse_one("SELECT a, a FROM t"), schema=schema)
-        pre = len(schema._find_cache)
+        schema._find_cache.clear()
         annotate_types(qualified, schema=schema)
-        self.assertEqual(len(schema._find_cache) - pre, 1)
+        self.assertEqual(len(schema._find_cache), 1)
+
+    def test_annotate_types_caches_positional_aliases(self):
+        for width in (4, 64):
+            with self.subTest(width=width):
+                aliases = [f"a{i}" for i in range(width)]
+                schema = MappingSchema({"x": {f"c{i}": "INT" for i in range(width)}})
+                query = parse_one(
+                    f"SELECT {', '.join(f't.{name}' for name in aliases * 2)} "
+                    f"FROM x AS t({', '.join(aliases)})"
+                )
+                with patch.object(
+                    schema, "column_names", wraps=schema.column_names
+                ) as column_names:
+                    annotate_types(query, schema=schema)
+                    column_names.assert_called_once()
+
+                self.assertTrue(all(select.is_type(exp.DType.INT) for select in query.selects))
+
+    def test_annotate_types_positional_alias_sources(self):
+        schema = {"x": {"a": "INT", "b": "TEXT"}}
+        query = parse_one(
+            "SELECT t.p, t.q, u.p, u.q, (SELECT t.p) FROM x AS t(p, q) CROSS JOIN x AS u(q, p)"
+        )
+        annotate_types(query, schema=schema)
+        self.assertEqual(
+            [select.type.sql() for select in query.selects], ["INT", "TEXT", "TEXT", "INT", "INT"]
+        )
+
+    def test_annotate_types_positional_alias_invalidation(self):
+        annotator = TypeAnnotator(MappingSchema({"x": {"a": "INT", "b": "TEXT"}}))
+        query = parse_one("SELECT t.p, t.q FROM x AS t(p, q)")
+        table = query.find(exp.Table)
+        for columns, expected in (
+            (["p", "q"], ["INT", "TEXT"]),
+            (["q", "p"], ["TEXT", "INT"]),
+            (["p", "q"], ["INT", "TEXT"]),
+        ):
+            annotator.clear()
+            table.args["alias"].set("columns", [exp.to_identifier(name) for name in columns])
+            annotator.annotate(query)
+            self.assertEqual([select.type.sql() for select in query.selects], expected)
 
     def test_annotate_funcs(self):
         test_schema = {
@@ -1541,6 +4128,8 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
                 "timestamp_col": "TIMESTAMP",
                 "double_col": "DOUBLE",
                 "bigint_col": "BIGINT",
+                "smallint_col": "SMALLINT",
+                "bit_col": "BIT",
                 "obj_col": "OBJECT",
                 "int_col": "INT",
                 "bool_col": "BOOLEAN",
@@ -1605,12 +4194,14 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
             self.assertEqual(expression.type, exp.DataType.build(numeric_type))
 
     def test_typeddiv_annotation(self):
-        expressions = annotate_types(
-            parse_one("SELECT 2 / 3, 2 / 3.0", dialect="presto")
-        ).expressions
-
-        self.assertEqual(expressions[0].type.this, exp.DataType.Type.BIGINT)
-        self.assertEqual(expressions[1].type.this, exp.DataType.Type.DOUBLE)
+        sql = "SELECT 2147483647 / 2, 2147483648 / 2, 2 / 2147483648, 2 / 3.0"
+        for dialect in ("presto", "trino", "athena"):
+            with self.subTest(dialect=dialect):
+                query = annotate_types(parse_one(sql, dialect=dialect), dialect=dialect)
+                self.assertEqual(
+                    [e.type.this for e in query.expressions],
+                    [exp.DType.INT, exp.DType.BIGINT, exp.DType.BIGINT, exp.DType.DOUBLE],
+                )
 
         expressions = annotate_types(
             parse_one("SELECT SUM(2 / 3), CAST(2 AS DECIMAL) / 3", dialect="mysql")
@@ -1725,7 +4316,7 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
 
     def test_lateral_annotation(self):
         expression = optimizer.optimize(
-            parse_one("SELECT c FROM (select 1 a) as x LATERAL VIEW EXPLODE (a) AS c")
+            parse_one("SELECT c FROM (select array(1) a) as x LATERAL VIEW EXPLODE (a) AS c")
         ).expressions[0]
         self.assertEqual(expression.type.this, exp.DataType.Type.INT)
 
@@ -2058,8 +4649,11 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
             annotate_types(
                 optimizer.qualify.qualify(
                     parse_one(
-                        "SELECT x FROM UNNEST(GENERATE_DATE_ARRAY('2021-01-01', current_date(), interval 1 day)) AS x"
-                    )
+                        "SELECT x FROM UNNEST(GENERATE_DATE_ARRAY('2021-01-01', current_date(), interval 1 day)) AS x",
+                        dialect="bigquery",
+                    ),
+                    validate_qualify_columns=False,
+                    dialect="bigquery",
                 )
             )
             .selects[0]
@@ -2071,14 +4665,48 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
             annotate_types(
                 optimizer.qualify.qualify(
                     parse_one(
-                        "SELECT x FROM UNNEST(GENERATE_TIMESTAMP_ARRAY('2016-10-05 00:00:00', '2016-10-06 02:00:00', interval 1 day)) AS x"
-                    )
+                        "SELECT x FROM UNNEST(GENERATE_TIMESTAMP_ARRAY('2016-10-05 00:00:00', '2016-10-06 02:00:00', interval 1 day)) AS x",
+                        dialect="bigquery",
+                    ),
+                    validate_qualify_columns=False,
+                    dialect="bigquery",
                 )
             )
             .selects[0]
             .type,
             exp.DataType.build("timestamp"),
         )
+
+    def test_unnest_offset_annotation(self):
+        for array, element in (
+            ("[DATE '2020-01-01']", "d"),
+            ("[STRUCT(DATE '2020-01-01' AS a)]", "d.a"),
+        ):
+            for clause, offset in (("WITH OFFSET", "offset"), ("WITH OFFSET AS pos", "pos")):
+                sql = f"SELECT {element}, {offset}, {offset} + 1 FROM UNNEST({array}) AS d {clause}"
+                with self.subTest(sql=sql):
+                    expression = annotate_types(
+                        optimizer.qualify.qualify(
+                            parse_one(sql, dialect="bigquery"), dialect="bigquery"
+                        ),
+                        dialect="bigquery",
+                    )
+                    self.assertEqual(
+                        [select.type for select in expression.selects],
+                        [exp.DataType.build(kind) for kind in ("DATE", "BIGINT", "BIGINT")],
+                    )
+
+        expression = annotate_types(
+            optimizer.qualify.qualify(
+                parse_one(
+                    'SELECT t."offset" FROM UNNEST([DATE \'2020-01-01\']) WITH ORDINALITY AS t("offset")',
+                    dialect="duckdb",
+                ),
+                dialect="duckdb",
+            ),
+            dialect="duckdb",
+        )
+        self.assertEqual(expression.selects[0].type, exp.DataType.build("DATE"))
 
     def test_unnest_struct_field_annotation(self):
         """Test that UNNEST of struct array without column aliases exposes struct fields with proper types"""
@@ -2164,6 +4792,61 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         select_type = expression.selects[0].type
         self.assertTrue(select_type.is_type(exp.DataType.build("VARCHAR", dialect="bigquery")))
 
+    def test_set_operation_annotation(self):
+        for operator in ("UNION ALL", "INTERSECT", "EXCEPT"):
+            for annotate_scopes in (True, False):
+                with self.subTest(operator=operator, annotate_scopes=annotate_scopes):
+                    expression = parse_one(
+                        f"SELECT t.a FROM (SELECT 1 AS a {operator} "
+                        f"(SELECT 2 AS b {operator} SELECT CAST(2.5 AS DOUBLE) AS c)) AS t"
+                    )
+                    annotator = TypeAnnotator(MappingSchema())
+                    scopes = traverse_scope(expression)
+                    if annotate_scopes:
+                        for scope in scopes[:-1]:
+                            annotator.annotate_scope(scope)
+                    annotator.annotate_scope(scopes[-1])
+                    self.assertTrue(expression.selects[0].is_type(exp.DType.DOUBLE))
+
+        expression = parse_one(
+            "ARRAY(SELECT 1 AS a UNION ALL "
+            "(SELECT 2 AS b UNION ALL SELECT CAST(2.5 AS FLOAT64) AS c))",
+            dialect="bigquery",
+        )
+        annotator = TypeAnnotator(MappingSchema(dialect="bigquery"))
+        for annotate_scope in (True, False):
+            with self.subTest(annotate_scope=annotate_scope):
+                annotator.clear()
+                annotator.annotate(expression, annotate_scope=annotate_scope)
+                self.assertTrue(expression.is_type("ARRAY<DOUBLE>"))
+
+        # A shared CTE's resolved output remains available to each source reference.
+        expression = annotate_types(
+            parse_one(
+                "WITH t AS (SELECT 1 AS a UNION ALL "
+                "(SELECT 2 AS b UNION ALL SELECT CAST(2.5 AS DOUBLE) AS c)) "
+                "SELECT x.a, y.a FROM t AS x CROSS JOIN t AS y"
+            )
+        )
+        self.assertTrue(all(s.is_type(exp.DType.DOUBLE) for s in expression.selects))
+
+    def test_duplicate_set_operation_projections(self):
+        for sql in (
+            "SELECT t.a, t.b FROM (SELECT 1 AS a, 2 AS b UNION ALL "
+            "SELECT 3 AS x, CAST(4.5 AS DOUBLE) AS x) AS t",
+            "SELECT t.a, t.b FROM (SELECT 1 AS a, 2 AS b UNION ALL "
+            "(SELECT 3 AS c, 4 AS c UNION ALL SELECT 5, CAST(6.5 AS DOUBLE))) AS t",
+            "SELECT t.a, t.b FROM (SELECT 1 AS a, CAST(2.5 AS DOUBLE) AS b "
+            "UNION ALL SELECT 0, 0) AS t",
+        ):
+            for qualified in (False, True):
+                with self.subTest(sql=sql, qualified=qualified):
+                    expression = parse_one(sql)
+                    if qualified:
+                        expression = qualify(expression)
+                    annotate_types(expression)
+                    self.assertEqual([s.type.sql() for s in expression.selects], ["INT", "DOUBLE"])
+
     def test_map_annotation(self):
         # ToMap annotation
         expression = annotate_types(parse_one("SELECT MAP {'x': 1}", read="duckdb"))
@@ -2199,6 +4882,18 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         )
         self.assertEqual(union_by_name.selects[0].type.this, exp.DataType.Type.BIGINT)
         self.assertEqual(union_by_name.selects[1].type.this, exp.DataType.Type.DOUBLE)
+
+        # BY NAME with differing column counts: columns missing from one side are
+        # NULL-filled, so the other side's type is preserved
+        union_by_name = annotate_types(
+            parse_one(
+                "SELECT t.a, t.b, t.c FROM (SELECT 1 AS a, 2 AS b UNION BY NAME SELECT 'x' AS c) AS t",
+                read="duckdb",
+            )
+        )
+        self.assertEqual(union_by_name.selects[0].type.this, exp.DataType.Type.INT)
+        self.assertEqual(union_by_name.selects[1].type.this, exp.DataType.Type.INT)
+        self.assertEqual(union_by_name.selects[2].type.this, exp.DataType.Type.VARCHAR)
 
         # Test chained UNIONs
         sql = """
@@ -2241,6 +4936,55 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         """
         self.assertEqual(optimizer.optimize(sql).selects[0].type.this, exp.DataType.Type.VARCHAR)
 
+        # A parenthesized set operation is typed from all of its operands rather than just its
+        # first query, and a BY NAME operand only outputs the columns its LEFT, INNER or ON
+        # modifiers keep; a column-count mismatch anywhere makes the result unknown
+        for sql, expected_types in (
+            (
+                "SELECT t.a FROM (SELECT 1 AS a UNION ALL (SELECT 2 AS b UNION ALL SELECT 2.5::DOUBLE AS c)) AS t",
+                ["DOUBLE"],
+            ),
+            (
+                "SELECT t.a, t.d FROM (SELECT 1 AS a, 2 AS d UNION ALL (SELECT 3 AS d, 4 AS a UNION ALL BY NAME SELECT 5::BIGINT AS a, 6.5 AS d)) AS t",
+                ["DOUBLE", "BIGINT"],
+            ),
+            (
+                "SELECT t.b FROM (SELECT 1 AS a, 2 AS b UNION ALL (SELECT 3 AS a UNION BY NAME SELECT 4.5 AS b)) AS t",
+                ["DOUBLE"],
+            ),
+            (
+                "SELECT t.a FROM ((SELECT 1 AS a LEFT UNION ALL BY NAME SELECT 2.5 AS a, 3 AS b) UNION ALL SELECT 4 AS a) AS t",
+                ["DOUBLE"],
+            ),
+            (
+                "SELECT t.a FROM ((SELECT 1 AS a, 2 AS c INNER UNION ALL BY NAME SELECT 2.5 AS a, 3 AS b) UNION ALL SELECT 4 AS a) AS t",
+                ["DOUBLE"],
+            ),
+            (
+                "SELECT t.a FROM ((SELECT 1 AS a, 2 AS c FULL UNION ALL BY NAME ON (a) SELECT 2.5 AS a, 3 AS b) UNION ALL SELECT 4 AS a) AS t",
+                ["DOUBLE"],
+            ),
+            (
+                "SELECT t.a FROM (SELECT 1 AS a UNION ALL (SELECT 2 AS b UNION ALL SELECT 3, 4)) AS t",
+                ["UNKNOWN"],
+            ),
+        ):
+            with self.subTest(sql=sql):
+                expression = annotate_types(parse_one(sql))
+                self.assertEqual([s.type.sql() for s in expression.selects], expected_types)
+
+        # ON controls output order as well as which names are retained.
+        expression = annotate_types(
+            parse_one(
+                "SELECT t.a, t.b FROM (SELECT 1 AS a, 's' AS b UNION ALL "
+                "(SELECT 'x' AS b, 2.5 AS a UNION ALL BY NAME ON (a, b) "
+                "SELECT 3.5 AS a, 'y' AS b)) AS t",
+                dialect="bigquery",
+            ),
+            dialect="bigquery",
+        )
+        self.assertEqual([s.type.sql() for s in expression.selects], ["DOUBLE", "VARCHAR"])
+
         # BigQuery: STRING coerces to temporal types in UNION
         for left, right, expected_type in (
             ("SELECT '2010-01-01' AS c", "SELECT DATE '2020-02-02' AS c", "DATE"),
@@ -2274,6 +5018,44 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
                     == rl.selects[0].type
                     == exp.DataType.build(expected_type, dialect="bigquery")
                 )
+
+    def test_values_annotation(self):
+        for first, second, expected_type in (
+            ("1::INT", "2::BIGINT", "BIGINT"),
+            ("1", "NULL", "INT"),
+            ("1", "2.5", "DOUBLE"),
+            ("FOO()", "1", "UNKNOWN"),
+        ):
+            with self.subTest(f"first: {first}, second: {second}, expected: {expected_type}"):
+                fs = annotate_types(
+                    parse_one(f"SELECT t.c FROM (VALUES ({first}), ({second})) t(c)")
+                )
+                sf = annotate_types(
+                    parse_one(f"SELECT t.c FROM (VALUES ({second}), ({first})) t(c)")
+                )
+                assert fs.selects[0].type == sf.selects[0].type == exp.DataType.build(expected_type)
+
+        values = annotate_types(
+            parse_one("SELECT t.a, t.b FROM (VALUES (NULL, 1), (7, 2.5), (8, NULL)) AS t(a, b)")
+        )
+        self.assertEqual(values.selects[0].type.this, exp.DataType.Type.INT)
+        self.assertEqual(values.selects[1].type.this, exp.DataType.Type.DOUBLE)
+
+        # Typed division must not truncate when a later row makes the column fractional
+        optimized = optimizer.optimize(
+            parse_one(
+                "WITH t(a, b) AS (VALUES (7, 2), (7.5, 2)) SELECT a / b AS q FROM t",
+                read="postgres",
+            ),
+            dialect="postgres",
+        )
+        self.assertNotIn("TRUNC", optimized.sql("duckdb"))
+
+        # Parenthesized VALUES set operation operands are typed from their rows
+        expression = optimizer.optimize(
+            "SELECT x.a FROM (SELECT 1 AS a UNION ALL (VALUES (2.5))) AS x", dialect="duckdb"
+        )
+        self.assertTrue(expression.selects[0].is_type(exp.DType.DOUBLE))
 
     def test_udtf_annotation(self):
         table_udtf = parse_one(
@@ -2310,6 +5092,150 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         scope_t, scope_y = build_scope(query).cte_scopes
         self.assertEqual(set(scope_t.cte_sources), {"t"})
         self.assertEqual(set(scope_y.cte_sources), {"t", "y"})
+
+    def test_recursive_cte_annotation(self):
+        for anchor, expected in (
+            ("SELECT 1 AS n", exp.DType.INT),
+            (
+                "SELECT 1 AS n UNION ALL SELECT CAST(2.5 AS DOUBLE) AS n",
+                exp.DType.DOUBLE,
+            ),
+            ("SELECT 1 AS n UNION ALL SELECT 2 AS n, 3 AS m", exp.DType.UNKNOWN),
+        ):
+            sql = (
+                f"WITH RECURSIVE t AS ({anchor} "
+                "UNION ALL SELECT t.n AS n FROM t WHERE FALSE "
+                "UNION ALL SELECT t.n AS n FROM t WHERE FALSE) SELECT t.n FROM t"
+            )
+            for qualified in (True, False):
+                with self.subTest(sql=sql, qualified=qualified):
+                    expression = parse_one(sql)
+                    if qualified:
+                        expression = qualify(expression)
+                    annotate_types(expression)
+                    # Both recursive branches must see the resolved anchor's output.
+                    for column in expression.find_all(exp.Column):
+                        self.assertTrue(column.is_type(expected), column.sql())
+
+        expression = annotate_types(
+            qualify(
+                parse_one(
+                    "WITH RECURSIVE t(n) AS ("
+                    "SELECT 1 AS seed UNION ALL SELECT CAST(2.5 AS DOUBLE) AS widened "
+                    "UNION ALL SELECT t.n AS other FROM t WHERE FALSE "
+                    "UNION ALL SELECT t.n AS other FROM t WHERE FALSE) SELECT t.n FROM t"
+                )
+            )
+        )
+        for column in expression.find_all(exp.Column):
+            self.assertTrue(column.is_type(exp.DType.DOUBLE), column.sql())
+
+    def test_pushdown_projections_keeps_positionally_aliased_columns(self):
+        # A column list on a derived table, CTE or LATERAL names the source's columns by
+        # position, so the projections it covers can't be pruned or the names would shift
+        for sql, expected in (
+            (
+                "SELECT t.c FROM (SELECT a, b FROM x) AS t(c, d)",
+                "SELECT t.c FROM (SELECT a, b FROM x) AS t(c, d)",
+            ),
+            (
+                "SELECT t.c FROM ((SELECT a, b FROM x)) AS t(c, d)",
+                "SELECT t.c FROM ((SELECT a, b FROM x)) AS t(c, d)",
+            ),
+            (
+                "SELECT t.c FROM (SELECT a, b FROM x UNION ALL SELECT b, c FROM y) AS t(c, d)",
+                "SELECT t.c FROM (SELECT a, b FROM x UNION ALL SELECT b, c FROM y) AS t(c, d)",
+            ),
+            (
+                "WITH t(c, d) AS (SELECT a, b FROM x) SELECT c FROM t",
+                "WITH t(c, d) AS (SELECT a, b FROM x) SELECT c FROM t",
+            ),
+            (
+                "SELECT t.c FROM LATERAL (SELECT a, b FROM x) AS t(c, d)",
+                "SELECT t.c FROM LATERAL (SELECT a, b FROM x) AS t(c, d)",
+            ),
+            # BY NAME merges the operands by column name, so positions don't map onto them
+            (
+                "WITH t(c) AS (SELECT a, b FROM x UNION ALL BY NAME SELECT b, a FROM x) SELECT c FROM t",
+                "WITH t(c) AS (SELECT a, b FROM x UNION ALL BY NAME SELECT b, a FROM x) SELECT c FROM t",
+            ),
+            # Columns beyond the list keep their own names and are pruned as usual
+            (
+                "SELECT t.c FROM (SELECT a, b FROM x) AS t(c)",
+                "SELECT t.c FROM (SELECT a FROM x) AS t(c)",
+            ),
+        ):
+            with self.subTest(sql):
+                expression = optimizer.pushdown_projections.pushdown_projections(parse_one(sql))
+                self.assertEqual(expression.sql(), expected)
+
+    def test_pushdown_projections_keeps_recursive_cte_self_referenced_columns(self):
+        # The recursive term joins on t.link, which the outer query never
+        # selects; pruning it used to corrupt the CTE and crash merge_subqueries
+        optimized = optimizer.optimize(
+            parse_one(
+                """
+                WITH RECURSIVE t AS (
+                  SELECT id, link FROM graph WHERE id = 1
+                  UNION ALL
+                  SELECT g.id, g.link FROM graph AS g, t WHERE g.id = t.link
+                )
+                SELECT id FROM t
+                """,
+                read="postgres",
+            ),
+            schema={"graph": {"id": "INT", "link": "INT"}},
+            dialect="postgres",
+        )
+
+        cte = optimized.find(exp.CTE)
+        self.assertIn("link", {select.alias_or_name for select in cte.this.selects})
+
+    def test_pushdown_projections_prunes_non_self_referencing_ctes(self):
+        # WITH RECURSIVE flags every chained CTE as recursive, but CTEs that don't
+        # actually reference themselves are still prunable
+        optimized = optimizer.optimize(
+            parse_one(
+                """
+                WITH RECURSIVE t AS (
+                  SELECT id, link FROM graph WHERE id = 1
+                  UNION ALL
+                  SELECT g.id, g.link FROM graph AS g, t WHERE g.id = t.link
+                ), helper AS (
+                  SELECT id, link, junk FROM graph LIMIT 5
+                )
+                SELECT t.id FROM t JOIN helper ON t.id = helper.id
+                """,
+                read="postgres",
+            ),
+            schema={"graph": {"id": "INT", "link": "INT", "junk": "INT"}},
+            dialect="postgres",
+        )
+
+        t_cte, helper_cte = optimized.find_all(exp.CTE)
+        self.assertEqual({s.alias_or_name for s in t_cte.this.selects}, {"id", "link"})
+        self.assertEqual({s.alias_or_name for s in helper_cte.this.selects}, {"id"})
+
+        # A db-qualified table that shares the CTE's name is not a self-reference
+        optimized = optimizer.optimize(
+            parse_one(
+                """
+                WITH RECURSIVE t AS (
+                  SELECT id, link FROM db.t
+                  UNION ALL
+                  SELECT id, link FROM db.t
+                )
+                SELECT id FROM t
+                """,
+                read="postgres",
+            ),
+            schema={"db": {"t": {"id": "INT", "link": "INT"}}},
+            dialect="postgres",
+        )
+
+        union = optimized.find(exp.CTE).this
+        for side in (union.this, union.expression):
+            self.assertEqual({s.alias_or_name for s in side.selects}, {"id"})
 
     def test_schema_with_spaces(self):
         schema = {
@@ -2371,12 +5297,43 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
 
     def test_semistructured(self):
         query = parse_one("select a.b:c from d", read="snowflake")
-        qualified = optimizer.qualify.qualify(query)
+        qualified = optimizer.qualify.qualify(query, validate_qualify_columns=False)
         self.assertEqual(qualified.expressions[0].alias, "c")
 
     def test_gen(self):
         for func in exp.ALL_FUNCTIONS:
             self.assertIsInstance(optimizer.simplify.gen(func()), str)
+
+        self.assertEqual(
+            optimizer.simplify.gen(parse_one("SELECT a.$1 FROM t AS a", dialect="snowflake")),
+            "SELECT :expressions,a.PARAMETER :this,1,:from_,FROM t AS a",
+        )
+
+    def test_gen_bracket(self):
+        for sql, expected in (
+            ("a[i]", "a[i]"),
+            ("a[OFFSET(i)]", "a[i]:offset,0,:safe,False"),
+            ("a[ORDINAL(i)]", "a[i]:offset,1,:safe,False"),
+            ("a[SAFE_OFFSET(i)]", "a[i]:offset,0,:safe,True"),
+            ("a[SAFE_ORDINAL(i)]", "a[i]:offset,1,:safe,True"),
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(
+                    optimizer.simplify.gen(parse_one(sql, dialect="bigquery")), expected
+                )
+
+        for flag in ("returns_list_for_maps", "json_access"):
+            with self.subTest(flag=flag):
+                bracket = parse_one("a[i]")
+                bracket.set(flag, True)
+                self.assertEqual(optimizer.simplify.gen(bracket), f"a[i]:{flag},True")
+
+        predicates = {
+            f"a[{access}(i)] = 1" for access in ("OFFSET", "ORDINAL", "SAFE_OFFSET", "SAFE_ORDINAL")
+        }
+        expression = parse_one(" AND ".join(sorted(predicates)), dialect="bigquery")
+        simplified = optimizer.simplify.simplify(expression)
+        self.assertEqual({e.sql("bigquery") for e in simplified.flatten()}, predicates)
 
     def test_normalization_distance(self):
         def gen_expr(depth: int) -> exp.Expr:
@@ -2467,6 +5424,29 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         sql = qual.sql(dialect=dialect)
         self.assertEqual(
             sql,
+            "SELECT `custom_fields`.`id` AS `id`, ARRAY_AGG(`custom_fields`.`col`) AS `custom_fields` FROM `custom_fields` AS `custom_fields` GROUP BY `id` HAVING `id` >= 1",
+        )
+
+        # The shadowed references stay qualified in the AST and only render bare in
+        # dialects where projection aliases shadow source names
+        group_col = qual.args["group"].find(exp.Column)
+        self.assertEqual(group_col.table, "custom_fields")
+        self.assertTrue(group_col.args.get("shadow"))
+        self.assertEqual(
+            qual.sql(dialect="duckdb"),
+            'SELECT "custom_fields"."id" AS "id", ARRAY_AGG("custom_fields"."col") AS "custom_fields" FROM "custom_fields" AS "custom_fields" GROUP BY "custom_fields"."id" HAVING "custom_fields"."id" >= 1',
+        )
+
+        # A clause ref whose name matches a projection alias takes the alias-expansion path
+        # instead of the branch above; the final sweep must still mark its colliding qualifier
+        query = "SELECT custom_fields.id AS id, ARRAY_AGG(custom_fields.col) AS custom_fields FROM custom_fields AS custom_fields GROUP BY id HAVING id >= 1"
+        qual = optimizer.qualify.qualify(
+            parse_one(query, dialect=dialect),
+            schema=schema,
+            dialect=dialect,
+        )
+        self.assertEqual(
+            qual.sql(dialect=dialect),
             "SELECT `custom_fields`.`id` AS `id`, ARRAY_AGG(`custom_fields`.`col`) AS `custom_fields` FROM `custom_fields` AS `custom_fields` GROUP BY `id` HAVING `id` >= 1",
         )
 
@@ -2652,7 +5632,7 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
 
         # Databricks
         sql = _parse_and_optimize("SELECT col:A.a, col:a.A FROM t", dialect="databricks")
-        assert sql == "SELECT `t`.`col`:A.a AS `a`, `t`.`col`:a.A AS `A` FROM `t` AS `t`"
+        assert sql == "SELECT `t`.`col`:A.a AS `a`, `t`.`col`:a.A AS `a` FROM `t` AS `t`"
 
         # Clickhouse
         sql = _parse_and_optimize("SELECT col.A.a, col.a.A FROM t", dialect="clickhouse")
@@ -2666,7 +5646,7 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
         sql = _parse_and_optimize("SELECT col:A.a, col:a.A FROM t", dialect="snowflake")
         assert (
             sql
-            == '''SELECT GET_PATH("T"."COL", 'A.a') AS "a", GET_PATH("T"."COL", 'a.A') AS "A" FROM "T" AS "T"'''
+            == '''SELECT GET_PATH("T"."COL", 'A.a') AS "A", GET_PATH("T"."COL", 'a.A') AS "A" FROM "T" AS "T"'''
         )
 
         query = parse_one(

@@ -5,7 +5,7 @@ import typing as t
 from sqlglot import exp
 from sqlglot.helper import seq_get
 from sqlglot.parsers.postgres import PostgresParser
-from sqlglot.parser import build_convert_timezone
+from sqlglot.parser import IsPredicatePrecedence, build_convert_timezone
 from sqlglot.tokens import TokenType
 from sqlglot.dialects.dialect import map_date_part
 from builtins import type as Type
@@ -31,8 +31,15 @@ def _build_date_delta(expr_type: Type[E]) -> t.Callable[[list], E]:
 
 
 class RedshiftParser(PostgresParser):
+    IS_PREDICATE_PRECEDENCE = IsPredicatePrecedence.HIGH
+    STRING_AGG_DEFAULT_SEPARATOR = ""
+
+    ID_VAR_TOKENS = {*PostgresParser.ID_VAR_TOKENS, TokenType.QUALIFY}
+
     FUNCTIONS = {
-        **{k: v for k, v in PostgresParser.FUNCTIONS.items() if k != "GET_BIT"},
+        **{
+            k: v for k, v in PostgresParser.FUNCTIONS.items() if k not in ("CARDINALITY", "GET_BIT")
+        },
         "ADD_MONTHS": lambda args: exp.TsOrDsAdd(
             this=seq_get(args, 0),
             expression=seq_get(args, 1),
@@ -78,6 +85,14 @@ class RedshiftParser(PostgresParser):
 
     FUNCTION_PARSERS = {
         **PostgresParser.FUNCTION_PARSERS,
+        "LISTAGG": lambda self: self._parse_string_agg(),
+        "DATE_PART": lambda self: self._parse_date_part(
+            # Quoted "date_part" takes an expression, like PGDATE_PART.
+            self._parse_assignment()
+            if self._tokens[self._index - 2].token_type == TokenType.IDENTIFIER
+            else self._parse_var_or_string(upper=True)
+        ),
+        "PGDATE_PART": lambda self: self._parse_date_part(self._parse_assignment()),
         "OBJECT_TRANSFORM": lambda self: self._parse_object_transform(),
     }
 

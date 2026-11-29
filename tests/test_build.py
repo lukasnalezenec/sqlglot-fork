@@ -35,8 +35,8 @@ class TestBuild(unittest.TestCase):
             (lambda: 1 * x, "1 * x"),
             (lambda: x / 1, "x / 1"),
             (lambda: 1 / x, "1 / x"),
-            (lambda: x // 1, "CAST(x / 1 AS INT)"),
-            (lambda: 1 // x, "CAST(1 / x AS INT)"),
+            (lambda: x // 1, "CAST(x / 1 AS BIGINT)"),
+            (lambda: 1 // x, "CAST(1 / x AS BIGINT)"),
             (lambda: x % 1, "x % 1"),
             (lambda: 1 % x, "1 % x"),
             (lambda: x**1, "POWER(x, 1)"),
@@ -56,6 +56,12 @@ class TestBuild(unittest.TestCase):
             (lambda: x.eq(1), "x = 1"),
             (lambda: x.neq(1), "x <> 1"),
             (lambda: x.is_(exp.Null()), "x IS NULL"),
+            (lambda: x.is_(not_(exp.null())), "x IS NOT NULL"),
+            (lambda: x.is_(not_(exp.true())), "x IS NOT TRUE"),
+            (lambda: x.is_(not_(exp.column("y"))), "x IS (NOT y)", "sqlite"),
+            (lambda: x.eq(1).is_(exp.null()), "(x = 1) IS NULL"),
+            (lambda: x.is_(exp.null()).eq(False), "(x IS NULL) = FALSE"),
+            (lambda: x.eq(1).eq(True), "(x = 1) = TRUE"),
             (lambda: x.as_("y"), "x AS y"),
             (lambda: x.isin(1, "2"), "x IN (1, '2')"),
             (lambda: x.isin(query="select 1"), "x IN (SELECT 1)"),
@@ -67,10 +73,19 @@ class TestBuild(unittest.TestCase):
             (lambda: 1 + x * 2 + 3, "1 + (x * 2) + 3"),
             (lambda: x * 1 * 2 + 3, "(x * 1 * 2) + 3"),
             (lambda: 1 + (x * 2) / 3, "1 + ((x * 2) / 3)"),
+            (lambda: (x + 1) * (x * 2), "(x + 1) * (x * 2)"),
+            (lambda: (x * 2) * (x + 1), "x * 2 * (x + 1)"),
+            (lambda: x - (x - 1), "x - (x - 1)"),
+            (lambda: 1 / (x / 2), "1 / (x / 2)"),
             (lambda: x & "y", "x AND 'y'"),
             (lambda: x | "y", "x OR 'y'"),
             (lambda: -x, "-x"),
             (lambda: ~x, "NOT x"),
+            (lambda: (~x).is_(exp.null()), "(NOT x) IS NULL"),
+            (lambda: (~x) * 3, "(NOT x) * 3"),
+            (lambda: 3 * (~x), "3 * (NOT x)"),
+            (lambda: (~x) & x, "NOT x AND x"),
+            (lambda: x | (~x), "x OR NOT x"),
             (lambda: x[1], "x[1]"),
             (lambda: x[1, 2], "x[1, 2]"),
             (lambda: x["y"] + 1, "x['y'] + 1"),
@@ -176,6 +191,20 @@ class TestBuild(unittest.TestCase):
             (
                 lambda: select("x").lateral("OUTER explode(y) tbl2 AS z").from_("tbl"),
                 "SELECT x FROM tbl LATERAL VIEW OUTER EXPLODE(y) tbl2 AS z",
+            ),
+            (
+                lambda: select("*").from_("a").join("b"),
+                "SELECT * FROM a CROSS JOIN b",
+            ),
+            (
+                lambda: select("*").from_("a").join(exp.to_table("b")),
+                "SELECT * FROM a CROSS JOIN b",
+            ),
+            (
+                lambda: (
+                    select("*").from_("a").join("b").join("c", on="b.y = c.z", join_type="right")
+                ),
+                "SELECT * FROM a CROSS JOIN b RIGHT JOIN c ON b.y = c.z",
             ),
             (
                 lambda: select("x").from_("tbl").join("tbl2 ON tbl.y = tbl2.y"),
@@ -476,7 +505,7 @@ class TestBuild(unittest.TestCase):
                     .from_("tbl")
                     .join("tbl3")
                 ),
-                "WITH tbl AS (SELECT x FROM tbl2) SELECT x FROM tbl, tbl3",
+                "WITH tbl AS (SELECT x FROM tbl2) SELECT x FROM tbl CROSS JOIN tbl3",
             ),
             (
                 lambda: (
@@ -728,6 +757,10 @@ class TestBuild(unittest.TestCase):
             (lambda: exp.delete("tbl1", "x = 1").delete("tbl2"), "DELETE FROM tbl2 WHERE x = 1"),
             (lambda: exp.delete("tbl").where("x = 1"), "DELETE FROM tbl WHERE x = 1"),
             (lambda: exp.delete(exp.table_("tbl")), "DELETE FROM tbl"),
+            (
+                lambda: exp.table_(None, db="dataset", catalog="project", quoted=False),
+                "project.dataset",
+            ),
             (
                 lambda: exp.delete("tbl", "x = 1").where("y = 2"),
                 "DELETE FROM tbl WHERE x = 1 AND y = 2",

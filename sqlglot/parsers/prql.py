@@ -8,7 +8,7 @@ from sqlglot.tokens import TokenType
 from collections.abc import Collection
 
 
-def _select_all(table: exp.Expr) -> exp.Select | None:
+def _select_all(table: exp.Expr | None) -> exp.Select | None:
     return exp.select("*").from_(table, copy=False) if table else None
 
 
@@ -29,7 +29,7 @@ class PRQLParser(parser.Parser):
         TokenType.DPIPE: exp.Or,
     }
 
-    TRANSFORM_PARSERS = {
+    TRANSFORM_PARSERS: t.ClassVar = {
         "DERIVE": lambda self, query: self._parse_selection(query),
         "SELECT": lambda self, query: self._parse_selection(query, append=False),
         "TAKE": lambda self, query: self._parse_take(query),
@@ -55,14 +55,8 @@ class PRQLParser(parser.Parser):
         "SUM": lambda args: exp.func("COALESCE", exp.Sum(this=seq_get(args, 0)), 0),
     }
 
-    def _parse_equality(self) -> exp.Expr | None:
-        eq = self._parse_comparison()
-        while self._match_set(self.EQUALITY):
-            comments = self._prev_comments
-            eq = self.expression(
-                self.EQUALITY[self._prev.token_type](this=eq, expression=self._parse_comparison()),
-                comments=comments,
-            )
+    def _parse_equality(self, parse_is: bool = True) -> exp.Expr | None:
+        eq = super()._parse_equality(parse_is=parse_is)
         if not isinstance(eq, (exp.EQ, exp.NEQ)):
             return eq
 

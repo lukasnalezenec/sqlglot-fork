@@ -1,22 +1,23 @@
 from __future__ import annotations
 
 import re
+import typing as t
 from functools import partial
 
 from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
+    array_sort_order,
     DATE_ADD_OR_SUB,
     approx_count_distinct_sql,
     arg_max_or_min_no_count,
+    date_delta_to_binary_sql,
     datestrtodate_sql,
     if_sql,
-    is_parse_json,
     left_to_substring_sql,
     max_or_greatest,
     min_or_least,
     no_ilike_sql,
     no_recursive_cte_sql,
-    no_trycast_sql,
     regexp_extract_sql,
     regexp_replace_sql,
     rename_func,
@@ -26,7 +27,7 @@ from sqlglot.dialects.dialect import (
     time_format,
     timestrtotime_sql,
     trim_sql,
-    unit_to_str,
+    weekstart_unit_to_str,
     var_map_sql,
     sequence_sql,
     property_sql,
@@ -38,12 +39,57 @@ from sqlglot.transforms import (
     move_schema_columns_to_partitioned_by,
 )
 from sqlglot.generator import unsupported_args
+from sqlglot.time import format_time
 
 # These constants are duplicated from the Hive dialect class to avoid circular imports.
 # They must be kept in sync with Hive.TIME_FORMAT, Hive.DATE_FORMAT, Hive.DATEINT_FORMAT.
 HIVE_TIME_FORMAT = "'yyyy-MM-dd HH:mm:ss'"
 HIVE_DATE_FORMAT = "'yyyy-MM-dd'"
 HIVE_DATEINT_FORMAT = "'yyyyMMdd'"
+
+# The default formats above, as rendered by the lenient rewrite (non-padded month/day/time)
+HIVE_NON_PADDED_TIME_FORMATS = ("'yyyy-M-d H:m:s'", "'yyyy-M-d'")
+
+# Expressions that parse a string with a format (vs. formatting one, like TimeToStr).
+PARSE_TIME_EXPRESSIONS = (exp.StrToTime, exp.StrToDate, exp.StrToUnix, exp.TsOrDsToDate)
+
+CANONICAL_TIME_FORMAT = re.compile(r"%(?:[mdHIMS]strict|[-:].|.)")
+
+LAX_TO_NON_PADDED_FORMATS = {
+    "%m": "%-m",
+    "%d": "%-d",
+    "%H": "%-H",
+    "%I": "%-I",
+    "%M": "%-M",
+    "%S": "%-S",
+}
+
+
+def _lenient_parse_format(fmt: str) -> str:
+    """
+    Changes a lax month/day/hour/minute/second in a canonical format to its non-padded form
+    (e.g. %m -> %-m), which java.time parses with or without a leading zero. This is only safe
+    for delimited specifiers, because adjacent fields parse greedily, so e.g. 'yyyyMd' (from
+    '%Y%m%d') can't even parse '20200101'.
+
+    The format is decomposed into specifiers (`formats`) and the interleaved literal text (`parts`).
+    Specifier i sits between parts[i] and parts[i + 1]. A specifier is changed only when its
+    neighbors don't touch a digit run, i.e., neither side is another specifier or a literal digit.
+    At the end, the pieces are zipped back together to produce the rewritten canonical format.
+    """
+    parts = CANONICAL_TIME_FORMAT.split(fmt)
+    formats = CANONICAL_TIME_FORMAT.findall(fmt)
+
+    for i, fmt_ in enumerate(formats):
+        if fmt_ in LAX_TO_NON_PADDED_FORMATS:
+            left, right = parts[i], parts[i + 1]
+            left_adjacent = (not left and i > 0) or (left and left[-1].isdigit())
+            right_adjacent = (not right and i < len(formats) - 1) or (right and right[0].isdigit())
+            if not left_adjacent and not right_adjacent:
+                formats[i] = LAX_TO_NON_PADDED_FORMATS[fmt_]
+
+    return "".join(part + fmt_ for part, fmt_ in zip(parts, formats + [""]))
+
 
 # (FuncType, Multiplier)
 DATE_DELTA_INTERVAL = {
@@ -115,29 +161,11 @@ def _date_diff_sql(self: HiveGenerator, expression: exp.DateDiff | exp.TsOrDsDif
     return diff_sql
 
 
-def _json_format_sql(self: HiveGenerator, expression: exp.JSONFormat) -> str:
-    this = expression.this
-
-    if is_parse_json(this):
-        if this.this.is_string:
-            # Since FROM_JSON requires a nested type, we always wrap the json string with
-            # an array to ensure that "naked" strings like "'a'" will be handled correctly
-            wrapped_json = exp.Literal.string(f"[{this.this.name}]")
-
-            from_json = self.func(
-                "FROM_JSON", wrapped_json, self.func("SCHEMA_OF_JSON", wrapped_json)
-            )
-            to_json = self.func("TO_JSON", from_json)
-
-            # This strips the [, ] delimiters of the dummy array printed by TO_JSON
-            return self.func("REGEXP_EXTRACT", to_json, "'^.(.*).$'", "1")
-        return self.sql(this)
-
-    return self.func("TO_JSON", this, expression.args.get("options"))
-
-
 @generator.unsupported_args(("expression", "Hive's SORT_ARRAY does not support a comparator."))
 def _array_sort_sql(self: HiveGenerator, expression: exp.ArraySort) -> str:
+    asc, nulls_first = array_sort_order(expression) or (False, False)
+    if not asc or nulls_first is False:
+        self.unsupported("Hive's SORT_ARRAY only sorts ascending with NULLs first")
     return self.func("SORT_ARRAY", expression.this)
 
 
@@ -154,10 +182,24 @@ def _unix_to_time_sql(self: HiveGenerator, expression: exp.UnixToTime) -> str:
     return f"FROM_UNIXTIME({timestamp} / POW(10, {scale}))"
 
 
+def _is_cast_time_format(self: HiveGenerator, expression: exp.Expr, time_format: str) -> bool:
+    """Checks whether CAST subsumes the expression's parse format."""
+    if time_format in (HIVE_TIME_FORMAT, HIVE_DATE_FORMAT):
+        return True
+
+    if time_format in HIVE_NON_PADDED_TIME_FORMATS:
+        # The base render skips the lenient rewrite: a lax specifier pads back (e.g. %m -> MM),
+        # an explicit non-padded specifier (e.g. %-m) doesn't
+        padded_format = generator.Generator.format_time(self, expression)
+        return padded_format in (HIVE_TIME_FORMAT, HIVE_DATE_FORMAT)
+
+    return False
+
+
 def _str_to_date_sql(self: HiveGenerator, expression: exp.StrToDate) -> str:
     this = self.sql(expression, "this")
     time_format = self.format_time(expression)
-    if time_format not in (HIVE_TIME_FORMAT, HIVE_DATE_FORMAT):
+    if time_format and not _is_cast_time_format(self, expression, time_format):
         this = f"FROM_UNIXTIME(UNIX_TIMESTAMP({this}, {time_format}))"
     return f"CAST({this} AS DATE)"
 
@@ -165,14 +207,14 @@ def _str_to_date_sql(self: HiveGenerator, expression: exp.StrToDate) -> str:
 def _str_to_time_sql(self: HiveGenerator, expression: exp.StrToTime) -> str:
     this = self.sql(expression, "this")
     time_format = self.format_time(expression)
-    if time_format not in (HIVE_TIME_FORMAT, HIVE_DATE_FORMAT):
+    if time_format and not _is_cast_time_format(self, expression, time_format):
         this = f"FROM_UNIXTIME(UNIX_TIMESTAMP({this}, {time_format}))"
     return f"CAST({this} AS TIMESTAMP)"
 
 
 def _to_date_sql(self: HiveGenerator, expression: exp.TsOrDsToDate) -> str:
     time_format = self.format_time(expression)
-    if time_format and time_format not in (HIVE_TIME_FORMAT, HIVE_DATE_FORMAT):
+    if time_format and not _is_cast_time_format(self, expression, time_format):
         return self.func("TO_DATE", expression.this, time_format)
 
     if isinstance(expression.parent, self.TS_OR_DS_EXPRESSIONS):
@@ -182,9 +224,13 @@ def _to_date_sql(self: HiveGenerator, expression: exp.TsOrDsToDate) -> str:
 
 
 class HiveGenerator(generator.Generator):
-    SELECT_KINDS: tuple[str, ...] = ()
+    DAYOFWEEK_NAME = "DAYOFWEEK"
+    BYTE_STRING_FUNCTION = "UNHEX"
+    SELECT_KINDS = ()
     TRY_SUPPORTED = False
     SUPPORTS_UESCAPE = False
+    SUPPORTS_MULTI_ARG_CHR = False
+    SUPPORTS_GROUPING_SETS_AS_SUFFIX = True
     SUPPORTS_DECODE_CASE = False
     LIMIT_FETCH = "LIMIT"
     TABLESAMPLE_WITH_METHOD = False
@@ -199,9 +245,10 @@ class HiveGenerator(generator.Generator):
     SAFE_JSON_PATH_KEY_RE = re.compile(r"^[_\-a-zA-Z][\-\w]*$")
     SUPPORTS_TO_NUMBER = False
     WITH_PROPERTIES_PREFIX = "TBLPROPERTIES"
-    PARSE_JSON_NAME: str | None = None
+    PARSE_JSON_NAME: str | None = "PARSE_JSON"
     PAD_FILL_PATTERN_IS_REQUIRED = True
     SUPPORTS_MEDIAN = False
+    SUPPORTS_TEMPORAL_PRECISION = False
     ARRAY_SIZE_NAME = "SIZE"
     ALTER_SET_TYPE = ""
 
@@ -245,10 +292,8 @@ class HiveGenerator(generator.Generator):
         exp.ArrayToString: lambda self, e: self.func("CONCAT_WS", e.expression, e.this),
         exp.ArraySort: _array_sort_sql,
         exp.With: no_recursive_cte_sql,
-        exp.DateAdd: _add_date_sql,
         exp.DateDiff: _date_diff_sql,
         exp.DateStrToDate: datestrtodate_sql,
-        exp.DateSub: _add_date_sql,
         exp.DateToDi: lambda self, e: (
             f"CAST(DATE_FORMAT({self.sql(e, 'this')}, {HIVE_DATEINT_FORMAT}) AS INT)"
         ),
@@ -265,7 +310,7 @@ class HiveGenerator(generator.Generator):
         exp.IsNan: rename_func("ISNAN"),
         exp.JSONExtract: lambda self, e: self.func("GET_JSON_OBJECT", e.this, e.expression),
         exp.JSONExtractScalar: lambda self, e: self.func("GET_JSON_OBJECT", e.this, e.expression),
-        exp.JSONFormat: _json_format_sql,
+        exp.JSONFormat: rename_func("TO_JSON"),
         exp.Left: left_to_substring_sql,
         exp.Map: var_map_sql,
         exp.Max: max_or_greatest,
@@ -314,7 +359,9 @@ class HiveGenerator(generator.Generator):
         exp.TimeStrToDate: rename_func("TO_DATE"),
         exp.TimeStrToTime: timestrtotime_sql,
         exp.TimeStrToUnix: rename_func("UNIX_TIMESTAMP"),
-        exp.TimestampTrunc: lambda self, e: self.func("TRUNC", e.this, unit_to_str(e)),
+        exp.TimestampTrunc: lambda self, e: self.func(
+            "TRUNC", e.this, weekstart_unit_to_str(self, e)
+        ),
         exp.TimeToUnix: rename_func("UNIX_TIMESTAMP"),
         exp.ToBase64: rename_func("BASE64"),
         exp.TsOrDiToDi: lambda self, e: (
@@ -323,7 +370,7 @@ class HiveGenerator(generator.Generator):
         exp.TsOrDsAdd: _add_date_sql,
         exp.TsOrDsDiff: _date_diff_sql,
         exp.TsOrDsToDate: _to_date_sql,
-        exp.TryCast: no_trycast_sql,
+        exp.TryCast: lambda self, e: self.cast_sql(e),
         exp.Trim: trim_sql,
         exp.Unicode: rename_func("ASCII"),
         exp.UnixToStr: lambda self, e: self.func(
@@ -348,7 +395,6 @@ class HiveGenerator(generator.Generator):
         exp.PrimaryKeyColumnConstraint: lambda *_: "PRIMARY KEY",
         exp.WeekOfYear: rename_func("WEEKOFYEAR"),
         exp.DayOfMonth: rename_func("DAYOFMONTH"),
-        exp.DayOfWeek: rename_func("DAYOFWEEK"),
         exp.Levenshtein: unsupported_args("ins_cost", "del_cost", "sub_cost", "max_dist")(
             rename_func("LEVENSHTEIN")
         ),
@@ -362,9 +408,55 @@ class HiveGenerator(generator.Generator):
         exp.WithDataProperty: exp.Properties.Location.UNSUPPORTED,
     }
 
-    TS_OR_DS_EXPRESSIONS = HIVE_TS_OR_DS_EXPRESSIONS
+    TS_OR_DS_EXPRESSIONS: t.ClassVar = HIVE_TS_OR_DS_EXPRESSIONS
 
-    IGNORE_NULLS_FUNCS = (exp.First, exp.Last, exp.FirstValue, exp.LastValue)
+    IGNORE_NULLS_FUNCS: t.ClassVar = (exp.First, exp.Last, exp.FirstValue, exp.LastValue)
+
+    def dateadd_sql(self, expression: exp.DateAdd | exp.DateSub) -> str:
+        if expression.text("unit").upper() in ("HOUR", "MINUTE", "SECOND"):
+            this: exp.Expr = exp.cast(expression.this, exp.DType.TIMESTAMP, dialect=self.dialect)
+            amount = expression.expression
+            if amount.is_number:
+                amount = exp.Literal.string(str(amount.to_py()))
+            elif not amount.is_string:
+                # Hive's interval constructor does not accept NULL amounts.
+                this = exp.If(this=amount.is_(exp.null()), true=exp.null(), false=this)
+                amount = exp.func("COALESCE", amount, 0)
+
+            interval = exp.Interval(this=amount, unit=expression.unit)
+            return date_delta_to_binary_sql(
+                self,
+                expression,
+                this - interval if isinstance(expression, exp.DateSub) else this + interval,
+            )
+
+        return _add_date_sql(self, expression)
+
+    def datesub_sql(self, expression: exp.DateSub) -> str:
+        return self.dateadd_sql(expression)
+
+    def format_time(
+        self,
+        expression: exp.Expr,
+        inverse_time_mapping: dict[str, str] | None = None,
+        inverse_time_trie: dict | None = None,
+    ) -> str | None:
+        # Inferred property because this method is reused by other dialects under Hive
+        is_dialect_strict = self.dialect.TIME_MAPPING.get("MM") == "%mstrict"
+
+        if (
+            is_dialect_strict
+            and inverse_time_mapping is None
+            and isinstance(expression, PARSE_TIME_EXPRESSIONS)
+        ):
+            # Render a lenient %m/%d non-padded (M/d) so single-digit sources stay parseable
+            return format_time(
+                _lenient_parse_format(self.sql(expression, "format")),
+                self.dialect.INVERSE_TIME_MAPPING,
+                self.dialect.INVERSE_TIME_TRIE,
+            )
+
+        return super().format_time(expression, inverse_time_mapping, inverse_time_trie)
 
     def ignorenulls_sql(self, expression: exp.IgnoreNulls) -> str:
         this = expression.this
@@ -437,7 +529,9 @@ class HiveGenerator(generator.Generator):
             expression.set("expressions", None)
         elif expression.is_type(exp.DType.TEXT) and expression.expressions:
             expression.set("this", exp.DType.VARCHAR)
-        elif expression.this in exp.DataType.TEMPORAL_TYPES:
+        elif (
+            not self.SUPPORTS_TEMPORAL_PRECISION and expression.this in exp.DataType.TEMPORAL_TYPES
+        ):
             expression.set("expressions", None)
         elif expression.is_type("float"):
             size_expression = expression.find(exp.DataTypeParam)
@@ -475,6 +569,9 @@ class HiveGenerator(generator.Generator):
         )
 
     def altercolumn_sql(self, expression: exp.AlterColumn) -> str:
+        if expression.args.get("exists"):
+            self.unsupported("ALTER COLUMN IF EXISTS is not supported by this dialect")
+
         this = self.sql(expression, "this")
         new_name = self.sql(expression, "rename_to") or this
         dtype = self.sql(expression, "dtype")
@@ -486,7 +583,7 @@ class HiveGenerator(generator.Generator):
         allow_null = expression.args.get("allow_null")
         drop = expression.args.get("drop")
 
-        if any([default, drop, visible, allow_null, drop]):
+        if any([default, drop, visible]) or allow_null is not None:
             self.unsupported("Unsupported CHANGE COLUMN syntax")
 
         if not dtype:

@@ -6,8 +6,9 @@ from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
     any_value_to_max_sql,
     arrow_json_extract_sql,
-    concat_to_dpipe_sql,
     count_if_to_sum,
+    generate_series_sql,
+    groupconcat_sql,
     no_ilike_sql,
     no_pivot_sql,
     no_tablesample_sql,
@@ -16,11 +17,29 @@ from sqlglot.dialects.dialect import (
     strposition_sql,
 )
 from sqlglot.generator import unsupported_args
+from sqlglot.optimizer.helpers import projection_has_aggregate
+from sqlglot.parsers.sqlite import SQLITE_NOW
 from sqlglot.tokens import TokenType
+
+DATETIME_TYPES = (
+    exp.DType.DATETIME,
+    exp.DType.TIMESTAMP,
+    exp.DType.TIMESTAMPNTZ,
+    exp.DType.TIMESTAMPTZ,
+    exp.DType.TIMESTAMPLTZ,
+)
+DATE_PART_FORMATS = {
+    "YEAR": "%Y",
+    "MONTH": "%m",
+    "DAY": "%d",
+    "DOY": "%j",
+    "DAYOFYEAR": "%j",
+    "QUARTER": "%m",
+}
 
 
 def _transform_create(expression: exp.Expr) -> exp.Expr:
-    """Move primary key to a column and enforce auto_increment on primary keys."""
+    """Move primary key to a column and place auto_increment after it."""
     schema = expression.this
 
     if isinstance(expression, exp.Create) and isinstance(schema, exp.Schema):
@@ -52,12 +71,9 @@ def _transform_create(expression: exp.Expr) -> exp.Expr:
                     auto_increment = constraint
                     auto_increment_index = i
 
-            if auto_increment is not None and (
-                primary_key_index == -1 or auto_increment_index < primary_key_index
-            ):
+            if auto_increment is not None and 0 <= auto_increment_index < primary_key_index:
                 column.constraints.remove(auto_increment)
-                if primary_key_index != -1:
-                    column.constraints.insert(primary_key_index, auto_increment)
+                column.constraints.insert(primary_key_index, auto_increment)
 
     return expression
 
@@ -68,7 +84,9 @@ def _generated_to_auto_increment(expression: exp.Expr) -> exp.Expr:
 
     generated = expression.find(exp.GeneratedAsIdentityColumnConstraint)
 
-    if generated:
+    # Only rewrite true identity columns. Expression-bearing forms are computed
+    # columns (GENERATED ALWAYS AS (expr)) and must keep their expression.
+    if generated and generated.expression is None:
         t.cast(exp.ColumnConstraint, generated.parent).pop()
 
         not_null = expression.find(exp.NotNullColumnConstraint)
@@ -82,23 +100,36 @@ def _generated_to_auto_increment(expression: exp.Expr) -> exp.Expr:
     return expression
 
 
-def _offset_to_limit(expression: exp.Expr) -> exp.Expr:
-    if not isinstance(expression, exp.Select):
-        return expression
+def _is_sqlite_aggregate(func: exp.AggFunc) -> bool:
+    # SQLite's MIN and MAX are scalar when called with multiple arguments.
+    return not isinstance(func, (exp.Min, exp.Max)) or (
+        not func.expressions and func.args.get("count") is None
+    )
 
-    offset = expression.args.get("offset")
 
-    if offset and not expression.args.get("limit"):
-        expression.limit(-1, copy=False)
+def _has_aggregate_projection(select: exp.Select) -> bool:
+    # SQLite requires a projected aggregate outside any window to allow ungrouped HAVING.
+    if select.args.get("having"):
+        return any(
+            isinstance(node, exp.AggFunc) and _is_sqlite_aggregate(node)
+            for projection in select.selects
+            for node in projection.walk(prune=lambda n: isinstance(n, (exp.Query, exp.Window)))
+        )
 
-    return expression
+    return any(
+        projection_has_aggregate(
+            p, select.args.get("windows"), aggregate_filter=_is_sqlite_aggregate
+        )
+        for p in select.selects
+    )
 
 
 class SQLiteGenerator(generator.Generator):
-    SELECT_KINDS: tuple[str, ...] = ()
+    SELECT_KINDS = ()
     TRY_SUPPORTED = False
     SUPPORTS_UESCAPE = False
     SUPPORTS_DECODE_CASE = False
+    SET_OP_PARENTHESIZED_OPERANDS = False
 
     AFTER_HAVING_MODIFIER_TRANSFORMS = generator.AFTER_HAVING_MODIFIER_TRANSFORMS
 
@@ -140,6 +171,12 @@ class SQLiteGenerator(generator.Generator):
         exp.DType.VARBINARY: "BLOB",
     }
 
+    def nullsafeeq_sql(self, expression: exp.NullSafeEQ) -> str:
+        return self.binary(expression, "IS")
+
+    def nullsafeneq_sql(self, expression: exp.NullSafeNEQ) -> str:
+        return self.binary(expression, "IS NOT")
+
     TOKEN_MAPPING = {
         TokenType.AUTO_INCREMENT: "AUTOINCREMENT",
     }
@@ -148,7 +185,6 @@ class SQLiteGenerator(generator.Generator):
         **generator.Generator.TRANSFORMS,
         exp.AnyValue: any_value_to_max_sql,
         exp.Chr: rename_func("CHAR"),
-        exp.Concat: concat_to_dpipe_sql,
         exp.CountIf: count_if_to_sum,
         exp.Create: transforms.preprocess([_transform_create]),
         exp.CurrentDate: lambda *_: "CURRENT_DATE",
@@ -162,7 +198,6 @@ class SQLiteGenerator(generator.Generator):
         exp.JSONArrayAgg: unsupported_args("order", "null_handling", "return_type", "strict")(
             rename_func("JSON_GROUP_ARRAY")
         ),
-        exp.JSONExtractScalar: arrow_json_extract_sql,
         exp.JSONObjectAgg: lambda self, e: self._jsonobject_sql(e, name="JSON_GROUP_OBJECT"),
         exp.Levenshtein: unsupported_args("ins_cost", "del_cost", "sub_cost", "max_dist")(
             rename_func("EDITDIST3")
@@ -170,10 +205,9 @@ class SQLiteGenerator(generator.Generator):
         exp.LogicalOr: rename_func("MAX"),
         exp.LogicalAnd: rename_func("MIN"),
         exp.Pivot: no_pivot_sql,
-        exp.Rand: rename_func("RANDOM"),
+        exp.RegexpLike: lambda self, e: self.binary(e, "REGEXP"),
         exp.Select: transforms.preprocess(
             [
-                _offset_to_limit,
                 transforms.eliminate_distinct_on,
                 transforms.eliminate_qualify,
                 transforms.eliminate_semi_and_anti_joins,
@@ -182,7 +216,7 @@ class SQLiteGenerator(generator.Generator):
         exp.StrPosition: lambda self, e: strposition_sql(self, e, func_name="INSTR"),
         exp.TableSample: no_tablesample_sql,
         exp.TimeStrToTime: lambda self, e: self.sql(e, "this"),
-        exp.TimeToStr: lambda self, e: self.func("STRFTIME", e.args.get("format"), e.this),
+        exp.TimeToStr: lambda self, e: self.func("STRFTIME", self.format_time(e), e.this),
         exp.TryCast: no_trycast_sql,
         exp.TsOrDsToTimestamp: lambda self, e: self.sql(e, "this"),
     }
@@ -198,11 +232,66 @@ class SQLiteGenerator(generator.Generator):
         # can be transpiled to SQLite, so we explicitly override them accordingly
         exp.LikeProperty: exp.Properties.Location.POST_SCHEMA,
         exp.ModuleProperty: exp.Properties.Location.POST_SCHEMA,
+        exp.StrictProperty: exp.Properties.Location.POST_SCHEMA,
         exp.TemporaryProperty: exp.Properties.Location.POST_CREATE,
         exp.VirtualProperty: exp.Properties.Location.POST_CREATE,
+        exp.WithoutRowidProperty: exp.Properties.Location.POST_SCHEMA,
     }
 
     LIMIT_FETCH = "LIMIT"
+
+    def root_properties(self, properties: exp.Properties) -> str:
+        return self.expressions(properties, indent=False, sep=", ")
+
+    def group_sql(self, expression: exp.Group) -> str:
+        if any(isinstance(e, exp.Tuple) and not e.expressions for e in expression.expressions):
+            select = expression.parent
+            if (
+                len(expression.expressions) == 1
+                and not any(
+                    expression.args.get(k) for k in ("grouping_sets", "cube", "rollup", "totals")
+                )
+                and isinstance(select, exp.Select)
+                and _has_aggregate_projection(select)
+            ):
+                return ""
+
+            self.unsupported("SQLite does not support GROUP BY ()")
+
+        return super().group_sql(expression)
+
+    def offset_limit_modifiers(
+        self, expression: exp.Expr, fetch: bool, limit: exp.Fetch | exp.Limit | None
+    ) -> list[str]:
+        if expression.args.get("offset") and (
+            not limit or (isinstance(limit, exp.Limit) and limit.is_limit_all)
+        ):
+            limit = exp.Limit(expression=exp.Literal.number(-1))
+        return super().offset_limit_modifiers(expression, fetch, limit)
+
+    def subquery_sql(self, expression: exp.Subquery, sep: str = " AS ") -> str:
+        if any(expression.args.get(key) for key in ("order", "limit", "offset")):
+            query = expression.this
+            keys = ("order", "limit", "offset", "with_")
+            # Merge grouping modifiers unless doing so would overwrite an inner clause.
+            if any(expression.args.get(key) and query.args.get(key) for key in keys):
+                query = exp.select("*").from_(query.subquery(copy=False), copy=False)
+            for key in keys:
+                if value := expression.args.get(key):
+                    query.set(key, value.pop())
+            return self.sql(query)
+
+        return super().subquery_sql(expression, sep=sep)
+
+    def autoincrementcolumnconstraint_sql(
+        self, expression: exp.AutoIncrementColumnConstraint
+    ) -> str:
+        column = expression.find_ancestor(exp.ColumnDef)
+        if column and column.find(exp.PrimaryKeyColumnConstraint):
+            return super().autoincrementcolumnconstraint_sql(expression)
+
+        self.unsupported("SQLite AUTOINCREMENT requires an INTEGER PRIMARY KEY")
+        return ""
 
     def insert_sql(self, expression: exp.Insert) -> str:
         if expression.args.get("ignore"):
@@ -210,6 +299,14 @@ class SQLiteGenerator(generator.Generator):
             expression.set("alternative", "IGNORE")
 
         return super().insert_sql(expression)
+
+    def rand_sql(self, expression: exp.Rand) -> str:
+        random = self.func("RANDOM", expression.this)
+        if any(expression.args.values()):
+            return random
+
+        # Keep 53 bits so even the largest draw is exactly representable and strictly below 1 after division.
+        return f"(CAST({random} & 9007199254740991 AS REAL) / 9007199254740992)"
 
     def bitwiseandagg_sql(self, expression: exp.BitwiseAndAgg) -> str:
         self.unsupported("BITWISE_AND aggregation is not supported in SQLite")
@@ -228,18 +325,170 @@ class SQLiteGenerator(generator.Generator):
             return self.function_fallback_sql(expression)
         return arrow_json_extract_sql(self, expression)
 
+    def jsonextractscalar_sql(self, expression: exp.JSONExtractScalar) -> str:
+        if expression.args.get("json_subtype"):
+            # json_extract() keeps the JSON subtype on object/array results;
+            # ->> strips it, observable when the result feeds another JSON function
+            return self.func("JSON_EXTRACT", expression.this, expression.expression)
+        return arrow_json_extract_sql(self, expression)
+
+    def attimezone_sql(self, expression: exp.AtTimeZone) -> str:
+        if expression == SQLITE_NOW:
+            # SQLite date functions accept 'now' directly and retain its milliseconds.
+            if expression.arg_key == "this" and isinstance(
+                expression.parent, (exp.Date, exp.TimeToStr)
+            ):
+                return "'now'"
+            return self.func("STRFTIME", "'%Y-%m-%d %H:%M:%f'", "'now'")
+        return super().attimezone_sql(expression)
+
+    def extract_sql(self, expression: exp.Extract) -> str:
+        part = expression.name.upper()
+        fmt = DATE_PART_FORMATS.get(part)
+        value = expression.expression
+        # PostgreSQL DATE_PART returns double precision even for integral fields.
+        if fmt and value.unnest().is_type(exp.DType.DATE) and not expression.args.get("date_part"):
+            field: exp.Expr = exp.TimeToStr(this=value.copy(), format=exp.Literal.string(fmt))
+            if part == "QUARTER":
+                # Adding 2 to the two-digit month coerces it to an integer before division.
+                quarter = (field + 2) / 3
+                quarter.set("typed", True)
+                field = quarter
+            # Default to REAL so division preserves fractions when EXTRACT is untyped.
+            dtype = (
+                exp.DType.INT
+                if expression.is_type(*exp.DataType.INTEGER_TYPES)
+                else exp.DType.DOUBLE
+            )
+            return self.sql(exp.cast(field, dtype, copy=False))
+
+        return super().extract_sql(expression)
+
     def dateadd_sql(self, expression: exp.DateAdd) -> str:
-        modifier = expression.expression
-        modifier = modifier.name if modifier.is_string else self.sql(modifier)
+        return self._date_delta_sql(expression, expression.this, expression.expression)
+
+    def _date_delta_sql(self, expression: exp.Expr, base: exp.Expr, modifier: exp.Expr) -> str:
         unit = expression.args.get("unit")
-        modifier = f"'{modifier} {unit.name}'" if unit else f"'{modifier}'"
-        return self.func("DATE", expression.this, modifier)
+        # An INTERVAL amount carries its own unit, e.g. DATE_ADD(d, INTERVAL 1 DAY);
+        # unwrap it so the unit is not left inside the quoted modifier string.
+        if isinstance(modifier, exp.Interval):
+            unit = unit or modifier.unit
+            modifier = modifier.this
+
+        if isinstance(expression, (exp.Sub, exp.DateSub)):
+            modifier = self._negate_date_modifier(modifier)
+
+        # Plural units (e.g. Postgres INTERVAL '2 hours') are valid SQLite modifiers
+        unit_name = unit.name.upper().removesuffix("S") if unit else ""
+        if unit_name == "WEEK":
+            modifier = modifier * 7
+            unit = exp.var("DAY")
+        elif unit_name == "QUARTER":
+            modifier = modifier * 3
+            unit = exp.var("MONTH")
+
+        floor = None
+        if unit_name in ("MONTH", "QUARTER", "YEAR"):
+            # SQLite otherwise rolls overflowing days into the following month.
+            if self.dialect.version >= (3, 46):
+                floor = "'floor'"
+            else:
+                self.unsupported("Clamping month-end interval arithmetic requires SQLite 3.46+")
+
+        # DATE + INTERVAL can return DATE or TIMESTAMP depending on the source dialect.
+        if expression.is_type(exp.DType.DATE, exp.DType.DATE32):
+            func = "DATE"
+        elif expression.is_type(exp.DType.TIME, exp.DType.TIMETZ):
+            func = "TIME"
+        elif (
+            expression.is_type(*exp.DataType.TEMPORAL_TYPES)
+            or unit_name in ("HOUR", "MINUTE", "SECOND")
+            or isinstance(base, exp.CurrentTimestamp)
+            or base.is_type(*DATETIME_TYPES)
+        ):
+            func = "DATETIME"
+        else:
+            if unit_name in ("DAY", "WEEK", "MONTH", "QUARTER", "YEAR") and (
+                not base.type or base.is_type(exp.DType.UNKNOWN, *exp.DataType.TEXT_TYPES)
+            ):
+                self.unsupported(
+                    "SQLite DATE() may discard the time in interval arithmetic. Cast text operands "
+                    "to a temporal type, or qualify untyped columns and use annotate_types "
+                    "with the source schema."
+                )
+            func = "DATE"
+
+        modifier = modifier.unnest()
+        if (
+            unit
+            and not isinstance(modifier, exp.Literal)
+            and not (isinstance(modifier, exp.Neg) and modifier.this.is_number)
+        ):
+            modifier = exp.DPipe(
+                this=exp.paren(modifier),
+                expression=exp.Literal.string(f" {unit.name}"),
+            )
+        else:
+            value = modifier.name if modifier.is_string else self.sql(modifier)
+            modifier = exp.Literal.string(f"{value} {unit.name}" if unit else value)
+        return self.func(func, base, modifier, floor)
+
+    # SQLite has no INTERVAL type, so `x +/- INTERVAL n unit` uses date modifiers.
+    # Intervals without a unit (e.g. Postgres INTERVAL '1 day 2 hours') are left as is.
+    def add_sql(self, expression: exp.Add) -> str:
+        this, other = expression.this, expression.expression
+        if isinstance(this, exp.Interval) and not isinstance(other, exp.Interval):
+            this, other = other, this
+        if isinstance(other, exp.Interval) and other.unit:
+            return self._date_delta_sql(expression, this, other)
+        return super().add_sql(expression)
+
+    def sub_sql(self, expression: exp.Sub) -> str:
+        interval = expression.expression
+        if isinstance(interval, exp.Interval) and interval.unit:
+            return self._date_delta_sql(expression, expression.this, interval)
+        return super().sub_sql(expression)
+
+    def datesub_sql(self, expression: exp.DateSub) -> str:
+        return self._date_delta_sql(expression, expression.this, expression.expression)
+
+    def _negate_date_modifier(self, amount: exp.Expr) -> exp.Expr:
+        amount = amount.unnest()
+        if isinstance(amount, exp.Neg):
+            return amount.this
+        if isinstance(amount, exp.Literal):
+            text = amount.name.removeprefix("+")
+            return exp.Literal.string(text[1:] if text.startswith("-") else f"-{text}")
+        return exp.Neg(
+            this=amount
+            if isinstance(amount, (exp.Column, exp.Func))
+            else exp.paren(amount, copy=False)
+        )
 
     def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
         if expression.is_type("date"):
             return self.func("DATE", expression.this)
+        if expression.is_type(*DATETIME_TYPES):
+            return self.func("DATETIME", expression.this)
+        if expression.is_type("time"):
+            return self.func("TIME", expression.this)
+        if expression.is_type("json", "jsonb"):
+            return self.func("JSON", expression.this)
 
         return super().cast_sql(expression)
+
+    # https://www.sqlite.org/gencol.html
+    # Inline unsupported check: mypyc cannot compile @unsupported_args on an
+    # override of an undecorated base-class method.
+    def computedcolumnconstraint_sql(self, expression: exp.ComputedColumnConstraint) -> str:
+        if expression.args.get("data_type"):
+            self.unsupported("SQLite generated columns do not support a data type")
+
+        this = expression.this
+        this_sql = self.sql(this) if isinstance(this, exp.Paren) else f"({self.sql(this)})"
+        storage = " STORED" if expression.args.get("persisted") else ""
+        not_null = " NOT NULL" if expression.args.get("not_null") else ""
+        return f"AS {this_sql}{storage}{not_null}"
 
     # Note: SQLite's TRUNC always returns REAL (e.g., trunc(10.99) -> 10.0), not INTEGER.
     # This creates a transpilation gap affecting division semantics, similar to Presto.
@@ -260,7 +509,7 @@ class SQLiteGenerator(generator.Generator):
                 exp.select(exp.alias_("value", column_alias)).from_(expression).subquery()
             )
         else:
-            sql = self.function_fallback_sql(expression)
+            sql = generate_series_sql("GENERATE_SERIES")(self, expression)
 
         return sql
 
@@ -268,7 +517,14 @@ class SQLiteGenerator(generator.Generator):
         unit = expression.args.get("unit")
         unit = unit.name.upper() if unit else "DAY"
 
-        sql = f"(JULIANDAY({self.sql(expression, 'this')}) - JULIANDAY({self.sql(expression, 'expression')}))"
+        modifier = (
+            exp.Literal.string("start of day")
+            if unit == "DAY" and expression.args.get("date_part_boundary")
+            else None
+        )
+        end = self.func("JULIANDAY", expression.this, modifier)
+        start = self.func("JULIANDAY", expression.expression, modifier)
+        sql = f"({end} - {start})"
 
         if unit == "MONTH":
             sql = f"{sql} / 30.0"
@@ -285,42 +541,64 @@ class SQLiteGenerator(generator.Generator):
         elif unit == "MICROSECOND":
             sql = f"{sql} * 86400000000.0"
         elif unit == "NANOSECOND":
-            sql = f"{sql} * 8640000000000.0"
-        else:
+            sql = f"{sql} * 86400000000000.0"
+        elif unit != "DAY":
             self.unsupported(f"DATEDIFF unsupported for '{unit}'.")
 
         return f"CAST({sql} AS INTEGER)"
 
-    # https://www.sqlite.org/lang_aggfunc.html#group_concat
     def groupconcat_sql(self, expression: exp.GroupConcat) -> str:
+        node = expression.parent if isinstance(expression.parent, exp.Filter) else expression
+        window = node.parent
+
+        if (
+            isinstance(expression.this, exp.Order)
+            and isinstance(window, exp.Window)
+            and window.this is node
+        ):
+            self.unsupported(
+                "SQLite GROUP_CONCAT window functions do not support argument ORDER BY"
+            )
+            expression.set("this", expression.this.this)
+
         this = expression.this
-        distinct = expression.find(exp.Distinct)
+        if isinstance(this, exp.Order):
+            this = this.this
+        if isinstance(this, exp.Distinct) and expression.args.get(
+            "separator"
+        ) == exp.Literal.string(","):
+            # DISTINCT aggregates accept one argument; SQLite already defaults to a comma separator.
+            expression.set("separator", None)
 
-        if distinct:
-            this = distinct.expressions[0]
-            distinct_sql = "DISTINCT "
-        else:
-            distinct_sql = ""
+        return groupconcat_sql(
+            self, expression, func_name="GROUP_CONCAT", sep=None, within_group=False
+        )
 
-        if isinstance(expression.this, exp.Order):
-            self.unsupported("SQLite GROUP_CONCAT doesn't support ORDER BY.")
-            if expression.this.this and not distinct:
-                this = expression.this.this
+    def _greatest_least_sql(self, expression: exp.Greatest | exp.Least) -> str:
+        if not expression.expressions:
+            return self.sql(expression, "this")
 
-        separator = expression.args.get("separator")
-        return f"GROUP_CONCAT({distinct_sql}{self.format_args(this, separator)})"
+        name = "MAX" if isinstance(expression, exp.Greatest) else "MIN"
 
-    def least_sql(self, expression: exp.Least) -> str:
-        if expression.expressions:
-            return rename_func("MIN")(self, expression)
+        if not expression.args.get("ignore_nulls"):
+            return rename_func(name)(self, expression)
 
-        return self.sql(expression, "this")
+        # SQLite's multi-argument MAX/MIN return NULL if any argument is NULL.
+        # GREATEST(a, b, c) -> MAX(COALESCE(a, b, c), COALESCE(b, c, a), COALESCE(c, a, b)).
+        args = [expression.this, *expression.expressions]
+
+        coalesces = []
+        for i in range(len(args)):
+            rotated = args[i:] + args[:i]
+            coalesces.append(exp.Coalesce(this=rotated[0], expressions=rotated[1:]))
+
+        return self.func(name, *coalesces)
 
     def greatest_sql(self, expression: exp.Greatest) -> str:
-        if expression.expressions:
-            return rename_func("MAX")(self, expression)
+        return self._greatest_least_sql(expression)
 
-        return self.sql(expression, "this")
+    def least_sql(self, expression: exp.Least) -> str:
+        return self._greatest_least_sql(expression)
 
     def transaction_sql(self, expression: exp.Transaction) -> str:
         this = expression.this
@@ -345,6 +623,7 @@ class SQLiteGenerator(generator.Generator):
         if (
             expression.text("kind").upper() == "RANGE"
             and expression.text("start").upper() == "CURRENT ROW"
+            and expression.args.get("end") is None
         ):
             return "RANGE CURRENT ROW"
 

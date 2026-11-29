@@ -1,10 +1,88 @@
+from __future__ import annotations
+
 import typing as t
+from decimal import Decimal
 
 from sqlglot import exp
 from sqlglot.helper import subclasses
 from builtins import type as Type
 
+if t.TYPE_CHECKING:
+    from sqlglot.optimizer.annotate_types import TypeAnnotator
+
 ExprMetadataType = dict[Type[exp.Expr], dict[str, t.Any]]
+
+
+def annotate_signed_integer_literal(
+    self: TypeAnnotator,
+    expression: exp.Literal | exp.Neg,
+    *,
+    negated_operand: exp.Expr | None = None,
+) -> exp.Expr:
+    # Fold nested negations before checking the dialect's bounds. For example,
+    # -9223372036854775808 fits in BIGINT and 9223372036854775808 exceeds its maximum.
+    operand: exp.Expr = expression if negated_operand is None else negated_operand
+    negated = negated_operand is not None
+    while isinstance(operand, exp.Neg):
+        negated = not negated
+        operand = operand.this.unnest()
+    if isinstance(operand, exp.Literal) and not operand.is_string:
+        text = operand.this
+        digits = text[1:] if text.startswith(("+", "-")) else text
+        if digits.isdecimal():
+            value = t.cast("int | Decimal", operand.to_py())
+            if negated:
+                # Decimal's unary minus can round very long integers across a type boundary.
+                value = value.copy_negate() if isinstance(value, Decimal) else -value
+            expression.meta["nonnull"] = True
+            return self._set_type(expression, self.dialect.integer_type_for_value(value))
+
+    if isinstance(expression, exp.Literal):
+        return self._annotate_literal(expression)
+    return self._annotate_unary(expression)
+
+
+def annotate_negated_literal(self: TypeAnnotator, expression: exp.Neg) -> exp.Expr:
+    if isinstance(expression.this, exp.Literal):
+        return annotate_signed_integer_literal(self, expression)
+    return self._annotate_unary(expression)
+
+
+def annotate_by_numeric_arg(self: TypeAnnotator, expression: exp.Expr) -> exp.Expr:
+    """
+    Annotates math functions (e.g. FLOOR) that preserve numeric and unknown types, and return INT
+    otherwise.
+
+    Assumes `this` is set, which holds for valid ASTs because it's a required argument.
+    """
+    this: exp.Expr = expression.this
+
+    self._set_type(
+        expression,
+        this.type
+        if this.is_type(exp.DType.UNKNOWN, *exp.DataType.NUMERIC_TYPES)
+        else exp.DType.INT,
+    )
+    return expression
+
+
+def annotate_int_as_double(self: TypeAnnotator, expression: exp.Expr) -> exp.Expr:
+    """
+    Annotates math functions (e.g. FLOOR) that return DOUBLE for integers and strings, and the input
+    type otherwise.
+
+    Assumes `this` is set, which holds for valid ASTs because it's a required argument.
+    """
+    this: exp.Expr = expression.this
+
+    self._set_type(
+        expression,
+        exp.DType.DOUBLE
+        if this.is_type(*exp.DataType.INTEGER_TYPES, *exp.DataType.TEXT_TYPES)
+        else this.type,
+    )
+    return expression
+
 
 TIMESTAMP_EXPRESSIONS = {
     exp.CurrentTimestamp,
@@ -23,7 +101,15 @@ EXPRESSION_METADATA: ExprMetadataType = {
     **{
         expr_type: {"annotator": lambda self, e: self._annotate_unary(e)}
         for expr_type in subclasses(
-            exp.__name__, (exp.Unary, exp.Alias, exp.IgnoreNulls, exp.RespectNulls)
+            exp.__name__,
+            (
+                exp.Unary,
+                exp.Alias,
+                exp.IgnoreNulls,
+                exp.RespectNulls,
+                exp.FormatPhrase,
+                exp.TeradataTitle,
+            ),
         )
     },
     **{
@@ -54,18 +140,17 @@ EXPRESSION_METADATA: ExprMetadataType = {
         for expr_type in {
             exp.All,
             exp.Any,
-            exp.ArrayContains,
             exp.Between,
             exp.Boolean,
             exp.Contains,
             exp.EndsWith,
             exp.Exists,
             exp.In,
+            exp.IsArray,
             exp.IsInf,
             exp.IsNan,
             exp.LogicalAnd,
             exp.LogicalOr,
-            exp.RegexpLike,
             exp.StartsWith,
         }
     },
@@ -90,6 +175,7 @@ EXPRESSION_METADATA: ExprMetadataType = {
             exp.Datetime,
             exp.DatetimeAdd,
             exp.DatetimeSub,
+            exp.TsOrDsToDatetime,
         }
     },
     **{
@@ -143,7 +229,6 @@ EXPRESSION_METADATA: ExprMetadataType = {
         for expr_type in {
             exp.Ascii,
             exp.BitLength,
-            exp.Ceil,
             exp.DatetimeDiff,
             exp.DayOfMonth,
             exp.DayOfWeek,
@@ -224,6 +309,8 @@ EXPRESSION_METADATA: ExprMetadataType = {
             exp.ConcatWs,
             exp.Chr,
             exp.CurrentCatalog,
+            exp.CurrentPath,
+            exp.CurrentRole,
             exp.CurrentSchema,
             exp.CurrentVersion,
             exp.CurrentUser,
@@ -235,23 +322,39 @@ EXPRESSION_METADATA: ExprMetadataType = {
             exp.Lower,
             exp.MD5,
             exp.Monthname,
+            exp.RawString,
+            exp.Repeat,
             exp.SHA,
             exp.SHA2,
-            exp.Substring,
+            exp.SessionUser,
+            exp.Space,
             exp.String,
+            exp.Substring,
             exp.TimeToStr,
             exp.TimeToTimeStr,
             exp.Trim,
             exp.ToBase32,
             exp.ToBase64,
+            exp.ToChar,
             exp.Translate,
             exp.TsOrDsToDateStr,
+            exp.Typeof,
             exp.UnixToStr,
             exp.UnixToTimeStr,
             exp.Upper,
-            exp.RawString,
-            exp.SessionUser,
-            exp.Space,
+        }
+    },
+    **{
+        expr_type: {"returns": exp.DType.VARIANT}
+        for expr_type in {
+            exp.ToVariant,
+        }
+    },
+    **{
+        expr_type: {"annotator": annotate_by_numeric_arg}
+        for expr_type in {
+            exp.Ceil,
+            exp.Floor,
         }
     },
     **{
@@ -269,7 +372,7 @@ EXPRESSION_METADATA: ExprMetadataType = {
             exp.Limit,
             exp.NthValue,
             exp.Order,
-            exp.SortArray,
+            exp.ArraySort,
             exp.Window,
         }
     },
@@ -280,9 +383,15 @@ EXPRESSION_METADATA: ExprMetadataType = {
             exp.Coalesce,
             exp.Greatest,
             exp.Least,
-            exp.Max,
-            exp.Min,
         }
+    },
+    **{
+        expr_type: {
+            "annotator": lambda self, e: self._annotate_by_args(
+                e, "this", "expressions", array=e.args.get("count") is not None
+            )
+        }
+        for expr_type in {exp.Max, exp.Min}
     },
     **{
         expr_type: {"annotator": lambda self, e: self._annotate_by_array_element(e)}
@@ -304,6 +413,7 @@ EXPRESSION_METADATA: ExprMetadataType = {
         expr_type: {"annotator": lambda self, e: self._set_type(e, e.args["to"])}
         for expr_type in {
             exp.Cast,
+            exp.TeradataConversion,
             exp.TryCast,
         }
     },
@@ -341,7 +451,9 @@ EXPRESSION_METADATA: ExprMetadataType = {
     exp.HexString: {
         "annotator": lambda self, e: self._set_type(
             e,
-            exp.DType.BIGINT if e.args.get("is_integer") else exp.DType.BINARY,
+            exp.DType.VARCHAR
+            if e.args.get("is_character")
+            else (exp.DType.BIGINT if e.args.get("is_integer") else exp.DType.BINARY),
         )
     },
     exp.GenerateSeries: {

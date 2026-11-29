@@ -1,10 +1,12 @@
 from unittest import mock
 
-from sqlglot import ParseError, UnsupportedError, exp, parse_one
-from sqlglot.parser import logger as parser_logger
+from sqlglot import ParseError, TokenError, UnsupportedError, exp, parse_one, tokenize
 from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
+from sqlglot.optimizer.qualify import qualify
 from sqlglot.optimizer.qualify_columns import quote_identifiers
+from sqlglot.parser import logger as parser_logger
+from sqlglot.tokens import TokenType
 from tests.dialects.test_dialect import Validator
 
 
@@ -12,7 +14,168 @@ class TestSnowflake(Validator):
     maxDiff = None
     dialect = "snowflake"
 
+    def test_asof_join(self):
+        for op in (">", ">=", "<", "<="):
+            with self.subTest(op=op):
+                self.validate_all(
+                    f"SELECT * FROM t ASOF JOIN u MATCH_CONDITION (t.ts {op} u.ts) ON t.id = u.id AND t.category = u.category",
+                    write={
+                        "snowflake": f"SELECT * FROM t ASOF JOIN u MATCH_CONDITION (t.ts {op} u.ts) ON t.id = u.id AND t.category = u.category",
+                        "duckdb": f"SELECT * FROM t ASOF LEFT JOIN u ON (t.id = u.id AND t.category = u.category) AND t.ts {op} u.ts",
+                        "clickhouse": f"SELECT * FROM t ASOF LEFT JOIN u ON (t.id = u.id AND t.category = u.category) AND t.ts {op} u.ts",
+                        "postgres": UnsupportedError,
+                    },
+                )
+
+        self.validate_all(
+            "SELECT * FROM t ASOF JOIN u MATCH_CONDITION (t.ts >= u.ts)",
+            write={
+                "snowflake": "SELECT * FROM t ASOF JOIN u MATCH_CONDITION (t.ts >= u.ts)",
+                "duckdb": "SELECT * FROM t ASOF LEFT JOIN u ON t.ts >= u.ts",
+            },
+        )
+        self.validate_all(
+            "SELECT * FROM t ASOF JOIN u MATCH_CONDITION (t.ts >= u.ts) USING (id)",
+            write={
+                "snowflake": "SELECT * FROM t ASOF JOIN u MATCH_CONDITION (t.ts >= u.ts) USING (id)",
+                "duckdb": UnsupportedError,
+                "clickhouse": UnsupportedError,
+            },
+        )
+
+    def test_base64_alphabet(self):
+        self.validate_all(
+            "SELECT BASE64_ENCODE(TO_BINARY('FBFF', 'HEX'), 0, '/+=')",
+            write={"duckdb": "SELECT TRANSLATE(TO_BASE64(UNHEX('FBFF')), '+/', '/+')"},
+        )
+        self.validate_all(
+            "SELECT BASE64_DECODE_BINARY('-_8+', '-_+')",
+            write={"duckdb": "SELECT FROM_BASE64(TRANSLATE('-_8+', '-_+', '+/='))"},
+        )
+        self.validate_all(
+            "SELECT BASE64_DECODE_STRING('4KC/', '/+=')",
+            write={"duckdb": "SELECT DECODE(FROM_BASE64(TRANSLATE('4KC/', '/+', '+/')))"},
+        )
+        for alphabet, source, target, encoded in (
+            ("-", "+", "-", "-/8="),
+            ("-_", "+/", "-_", "-_8="),
+            ("+/%", "=", "%", "+/8%"),
+        ):
+            with self.subTest(alphabet=alphabet):
+                self.validate_all(
+                    f"SELECT BASE64_ENCODE(TO_BINARY('FBFF', 'HEX'), 0, '{alphabet}')",
+                    write={
+                        "duckdb": f"SELECT TRANSLATE(TO_BASE64(UNHEX('FBFF')), '{source}', '{target}')"
+                    },
+                )
+                self.validate_all(
+                    f"SELECT BASE64_DECODE_BINARY('{encoded}', '{alphabet}')",
+                    write={
+                        "duckdb": f"SELECT FROM_BASE64(TRANSLATE('{encoded}', '{target}', '{source}'))"
+                    },
+                )
+
+    def test_time_format_case(self):
+        self.validate_all(
+            "SELECT TO_TIMESTAMP('2024-5-9', 'yyyy-mm-DD')",
+            read={
+                "duckdb": "SELECT STRPTIME('2024-5-9', '%Y-%m-%-d')",
+            },
+        )
+        for fmt, duckdb_fmt, snowflake_fmt in (
+            ("Mon", "%b", "mon"),
+            ("mOn", "%b", "mon"),
+            ("Dy", "%a", "DY"),
+            ("dY", "%a", "DY"),
+            ("dy", "%a", "DY"),
+            ("Dd", "%d", "DD"),
+            ("dD", "%d", "DD"),
+            ("dd", "%d", "DD"),
+            ("Mmmm", "%B", "mmmm"),
+            ("mMmM", "%B", "mmmm"),
+            ("DD Mon YYYY", "%d %b %Y", "DD mon yyyy"),
+            ("dDyYyYmM", "%d%Y%m", "DDyyyymm"),
+            ("Yy", "%y", "yy"),
+            ("Mon xZz", "%b xZz", "mon xZz"),
+        ):
+            with self.subTest(fmt=fmt):
+                for func in ("TO_CHAR", "TO_VARCHAR"):
+                    self.validate_all(
+                        f"{func}(DATE '2024-05-09', '{fmt}')",
+                        write={
+                            "duckdb": f"STRFTIME(CAST('2024-05-09' AS DATE), '{duckdb_fmt}')",
+                            "snowflake": f"TO_CHAR(CAST('2024-05-09' AS DATE), '{snowflake_fmt}')",
+                        },
+                    )
+
+        self.validate_all(
+            """TO_CHAR(TIMESTAMP '2024-05-09 13:02:03.123', 'YyYy-Mm-dD"T"Hh24:mI:sS.fF3')""",
+            write={
+                "duckdb": "STRFTIME(CAST('2024-05-09 13:02:03.123' AS TIMESTAMP), '%Y-%m-%dT%H:%M:%S.%g')",
+                "snowflake": "TO_CHAR(CAST('2024-05-09 13:02:03.123' AS TIMESTAMP), 'yyyy-mm-DDThh24:mi:ss.ff3')",
+            },
+        )
+        self.validate_all(
+            "TO_TIMESTAMP('2024-05-09 01:02:03 PM', 'YyYy-Mm-dD Hh12:mI:sS pM')",
+            write={
+                "duckdb": "STRPTIME('2024-05-09 01:02:03 PM', '%Y-%m-%d %I:%M:%S %p')",
+                "snowflake": "TO_TIMESTAMP('2024-05-09 01:02:03 PM', 'yyyy-mm-DD hh12:mi:ss pm')",
+            },
+        )
+
+    def test_top_identifier(self):
+        self.validate_identity("SELECT top FROM t")
+        self.validate_identity("SELECT top.x FROM t AS top")
+        self.validate_identity("SELECT top, x FROM t")
+        self.validate_identity("SELECT TOP(x) FROM t")
+        self.validate_identity("SELECT TOP(5), x FROM t")
+        self.validate_identity("SELECT top:field FROM t", "SELECT GET_PATH(top, 'field') FROM t")
+
+    def test_set_operation_top(self):
+        for op in ("UNION", "UNION ALL", "INTERSECT", "EXCEPT"):
+            with self.subTest(op=op):
+                self.validate_all(
+                    f"SELECT TOP 1 1 AS x {op} SELECT TOP 1 2 AS x",
+                    write={
+                        "snowflake": f"(SELECT 1 AS x LIMIT 1) {op} (SELECT 2 AS x LIMIT 1)",
+                        "duckdb": f"(SELECT 1 AS x LIMIT 1) {op} (SELECT 2 AS x LIMIT 1)",
+                        "tsql": f"SELECT TOP 1 1 AS x {op} SELECT TOP 1 2 AS x",
+                    },
+                )
+
+        for source, expected in (
+            (
+                "SELECT TOP 1 1 AS x UNION ALL SELECT TOP 1 2 AS x UNION ALL SELECT TOP 1 3 AS x",
+                "(SELECT 1 AS x LIMIT 1) UNION ALL (SELECT 2 AS x LIMIT 1) UNION ALL (SELECT 3 AS x LIMIT 1)",
+            ),
+            (
+                "SELECT 1 AS x UNION ALL SELECT TOP 0 2 AS x",
+                "SELECT 1 AS x UNION ALL (SELECT 2 AS x LIMIT 0)",
+            ),
+            (
+                "SELECT TOP 1 1 AS x UNION ALL SELECT TOP 1 2 AS x ORDER BY x DESC LIMIT 1 OFFSET 1",
+                "(SELECT 1 AS x LIMIT 1) UNION ALL (SELECT 2 AS x LIMIT 1) ORDER BY x DESC LIMIT 1 OFFSET 1",
+            ),
+            (
+                "SELECT TOP 1 1 AS x UNION ALL SELECT TOP 1 2 AS x FETCH FIRST 1 ROW ONLY",
+                "(SELECT 1 AS x LIMIT 1) UNION ALL (SELECT 2 AS x LIMIT 1) FETCH FIRST 1 ROWS ONLY",
+            ),
+            (
+                "SELECT TOP 1 1 AS x UNION ALL SELECT 2 AS x LIMIT 1",
+                "(SELECT 1 AS x LIMIT 1) UNION ALL SELECT 2 AS x LIMIT 1",
+            ),
+        ):
+            with self.subTest(source=source):
+                self.validate_identity(source, expected)
+                self.validate_identity(expected)
+
     def test_snowflake(self):
+        ast = parse_one("BLA(x) FILTER (WHERE x = 5)")
+        self.assertEqual(
+            ast.this.assert_is(exp.Anonymous).parent.sql("snowflake"),
+            "BLA(IFF(x = 5, x, NULL))",
+        )
+
         self.validate_identity(
             """WITH t AS (SELECT PARSE_JSON('{"level1": {"level2": {"level3": "value"}}}') AS data) SELECT data:     level1  : level2 : level3::VARIANT FROM t""",
             """WITH t AS (SELECT PARSE_JSON('{"level1": {"level2": {"level3": "value"}}}') AS data) SELECT CAST(GET_PATH(data, 'level1.level2.level3') AS VARIANT) FROM t""",
@@ -46,6 +209,10 @@ class TestSnowflake(Validator):
         self.validate_identity("SELECT MIN(amount)")
         self.validate_identity("SELECT MODE(x)")
         self.validate_identity("SELECT MODE(status) OVER (PARTITION BY region) FROM orders")
+        self.validate_all(
+            "SELECT MODE(x) FROM t",
+            read={"postgres": "SELECT MODE() WITHIN GROUP (ORDER BY x) FROM t"},
+        )
         self.validate_identity("SELECT TAN(x)")
         self.validate_identity("SELECT COS(x)")
         self.validate_identity("SELECT SINH(1.5)")
@@ -108,7 +275,7 @@ class TestSnowflake(Validator):
             "SELECT BITMAP_CONSTRUCT_AGG(v) FROM t",
             write={
                 "snowflake": "SELECT BITMAP_CONSTRUCT_AGG(v) FROM t",
-                "duckdb": "SELECT (SELECT CASE WHEN l IS NULL OR LENGTH(l) = 0 THEN NULL WHEN LENGTH(l) <> LENGTH(LIST_FILTER(l, __v -> __v BETWEEN 0 AND 32767)) THEN NULL WHEN LENGTH(l) < 5 THEN UNHEX(PRINTF('%04X', LENGTH(l)) || h || REPEAT('00', GREATEST(0, 4 - LENGTH(l)) * 2)) ELSE UNHEX('08000000000000000000' || h) END FROM (SELECT l, COALESCE(LIST_REDUCE(LIST_TRANSFORM(l, __x -> PRINTF('%02X%02X', CAST(__x AS INT) & 255, (CAST(__x AS INT) >> 8) & 255)), (__a, __b) -> __a || __b, ''), '') AS h FROM (SELECT LIST_SORT(LIST_DISTINCT(LIST(v) FILTER(WHERE NOT v IS NULL))) AS l))) FROM t",
+                "duckdb": "SELECT (SELECT CASE WHEN l IS NULL OR LENGTH(l) = 0 THEN NULL WHEN LENGTH(l) <> LENGTH(LIST_FILTER(l, LAMBDA __v : __v BETWEEN 0 AND 32767)) THEN NULL WHEN LENGTH(l) < 5 THEN UNHEX(PRINTF('%04X', LENGTH(l)) || h || REPEAT('00', GREATEST(0, 4 - LENGTH(l)) * 2)) ELSE UNHEX('08000000000000000000' || h) END FROM (SELECT l, COALESCE(LIST_REDUCE(LIST_TRANSFORM(l, LAMBDA __x : PRINTF('%02X%02X', CAST(__x AS INT) & 255, (CAST(__x AS INT) >> 8) & 255)), LAMBDA __a, __b : __a || __b, ''), '') AS h FROM (SELECT LIST_SORT(LIST_DISTINCT(LIST(v) FILTER(WHERE NOT v IS NULL))) AS l))) FROM t",
             },
         )
         self.validate_identity(
@@ -353,14 +520,14 @@ class TestSnowflake(Validator):
             "SELECT RANDOM()",
             write={
                 "snowflake": "SELECT RANDOM()",
-                "duckdb": "SELECT CAST(-9.223372036854776E+18 + RANDOM() * (9.223372036854776e+18 - -9.223372036854776E+18) AS BIGINT)",
+                "duckdb": "SELECT CAST((((CAST(FLOOR(RANDOM() * 4294967296) AS INT128) * 4294967296) + CAST(FLOOR(RANDOM() * 4294967296) AS INT128)) % ((CAST(9223372036854775807 AS INT128) - CAST(-9223372036854775808 AS INT128)) + 1)) + CAST(-9223372036854775808 AS INT128) AS BIGINT)",
             },
         )
         self.validate_all(
             "SELECT RANDOM(123)",
             write={
                 "snowflake": "SELECT RANDOM(123)",
-                "duckdb": "SELECT CAST(-9.223372036854776E+18 + RANDOM() * (9.223372036854776e+18 - -9.223372036854776E+18) AS BIGINT)",
+                "duckdb": "SELECT CAST((((CAST(FLOOR(RANDOM() * 4294967296) AS INT128) * 4294967296) + CAST(FLOOR(RANDOM() * 4294967296) AS INT128)) % ((CAST(9223372036854775807 AS INT128) - CAST(-9223372036854775808 AS INT128)) + 1)) + CAST(-9223372036854775808 AS INT128) AS BIGINT)",
             },
         )
         self.validate_identity("SELECT RANDSTR(123, 456)")
@@ -393,7 +560,7 @@ class TestSnowflake(Validator):
             "SELECT RANDSTR(10, RANDOM())",
             write={
                 "snowflake": "SELECT RANDSTR(10, RANDOM())",
-                "duckdb": "SELECT (SELECT LISTAGG(SUBSTRING('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz', 1 + CAST(FLOOR(random_value * 62) AS INT), 1), '') FROM (SELECT (ABS(HASH(i + CAST(-9.223372036854776E+18 + RANDOM() * (9.223372036854776e+18 - -9.223372036854776E+18) AS BIGINT))) % 1000) / 1000.0 AS random_value FROM RANGE(10) AS t(i)))",
+                "duckdb": "SELECT (SELECT LISTAGG(SUBSTRING('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz', 1 + CAST(FLOOR(random_value * 62) AS INT), 1), '') FROM (SELECT (ABS(HASH(i + CAST((((CAST(FLOOR(RANDOM() * 4294967296) AS INT128) * 4294967296) + CAST(FLOOR(RANDOM() * 4294967296) AS INT128)) % ((CAST(9223372036854775807 AS INT128) - CAST(-9223372036854775808 AS INT128)) + 1)) + CAST(-9223372036854775808 AS INT128) AS BIGINT))) % 1000) / 1000.0 AS random_value FROM RANGE(10) AS t(i)))",
             },
         )
 
@@ -408,14 +575,14 @@ class TestSnowflake(Validator):
         expr = self.validate_identity("RIGHT('GAJGSKD', 2)")
         annotated = annotate_types(expr, dialect="snowflake")
         self.assertEqual(
-            annotated.sql("duckdb"), "CASE WHEN 2 < 0 THEN '' ELSE RIGHT('GAJGSKD', 2) END"
+            annotated.sql("duckdb"), "RIGHT('GAJGSKD', CASE WHEN 2 < 0 THEN 0 ELSE 2 END)"
         )
 
         expr = self.validate_identity("RIGHT(TO_BINARY('SNOWIKOPN', 'utf-8'), ABS(-3))")
         annotated = annotate_types(expr, dialect="snowflake")
         self.assertEqual(
             annotated.sql("duckdb"),
-            "CASE WHEN ABS(-3) < 0 THEN UNHEX('') ELSE UNHEX(RIGHT(HEX(ENCODE('SNOWIKOPN')), ABS(-3) * 2)) END",
+            "UNHEX(RIGHT(HEX(ENCODE('SNOWIKOPN')), CASE WHEN ABS(-3) < 0 THEN 0 ELSE ABS(-3) END * 2))",
         )
 
         self.validate_all(
@@ -447,6 +614,10 @@ class TestSnowflake(Validator):
         self.validate_identity("SELECT a, b, COUNT(*) FROM x GROUP BY ALL LIMIT 100")
         self.validate_identity("STRTOK_TO_ARRAY('a b c')", "STRTOK_TO_ARRAY('a b c', ' ')")
         self.validate_identity("STRTOK_TO_ARRAY('a.b.c', '.')")
+        self.validate_identity("SELECT value FROM TABLE(SPLIT_TO_TABLE('a.b.c', '.'))").args[
+            "from_"
+        ].this.this.assert_is(exp.SplitToTable)
+        self.validate_identity("SELECT value FROM t, LATERAL SPLIT_TO_TABLE(t.a, '.')")
         self.validate_identity("GET(a, b)")
         self.validate_identity("INSERT INTO test VALUES (x'48FAF43B0AFCEF9B63EE3A93EE2AC2')")
         self.validate_identity("SELECT STAR(tbl, exclude := [foo])")
@@ -458,6 +629,7 @@ class TestSnowflake(Validator):
         self.validate_identity("SELECT CONNECT_BY_ROOT test AS test_column_alias")
         self.validate_identity("SELECT number").selects[0].assert_is(exp.Column)
         self.validate_identity("INTERVAL '4 years, 5 months, 3 hours'")
+        self.validate_identity("SELECT INTERVAL '1\\' SECOND; SELECT 1; --'")
         self.validate_identity("CREATE TABLE table1 CLUSTER BY (name1, name2, name3)")
         self.validate_identity("ALTER TABLE table1 CLUSTER BY (name)")
         self.validate_identity("SELECT rename, replace")
@@ -469,14 +641,14 @@ class TestSnowflake(Validator):
         self.validate_all(
             "SELECT MAP_CAT(CAST(m1 AS MAP(VARCHAR, INT)), CAST(m2 AS MAP(VARCHAR, INT)))",
             write={
-                "duckdb": "SELECT CASE WHEN CAST(m1 AS MAP(TEXT, INT)) IS NULL OR CAST(m2 AS MAP(TEXT, INT)) IS NULL THEN NULL ELSE MAP_FROM_ENTRIES(LIST_FILTER(LIST_TRANSFORM(LIST_DISTINCT(LIST_CONCAT(MAP_KEYS(CAST(m1 AS MAP(TEXT, INT))), MAP_KEYS(CAST(m2 AS MAP(TEXT, INT))))), __k -> STRUCT_PACK(key := __k, value := COALESCE(CAST(m2 AS MAP(TEXT, INT))[__k], CAST(m1 AS MAP(TEXT, INT))[__k]))), __x -> NOT __x.value IS NULL)) END",
+                "duckdb": "SELECT CASE WHEN CAST(m1 AS MAP(TEXT, INT)) IS NULL OR CAST(m2 AS MAP(TEXT, INT)) IS NULL THEN NULL ELSE MAP_FROM_ENTRIES(LIST_FILTER(LIST_TRANSFORM(LIST_DISTINCT(LIST_CONCAT(MAP_KEYS(CAST(m1 AS MAP(TEXT, INT))), MAP_KEYS(CAST(m2 AS MAP(TEXT, INT))))), LAMBDA __k : STRUCT_PACK(key := __k, value := COALESCE(CAST(m2 AS MAP(TEXT, INT))[__k], CAST(m1 AS MAP(TEXT, INT))[__k]))), LAMBDA __x : NOT __x.value IS NULL)) END",
                 "snowflake": "SELECT MAP_CAT(CAST(m1 AS MAP(VARCHAR, INT)), CAST(m2 AS MAP(VARCHAR, INT)))",
             },
         )
         self.validate_all(
             "SELECT MAP_CAT(CAST(OBJECT_CONSTRUCT() AS MAP(VARCHAR, INT)), CAST(OBJECT_CONSTRUCT('a', 1) AS MAP(VARCHAR, INT)))",
             write={
-                "duckdb": "SELECT CASE WHEN CAST(MAP() AS MAP(TEXT, INT)) IS NULL OR CAST({'a': 1} AS MAP(TEXT, INT)) IS NULL THEN NULL ELSE MAP_FROM_ENTRIES(LIST_FILTER(LIST_TRANSFORM(LIST_DISTINCT(LIST_CONCAT(MAP_KEYS(CAST(MAP() AS MAP(TEXT, INT))), MAP_KEYS(CAST({'a': 1} AS MAP(TEXT, INT))))), __k -> STRUCT_PACK(key := __k, value := COALESCE(CAST({'a': 1} AS MAP(TEXT, INT))[__k], CAST(MAP() AS MAP(TEXT, INT))[__k]))), __x -> NOT __x.value IS NULL)) END",
+                "duckdb": "SELECT CASE WHEN CAST(MAP() AS MAP(TEXT, INT)) IS NULL OR CAST({'a': 1} AS MAP(TEXT, INT)) IS NULL THEN NULL ELSE MAP_FROM_ENTRIES(LIST_FILTER(LIST_TRANSFORM(LIST_DISTINCT(LIST_CONCAT(MAP_KEYS(CAST(MAP() AS MAP(TEXT, INT))), MAP_KEYS(CAST({'a': 1} AS MAP(TEXT, INT))))), LAMBDA __k : STRUCT_PACK(key := __k, value := COALESCE(CAST({'a': 1} AS MAP(TEXT, INT))[__k], CAST(MAP() AS MAP(TEXT, INT))[__k]))), LAMBDA __x : NOT __x.value IS NULL)) END",
                 "snowflake": "SELECT MAP_CAT(CAST(OBJECT_CONSTRUCT() AS MAP(VARCHAR, INT)), CAST(OBJECT_CONSTRUCT('a', 1) AS MAP(VARCHAR, INT)))",
             },
         )
@@ -611,6 +783,23 @@ class TestSnowflake(Validator):
         self.assertEqual(ast.args.get("scale").name, "0")
         self.assertTrue(ast.args.get("safe"))
 
+        self.validate_all(
+            "TRY_TO_NUMBER(x)",
+            write={
+                "bigquery": "SAFE_CAST(x AS FLOAT64)",
+                "presto": "TRY_CAST(x AS DOUBLE)",
+                "tsql": "TRY_CAST(x AS FLOAT)",
+            },
+        )
+        self.validate_all(
+            "TO_NUMBER(x)",
+            write={
+                "bigquery": "CAST(x AS FLOAT64)",
+                "presto": "CAST(x AS DOUBLE)",
+                "tsql": "CAST(x AS FLOAT)",
+            },
+        )
+
         self.validate_identity("TO_NUMERIC('123.45')", "TO_NUMBER('123.45')")
         self.validate_identity("TO_NUMERIC('123.45', '999.99')", "TO_NUMBER('123.45', '999.99')")
         self.validate_identity(
@@ -687,7 +876,7 @@ class TestSnowflake(Validator):
             "SELECT ARRAY_DISTINCT(col)",
             write={
                 "snowflake": "SELECT ARRAY_DISTINCT(col)",
-                "duckdb": "SELECT CASE WHEN ARRAY_LENGTH(col) <> LIST_COUNT(col) THEN LIST_APPEND(LIST_DISTINCT(LIST_FILTER(col, _u -> NOT _u IS NULL)), NULL) ELSE LIST_DISTINCT(col) END",
+                "duckdb": "SELECT CASE WHEN ARRAY_LENGTH(col) <> LIST_COUNT(col) THEN LIST_APPEND(LIST_DISTINCT(LIST_FILTER(col, LAMBDA _u : NOT _u IS NULL)), NULL) ELSE LIST_DISTINCT(col) END",
             },
         )
         self.validate_identity("SELECT ARRAY_APPEND([1, 2, 3], 4)")
@@ -769,8 +958,33 @@ class TestSnowflake(Validator):
         self.validate_identity("SELECT KURTOSIS(x) OVER (PARTITION BY 1)")
         self.validate_identity("WITH x AS (SELECT 1 AS foo) SELECT foo FROM IDENTIFIER('x')")
         self.validate_identity("WITH x AS (SELECT 1 AS foo) SELECT IDENTIFIER('foo') FROM x")
+        self.validate_identity("SELECT IDENTIFIER($my_function_name)()")
+        self.validate_identity("SELECT IDENTIFIER('speed_of_light')()")
+
+        for sql, name in (
+            ("SELECT * FROM IDENTIFIER(:tbl)", "tbl"),
+            ("SELECT * FROM IDENTIFIER($tbl)", "tbl"),
+            ("SELECT * FROM IDENTIFIER('mytable')", "mytable"),
+        ):
+            table = self.validate_identity(sql).find(exp.Table)
+            self.assertIsInstance(table.this, exp.DynamicIdentifier)
+            self.assertEqual(table.name, name)
+        self.validate_all(
+            "SELECT IDENTIFIER('my_func')(1, 2)",
+            write={
+                "snowflake": "SELECT IDENTIFIER('my_func')(1, 2)",
+                "duckdb": UnsupportedError,
+            },
+        )
         self.validate_identity("INITCAP('iqamqinterestedqinqthisqtopic', 'q')")
         self.validate_identity("OBJECT_CONSTRUCT(*)")
+        self.validate_identity("OBJECT_CONSTRUCT(t.*)")
+        self.validate_identity("OBJECT_CONSTRUCT_KEEP_NULL(*)")
+        self.validate_identity("OBJECT_CONSTRUCT_KEEP_NULL(t.*)")
+        self.validate_identity("OBJECT_CONSTRUCT_KEEP_NULL(t.* ILIKE 'col1%')")
+        self.validate_identity("OBJECT_CONSTRUCT_KEEP_NULL(t.* EXCLUDE (col1, col2))")
+        with self.assertRaises(ParseError):
+            parse_one("OBJECT_CONSTRUCT_KEEP_NULL(t.*, 'a', 1)", dialect="snowflake")
         self.validate_identity("SELECT CAST('2021-01-01' AS DATE) + INTERVAL '1 DAY'")
         self.validate_identity("SELECT HLL(*)")
         self.validate_identity("SELECT HLL(a)")
@@ -817,7 +1031,6 @@ class TestSnowflake(Validator):
             "SELECT ARRAY_SORT(x, foo, TRUE)",
             read={"snowflake": "SELECT ARRAY_SORT(x, foo, TRUE)"},
             write={
-                "duckdb": "SELECT LIST_SORT(x, foo, 'NULLS FIRST')",
                 "snowflake": "SELECT ARRAY_SORT(x, foo, TRUE)",
             },
         )
@@ -833,7 +1046,7 @@ class TestSnowflake(Validator):
             "SELECT STRTOK('a$b/cg', '$/.')",
             write={
                 "snowflake": "SELECT STRTOK('a$b/cg', '$/.', 1)",
-                "duckdb": r"""SELECT CASE WHEN '$/.' = '' AND 'a$b/cg' = '' THEN NULL WHEN '$/.' = '' AND 1 = 1 THEN 'a$b/cg' WHEN '$/.' = '' THEN NULL WHEN 1 < 0 THEN NULL WHEN 'a$b/cg' IS NULL OR '$/.' IS NULL OR 1 IS NULL THEN NULL ELSE LIST_FILTER(REGEXP_SPLIT_TO_ARRAY('a$b/cg', CASE WHEN '$/.' = '' THEN '' ELSE '[' || REGEXP_REPLACE('$/.', '([\[\]^.\-*+?(){}|$\\])', '\\\1', 'g') || ']' END), x -> NOT x = '')[1] END""",
+                "duckdb": r"""SELECT CASE WHEN '$/.' = '' AND 'a$b/cg' = '' THEN NULL WHEN '$/.' = '' AND 1 = 1 THEN 'a$b/cg' WHEN '$/.' = '' THEN NULL WHEN 1 < 0 THEN NULL WHEN 'a$b/cg' IS NULL OR '$/.' IS NULL OR 1 IS NULL THEN NULL ELSE LIST_FILTER(REGEXP_SPLIT_TO_ARRAY('a$b/cg', CASE WHEN '$/.' = '' THEN '' ELSE '[' || REGEXP_REPLACE('$/.', '([\[\]^.\-*+?(){}|$\\])', '\\\1', 'g') || ']' END), LAMBDA x : NOT x = '')[1] END""",
             },
         )
 
@@ -841,7 +1054,7 @@ class TestSnowflake(Validator):
             "SELECT STRTOK('ab')",
             write={
                 "snowflake": "SELECT STRTOK('ab', ' ', 1)",
-                "duckdb": r"""SELECT CASE WHEN ' ' = '' AND 'ab' = '' THEN NULL WHEN ' ' = '' AND 1 = 1 THEN 'ab' WHEN ' ' = '' THEN NULL WHEN 1 < 0 THEN NULL WHEN 'ab' IS NULL OR ' ' IS NULL OR 1 IS NULL THEN NULL ELSE LIST_FILTER(REGEXP_SPLIT_TO_ARRAY('ab', CASE WHEN ' ' = '' THEN '' ELSE '[' || REGEXP_REPLACE(' ', '([\[\]^.\-*+?(){}|$\\])', '\\\1', 'g') || ']' END), x -> NOT x = '')[1] END""",
+                "duckdb": r"""SELECT CASE WHEN ' ' = '' AND 'ab' = '' THEN NULL WHEN ' ' = '' AND 1 = 1 THEN 'ab' WHEN ' ' = '' THEN NULL WHEN 1 < 0 THEN NULL WHEN 'ab' IS NULL OR ' ' IS NULL OR 1 IS NULL THEN NULL ELSE LIST_FILTER(REGEXP_SPLIT_TO_ARRAY('ab', CASE WHEN ' ' = '' THEN '' ELSE '[' || REGEXP_REPLACE(' ', '([\[\]^.\-*+?(){}|$\\])', '\\\1', 'g') || ']' END), LAMBDA x : NOT x = '')[1] END""",
             },
         )
 
@@ -920,6 +1133,17 @@ class TestSnowflake(Validator):
         self.validate_identity(
             "transform(x, a int -> a + a + 1)",
             "TRANSFORM(x, a -> CAST(a AS INT) + CAST(a AS INT) + 1)",
+        )
+
+        ast = self.parse_one("TRANSFORM(x, a INT -> a + a)")
+        first_type, second_type = ast.find_all(exp.DataType)
+        self.assertIsNot(first_type, second_type)
+        ast.transform(
+            lambda node: exp.DataType.build("BIGINT") if isinstance(node, exp.DataType) else node,
+            copy=False,
+        )
+        self.assertEqual(
+            ast.sql("snowflake"), "TRANSFORM(x, a -> CAST(a AS BIGINT) + CAST(a AS BIGINT))"
         )
         self.validate_identity(
             "SELECT * FROM s WHERE c NOT IN (1, 2, 3)",
@@ -1026,6 +1250,14 @@ class TestSnowflake(Validator):
             r"SELECT 'a \' \\ \\t \\x21 z $ '",
         )
         self.validate_identity(
+            r"SELECT $$a\$b$$",
+            r"SELECT 'a\\$b'",
+        )
+        self.validate_identity(
+            r"SELECT $$a\$$",
+            r"SELECT 'a\\'",
+        )
+        self.validate_identity(
             "SELECT {'test': 'best'}::VARIANT",
             "SELECT CAST(OBJECT_CONSTRUCT('test', 'best') AS VARIANT)",
         )
@@ -1086,6 +1318,32 @@ class TestSnowflake(Validator):
         self.validate_identity(
             "ALTER TABLE foo ADD COLUMN id INT identity(1, 1)",
             "ALTER TABLE foo ADD id INT AUTOINCREMENT START 1 INCREMENT 1",
+        )
+        self.validate_identity("CREATE TABLE x (y INT AUTOINCREMENT START 10)")
+        self.validate_identity("CREATE TABLE x (y INT AUTOINCREMENT INCREMENT 2)")
+        self.validate_identity("CREATE TABLE x (y INT AUTOINCREMENT ORDER)")
+        self.validate_identity("CREATE TABLE x (y INT AUTOINCREMENT NOORDER)")
+        self.validate_identity("CREATE TABLE x (y INT AUTOINCREMENT START 10 NOORDER)")
+        self.validate_identity("CREATE TABLE x (y INT AUTOINCREMENT INCREMENT 2 ORDER)")
+        self.validate_identity(
+            "CREATE TABLE x (y INT AUTOINCREMENT INCREMENT 2 START 10)",
+            "CREATE TABLE x (y INT AUTOINCREMENT START 10 INCREMENT 2)",
+        )
+        self.validate_identity(
+            "CREATE TABLE x (y INT AUTOINCREMENT(0, 1) ORDER)",
+            "CREATE TABLE x (y INT AUTOINCREMENT START 0 INCREMENT 1 ORDER)",
+        )
+        self.validate_all(
+            "CREATE TABLE c (pk BIGINT AUTOINCREMENT START 10)",
+            read={
+                "postgres": "CREATE TABLE c (pk BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 10))"
+            },
+        )
+        self.validate_all(
+            "CREATE TABLE c (pk BIGINT AUTOINCREMENT INCREMENT -1)",
+            read={
+                "postgres": "CREATE TABLE c (pk BIGINT GENERATED ALWAYS AS IDENTITY (INCREMENT BY -1))"
+            },
         )
         self.validate_identity(
             "SELECT DAYOFWEEK('2016-01-02T23:39:20.123-07:00'::TIMESTAMP)",
@@ -1228,7 +1486,7 @@ class TestSnowflake(Validator):
             write={
                 "snowflake": "SELECT ARRAY_INTERSECTION([1, 2], [2, 3])",
                 "starrocks": "SELECT ARRAY_INTERSECT([1, 2], [2, 3])",
-                "duckdb": "SELECT CASE WHEN [1, 2] IS NULL OR [2, 3] IS NULL THEN NULL ELSE LIST_TRANSFORM(LIST_FILTER(LIST_ZIP([1, 2], GENERATE_SERIES(1, LENGTH([1, 2]))), pair -> (LENGTH(LIST_FILTER([1, 2][1:pair[2]], e -> e IS NOT DISTINCT FROM pair[1])) <= LENGTH(LIST_FILTER([2, 3], e -> e IS NOT DISTINCT FROM pair[1])))), pair -> pair[1]) END",
+                "duckdb": "SELECT CASE WHEN [1, 2] IS NULL OR [2, 3] IS NULL THEN NULL ELSE LIST_TRANSFORM(LIST_FILTER(LIST_ZIP([1, 2], GENERATE_SERIES(1, LENGTH([1, 2]))), LAMBDA pair : (LENGTH(LIST_FILTER([1, 2][1:pair[2]], LAMBDA e : e IS NOT DISTINCT FROM pair[1])) <= LENGTH(LIST_FILTER([2, 3], LAMBDA e : e IS NOT DISTINCT FROM pair[1])))), LAMBDA pair : pair[1]) END",
             },
         )
         self.validate_all(
@@ -1288,7 +1546,7 @@ class TestSnowflake(Validator):
         self.validate_all(
             "SELECT TIME_FROM_PARTS(12, 34, 56, 987654321)",
             write={
-                "duckdb": "SELECT CAST('00:00:00' AS TIME) + INTERVAL ((12 * 3600) + (34 * 60) + 56 + (987654321 / 1000000000.0)) SECOND",
+                "duckdb": "SELECT CAST('00:00:00' AS TIME) + INTERVAL ((12 * 3600) + (34 * 60) + (56 + (987654321 / 1000000000.0))) SECOND",
                 "snowflake": "SELECT TIME_FROM_PARTS(12, 34, 56, 987654321)",
             },
         )
@@ -1386,13 +1644,6 @@ class TestSnowflake(Validator):
             },
         )
         self.validate_all(
-            "SELECT TO_ARRAY(['test'])",
-            write={
-                "snowflake": "SELECT TO_ARRAY(['test'])",
-                "spark": "SELECT ARRAY('test')",
-            },
-        )
-        self.validate_all(
             # We need to qualify the columns in this query because "value" would be ambiguous
             'WITH t(x, "value") AS (SELECT [1, 2, 3], 1) SELECT IFF(_u.pos = _u_2.pos_2, _u_2."value", NULL) AS "value" FROM t CROSS JOIN TABLE(FLATTEN(INPUT => ARRAY_GENERATE_RANGE(0, (GREATEST(ARRAY_SIZE(t.x)) - 1) + 1))) AS _u(seq, key, path, index, pos, this) CROSS JOIN TABLE(FLATTEN(INPUT => t.x)) AS _u_2(seq, key, path, pos_2, "value", this) WHERE _u.pos = _u_2.pos_2 OR (_u.pos > (ARRAY_SIZE(t.x) - 1) AND _u_2.pos_2 = (ARRAY_SIZE(t.x) - 1))',
             read={
@@ -1421,6 +1672,10 @@ class TestSnowflake(Validator):
                 "duckdb": "SELECT CASE WHEN UPPER(CAST('T' AS TEXT)) = 'ON' THEN TRUE WHEN UPPER(CAST('T' AS TEXT)) = 'OFF' THEN FALSE WHEN ISNAN(TRY_CAST('T' AS REAL)) OR ISINF(TRY_CAST('T' AS REAL)) THEN ERROR('TO_BOOLEAN: Non-numeric values NaN and INF are not supported') ELSE CAST('T' AS BOOLEAN) END",
             },
         )
+        self.validate_identity(
+            "SELECT id FROM t START WITH (parent_id IS NULL) CONNECT BY PRIOR id = parent_id"
+        )
+        self.validate_identity("SELECT id FROM t START WITH (x) CONNECT BY PRIOR id = parent_id")
         self.validate_all(
             "SELECT * FROM x START WITH a = b CONNECT BY c = PRIOR d",
             read={
@@ -1450,7 +1705,7 @@ class TestSnowflake(Validator):
                 "bigquery": "GENERATE_ARRAY(0, 3 - 1)",
                 "duckdb": "RANGE(0, 3)",
                 "postgres": "GENERATE_SERIES(0, 3 - 1)",
-                "presto": "SEQUENCE(0, 2)",
+                "presto": "IF(FALSE, ARRAY[], SEQUENCE(0, 2))",
                 "snowflake": "ARRAY_GENERATE_RANGE(0, 3)",
             },
         )
@@ -1516,11 +1771,14 @@ class TestSnowflake(Validator):
             },
         )
 
+        # FROM here is the query's FROM clause, not the FROM FIRST | LAST modifier
+        self.validate_identity("SELECT NTH_VALUE(a, 2) FROM t")
+
         # NTH_VALUE FROM FIRST not supported in DuckDB
         self.validate_all(
             "SELECT NTH_VALUE(is_deleted, 2) FROM FIRST IGNORE NULLS OVER (PARTITION BY id) AS nth_is_deleted FROM my_table",
             write={
-                "snowflake": "SELECT NTH_VALUE(is_deleted, 2) FROM FIRST IGNORE NULLS OVER (PARTITION BY id) AS nth_is_deleted FROM my_table",
+                "snowflake": "SELECT NTH_VALUE(is_deleted, 2) FROM FIRST IGNORE NULLS OVER (PARTITION BY id ORDER BY id) AS nth_is_deleted FROM my_table",
                 "duckdb": "SELECT NTH_VALUE(is_deleted, 2 IGNORE NULLS) OVER (PARTITION BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS nth_is_deleted FROM my_table",
             },
         )
@@ -1529,7 +1787,7 @@ class TestSnowflake(Validator):
         self.validate_all(
             "SELECT NTH_VALUE(is_deleted, 2) FROM LAST RESPECT NULLS OVER (PARTITION BY id) AS nth_is_deleted FROM my_table",
             write={
-                "snowflake": "SELECT NTH_VALUE(is_deleted, 2) FROM LAST RESPECT NULLS OVER (PARTITION BY id) AS nth_is_deleted FROM my_table",
+                "snowflake": "SELECT NTH_VALUE(is_deleted, 2) FROM LAST RESPECT NULLS OVER (PARTITION BY id ORDER BY id) AS nth_is_deleted FROM my_table",
                 "duckdb": "SELECT NTH_VALUE(is_deleted, 2 RESPECT NULLS) OVER (PARTITION BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS nth_is_deleted FROM my_table",
             },
         )
@@ -1537,7 +1795,7 @@ class TestSnowflake(Validator):
         self.validate_all(
             "SELECT NTH_VALUE(is_deleted, 2) OVER (PARTITION BY id) AS nth_is_deleted FROM my_table",
             write={
-                "snowflake": "SELECT NTH_VALUE(is_deleted, 2) OVER (PARTITION BY id) AS nth_is_deleted FROM my_table",
+                "snowflake": "SELECT NTH_VALUE(is_deleted, 2) OVER (PARTITION BY id ORDER BY id) AS nth_is_deleted FROM my_table",
                 "duckdb": "SELECT NTH_VALUE(is_deleted, 2) OVER (PARTITION BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS nth_is_deleted FROM my_table",
             },
         )
@@ -1545,7 +1803,7 @@ class TestSnowflake(Validator):
         self.validate_all(
             "SELECT NTH_VALUE(is_deleted, 2) OVER (PARTITION BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS nth_is_deleted FROM my_table",
             write={
-                "snowflake": "SELECT NTH_VALUE(is_deleted, 2) OVER (PARTITION BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS nth_is_deleted FROM my_table",
+                "snowflake": "SELECT NTH_VALUE(is_deleted, 2) OVER (PARTITION BY id ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS nth_is_deleted FROM my_table",
                 "duckdb": "SELECT NTH_VALUE(is_deleted, 2) OVER (PARTITION BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS nth_is_deleted FROM my_table",
             },
         )
@@ -1562,14 +1820,14 @@ class TestSnowflake(Validator):
                 self.validate_all(
                     f"SELECT {func}(is_deleted){options} OVER (PARTITION BY id) AS nth_is_deleted FROM my_table",
                     write={
-                        "snowflake": f"SELECT {func}(is_deleted){options} OVER (PARTITION BY id) AS nth_is_deleted FROM my_table",
+                        "snowflake": f"SELECT {func}(is_deleted){options} OVER (PARTITION BY id ORDER BY id) AS nth_is_deleted FROM my_table",
                         "duckdb": f"SELECT {func}(is_deleted{options}) OVER (PARTITION BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS nth_is_deleted FROM my_table",
                     },
                 )
                 self.validate_all(
                     f"SELECT {func}(is_deleted){options} OVER (PARTITION BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS nth_is_deleted FROM my_table",
                     write={
-                        "snowflake": f"SELECT {func}(is_deleted){options} OVER (PARTITION BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS nth_is_deleted FROM my_table",
+                        "snowflake": f"SELECT {func}(is_deleted){options} OVER (PARTITION BY id ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS nth_is_deleted FROM my_table",
                         "duckdb": f"SELECT {func}(is_deleted{options}) OVER (PARTITION BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS nth_is_deleted FROM my_table",
                     },
                 )
@@ -1644,6 +1902,17 @@ class TestSnowflake(Validator):
             write={
                 "duckdb": "SELECT COUNT_IF(CAST(c1 AS BOOLEAN)) = 1 FROM test",
                 "snowflake": "SELECT BOOLXOR_AGG(c1) FROM test",
+            },
+        )
+        self.validate_all(
+            # Snowflake's COUNT_IF returns 0 when the condition is NULL on all rows of a
+            # non-empty input, whereas DuckDB >= 1.2's returns NULL; IS TRUE preserves the former
+            "SELECT COUNT_IF(x > 1) FROM t",
+            write={
+                "snowflake": "SELECT COUNT_IF(x > 1) FROM t",
+                "duckdb": "SELECT COUNT_IF((x > 1) IS TRUE) FROM t",
+                "duckdb, version=1.2": "SELECT COUNT_IF((x > 1) IS TRUE) FROM t",
+                "duckdb, version=1.1": "SELECT SUM(CASE WHEN x > 1 THEN 1 ELSE 0 END) FROM t",
             },
         )
         for suffix in (
@@ -1839,7 +2108,7 @@ class TestSnowflake(Validator):
                 "bigquery": "SELECT PARSE_TIMESTAMP('%d-%m-%Y %I:%M:%S', col) FROM t",
                 "duckdb": "SELECT STRPTIME(col, '%d-%m-%Y %I:%M:%S') FROM t",
                 "snowflake": "SELECT TO_TIMESTAMP(col, 'DD-mm-yyyy hh12:mi:ss') FROM t",
-                "spark": "SELECT TO_TIMESTAMP(col, 'dd-MM-yyyy hh:mm:ss') FROM t",
+                "spark": "SELECT TO_TIMESTAMP(col, 'd-M-yyyy h:m:s') FROM t",
             },
         )
         self.validate_all(
@@ -1904,7 +2173,7 @@ class TestSnowflake(Validator):
             write={
                 "bigquery": "SELECT PARSE_TIMESTAMP('%m/%d/%Y %T', '04/05/2013 01:02:03')",
                 "snowflake": "SELECT TO_TIMESTAMP('04/05/2013 01:02:03', 'mm/DD/yyyy hh24:mi:ss')",
-                "spark": "SELECT TO_TIMESTAMP('04/05/2013 01:02:03', 'MM/dd/yyyy HH:mm:ss')",
+                "spark": "SELECT TO_TIMESTAMP('04/05/2013 01:02:03', 'M/d/yyyy H:m:s')",
             },
         )
         self.validate_all(
@@ -1981,21 +2250,21 @@ class TestSnowflake(Validator):
             write={
                 "spark": "SELECT ARRAY_JOIN(x, '')",
                 "snowflake": "SELECT ARRAY_TO_STRING(x, '')",
-                "duckdb": "SELECT CASE WHEN '' IS NULL THEN NULL ELSE ARRAY_TO_STRING(LIST_TRANSFORM(x, x -> COALESCE(CAST(x AS TEXT), '')), '') END",
+                "duckdb": "SELECT CASE WHEN '' IS NULL THEN NULL ELSE ARRAY_TO_STRING(LIST_TRANSFORM(x, LAMBDA x : COALESCE(CAST(x AS TEXT), '')), '') END",
             },
         )
         self.validate_all(
             "SELECT ARRAY_TO_STRING(x, NULL)",
             write={
                 "snowflake": "SELECT ARRAY_TO_STRING(x, NULL)",
-                "duckdb": "SELECT CASE WHEN NULL IS NULL THEN NULL ELSE ARRAY_TO_STRING(LIST_TRANSFORM(x, x -> COALESCE(CAST(x AS TEXT), '')), NULL) END",
+                "duckdb": "SELECT CASE WHEN NULL IS NULL THEN NULL ELSE ARRAY_TO_STRING(LIST_TRANSFORM(x, LAMBDA x : COALESCE(CAST(x AS TEXT), '')), NULL) END",
             },
         )
         self.validate_all(
             "SELECT ARRAY_TO_STRING([], ',')",
             write={
                 "snowflake": "SELECT ARRAY_TO_STRING([], ',')",
-                "duckdb": "SELECT CASE WHEN ',' IS NULL THEN NULL ELSE ARRAY_TO_STRING(LIST_TRANSFORM([], x -> COALESCE(CAST(x AS TEXT), '')), ',') END",
+                "duckdb": "SELECT CASE WHEN ',' IS NULL THEN NULL ELSE ARRAY_TO_STRING(LIST_TRANSFORM([], LAMBDA x : COALESCE(CAST(x AS TEXT), '')), ',') END",
             },
         )
         self.validate_all(
@@ -2222,7 +2491,7 @@ class TestSnowflake(Validator):
                 "spark2": "CAST(UUID() AS STRING)",
                 "spark": "CAST(UUID() AS STRING)",
                 "databricks": "CAST(UUID() AS STRING)",
-                "duckdb": "(SELECT LOWER(SUBSTRING(h, 1, 8) || '-' || SUBSTRING(h, 9, 4) || '-' || '5' || SUBSTRING(h, 14, 3) || '-' || FORMAT('{:02x}', CAST('0x' || SUBSTRING(h, 17, 2) AS INT) & 63 | 128) || SUBSTRING(h, 19, 2) || '-' || SUBSTRING(h, 21, 12)) FROM (SELECT SUBSTRING(SHA1(UNHEX(REPLACE('fe971b24-9572-4005-b22f-351e9c09274d', '-', '')) || ENCODE('foo')), 1, 32) AS h))",
+                "duckdb": "(SELECT LOWER(SUBSTRING(h, 1, 8) || '-' || SUBSTRING(h, 9, 4) || '-' || '5' || SUBSTRING(h, 14, 3) || '-' || PRINTF('%02x', CAST('0x' || SUBSTRING(h, 17, 2) AS INT) & 63 | 128) || SUBSTRING(h, 19, 2) || '-' || SUBSTRING(h, 21, 12)) FROM (SELECT SUBSTRING(SHA1(UNHEX(REPLACE('fe971b24-9572-4005-b22f-351e9c09274d', '-', '')) || ENCODE('foo')), 1, 32) AS h))",
                 "presto": "CAST(UUID() AS VARCHAR)",
                 "trino": "CAST(UUID() AS VARCHAR)",
                 "postgres": "GEN_RANDOM_UUID()",
@@ -2275,7 +2544,7 @@ class TestSnowflake(Validator):
         self.validate_all(
             "MINHASH(4, col1)",
             write={
-                "duckdb": "(SELECT JSON_OBJECT('state', LIST(min_h ORDER BY seed NULLS FIRST), 'type', 'minhash', 'version', 1) FROM (SELECT seed, LIST_MIN(LIST_TRANSFORM(vals, __v -> HASH(CAST(__v AS TEXT) || CAST(seed AS TEXT)))) AS min_h FROM (SELECT LIST(col1) AS vals), RANGE(0, 4) AS t(seed)))",
+                "duckdb": "(SELECT JSON_OBJECT('state', LIST(min_h ORDER BY seed NULLS FIRST), 'type', 'minhash', 'version', 1) FROM (SELECT seed, LIST_MIN(LIST_TRANSFORM(vals, LAMBDA __v : HASH(CAST(__v AS TEXT) || CAST(seed AS TEXT)))) AS min_h FROM (SELECT LIST(col1) AS vals), RANGE(0, 4) AS t(seed)))",
                 "snowflake": "MINHASH(4, col1)",
             },
         )
@@ -2791,6 +3060,7 @@ class TestSnowflake(Validator):
         self.validate_identity("ALTER TABLE foo ADD IF NOT EXISTS col1 INT, IF NOT EXISTS col2 INT")
         self.validate_identity("ALTER TABLE foo ADD col1 INT, IF NOT EXISTS col2 INT")
         self.validate_identity("ALTER TABLE IF EXISTS foo ADD IF NOT EXISTS col1 INT")
+        self.validate_identity("ALTER TABLE foo DROP COLUMN col1, col2").assert_is(exp.Alter)
         # ADD_MONTHS - Basic integer months with type preservation
         self.validate_all(
             "SELECT ADD_MONTHS('2023-01-31', 1)",
@@ -2953,49 +3223,88 @@ class TestSnowflake(Validator):
             "SELECT TIME_SLICE(TIMESTAMP '2024-03-15 14:37:42', 1, 'HOUR')",
             write={
                 "snowflake": "SELECT TIME_SLICE(CAST('2024-03-15 14:37:42' AS TIMESTAMP), 1, 'HOUR')",
-                "duckdb": "SELECT TIME_BUCKET(INTERVAL 1 HOUR, CAST('2024-03-15 14:37:42' AS TIMESTAMP))",
+                "duckdb": "SELECT TIME_BUCKET(INTERVAL 1 HOUR, CAST('2024-03-15 14:37:42' AS TIMESTAMP), CAST('1970-01-01' AS DATE))",
             },
         )
         self.validate_all(
             "SELECT TIME_SLICE(TIMESTAMP '2024-03-15 14:37:42', 1, 'HOUR', 'END')",
             write={
                 "snowflake": "SELECT TIME_SLICE(CAST('2024-03-15 14:37:42' AS TIMESTAMP), 1, 'HOUR', 'END')",
-                "duckdb": "SELECT TIME_BUCKET(INTERVAL 1 HOUR, CAST('2024-03-15 14:37:42' AS TIMESTAMP)) + INTERVAL 1 HOUR",
+                "duckdb": "SELECT TIME_BUCKET(INTERVAL 1 HOUR, CAST('2024-03-15 14:37:42' AS TIMESTAMP), CAST('1970-01-01' AS DATE)) + INTERVAL 1 HOUR",
             },
         )
         self.validate_all(
             "SELECT TIME_SLICE(DATE '2024-03-15', 1, 'DAY')",
             write={
                 "snowflake": "SELECT TIME_SLICE(CAST('2024-03-15' AS DATE), 1, 'DAY')",
-                "duckdb": "SELECT TIME_BUCKET(INTERVAL 1 DAY, CAST('2024-03-15' AS DATE))",
+                "duckdb": "SELECT TIME_BUCKET(INTERVAL 1 DAY, CAST('2024-03-15' AS DATE), CAST('1970-01-01' AS DATE))",
             },
         )
         self.validate_all(
             "SELECT TIME_SLICE(DATE '2024-03-15', 1, 'DAY', 'END')",
             write={
                 "snowflake": "SELECT TIME_SLICE(CAST('2024-03-15' AS DATE), 1, 'DAY', 'END')",
-                "duckdb": "SELECT CAST(TIME_BUCKET(INTERVAL 1 DAY, CAST('2024-03-15' AS DATE)) + INTERVAL 1 DAY AS DATE)",
+                "duckdb": "SELECT CAST(TIME_BUCKET(INTERVAL 1 DAY, CAST('2024-03-15' AS DATE), CAST('1970-01-01' AS DATE)) + INTERVAL 1 DAY AS DATE)",
             },
         )
         self.validate_all(
             "SELECT TIME_SLICE(TIMESTAMP '2024-03-15 14:37:42', 15, 'MINUTE')",
             write={
                 "snowflake": "SELECT TIME_SLICE(CAST('2024-03-15 14:37:42' AS TIMESTAMP), 15, 'MINUTE')",
-                "duckdb": "SELECT TIME_BUCKET(INTERVAL 15 MINUTE, CAST('2024-03-15 14:37:42' AS TIMESTAMP))",
+                "duckdb": "SELECT TIME_BUCKET(INTERVAL 15 MINUTE, CAST('2024-03-15 14:37:42' AS TIMESTAMP), CAST('1970-01-01' AS DATE))",
             },
         )
         self.validate_all(
             "SELECT TIME_SLICE(TIMESTAMP '2024-03-15 14:37:42', 1, 'QUARTER')",
             write={
                 "snowflake": "SELECT TIME_SLICE(CAST('2024-03-15 14:37:42' AS TIMESTAMP), 1, 'QUARTER')",
-                "duckdb": "SELECT TIME_BUCKET(INTERVAL 1 QUARTER, CAST('2024-03-15 14:37:42' AS TIMESTAMP))",
+                "duckdb": "SELECT TIME_BUCKET(INTERVAL 1 QUARTER, CAST('2024-03-15 14:37:42' AS TIMESTAMP), CAST('1970-01-01' AS DATE))",
+            },
+        )
+        # 8-day slices must align to Snowflake's 1970-01-01 origin, not DuckDB's default
+        self.validate_all(
+            "SELECT TIME_SLICE(DATE '2021-03-18', 8, 'DAY')",
+            write={
+                "snowflake": "SELECT TIME_SLICE(CAST('2021-03-18' AS DATE), 8, 'DAY')",
+                "duckdb": "SELECT TIME_BUCKET(INTERVAL 8 DAY, CAST('2021-03-18' AS DATE), CAST('1970-01-01' AS DATE))",
+            },
+        )
+        self.validate_all(
+            "SELECT TIME_SLICE(DATE '2021-03-18', 8, 'DAY', 'END')",
+            write={
+                "snowflake": "SELECT TIME_SLICE(CAST('2021-03-18' AS DATE), 8, 'DAY', 'END')",
+                "duckdb": "SELECT CAST(TIME_BUCKET(INTERVAL 8 DAY, CAST('2021-03-18' AS DATE), CAST('1970-01-01' AS DATE)) + INTERVAL 8 DAY AS DATE)",
+            },
+        )
+        # WEEK aligns to the Monday of the epoch's week (1969-12-29) under WEEK_START=0
+        self.validate_all(
+            "SELECT TIME_SLICE(DATE '2024-03-15', 2, 'WEEK')",
+            write={
+                "snowflake": "SELECT TIME_SLICE(CAST('2024-03-15' AS DATE), 2, 'WEEK')",
+                "duckdb": "SELECT TIME_BUCKET(INTERVAL 2 WEEK, CAST('2024-03-15' AS DATE), CAST('1969-12-29' AS DATE))",
             },
         )
         self.validate_all(
             "SELECT TIME_SLICE(DATE '2024-03-15', 1, 'WEEK', 'END')",
             write={
                 "snowflake": "SELECT TIME_SLICE(CAST('2024-03-15' AS DATE), 1, 'WEEK', 'END')",
-                "duckdb": "SELECT CAST(TIME_BUCKET(INTERVAL 1 WEEK, CAST('2024-03-15' AS DATE)) + INTERVAL 1 WEEK AS DATE)",
+                "duckdb": "SELECT CAST(TIME_BUCKET(INTERVAL 1 WEEK, CAST('2024-03-15' AS DATE), CAST('1969-12-29' AS DATE)) + INTERVAL 1 WEEK AS DATE)",
+            },
+        )
+        # A DATE origin keeps an unannotated DATE column a DATE in DuckDB, not a TIMESTAMP
+        self.validate_all(
+            "SELECT TIME_SLICE(d, 1, 'DAY') FROM t",
+            write={
+                "snowflake": "SELECT TIME_SLICE(d, 1, 'DAY') FROM t",
+                "duckdb": "SELECT TIME_BUCKET(INTERVAL 1 DAY, d, CAST('1970-01-01' AS DATE)) FROM t",
+            },
+        )
+        # Week aliases (e.g. WK) normalize to WEEK and use the epoch-week origin, not the epoch
+        self.validate_all(
+            "SELECT TIME_SLICE(CAST('2024-03-15' AS DATE), 1, 'WK')",
+            write={
+                "snowflake": "SELECT TIME_SLICE(CAST('2024-03-15' AS DATE), 1, 'WK')",
+                "duckdb": "SELECT TIME_BUCKET(INTERVAL 1 WEEK, CAST('2024-03-15' AS DATE), CAST('1969-12-29' AS DATE))",
             },
         )
 
@@ -3074,7 +3383,7 @@ class TestSnowflake(Validator):
             "SELECT BASE64_DECODE_STRING('U25vd2ZsYWtl', '-_+')",
             write={
                 "snowflake": "SELECT BASE64_DECODE_STRING('U25vd2ZsYWtl', '-_+')",
-                "duckdb": "SELECT DECODE(FROM_BASE64(REPLACE(REPLACE(REPLACE('U25vd2ZsYWtl', '-', '+'), '_', '/'), '+', '=')))",
+                "duckdb": "SELECT DECODE(FROM_BASE64(TRANSLATE('U25vd2ZsYWtl', '-_+', '+/=')))",
             },
         )
         self.validate_all(
@@ -3088,7 +3397,7 @@ class TestSnowflake(Validator):
             "SELECT BASE64_DECODE_BINARY(x, '-_+')",
             write={
                 "snowflake": "SELECT BASE64_DECODE_BINARY(x, '-_+')",
-                "duckdb": "SELECT FROM_BASE64(REPLACE(REPLACE(REPLACE(x, '-', '+'), '_', '/'), '+', '='))",
+                "duckdb": "SELECT FROM_BASE64(TRANSLATE(x, '-_+', '+/='))",
             },
         )
 
@@ -3126,7 +3435,7 @@ class TestSnowflake(Validator):
             "SELECT ARRAY_DISTINCT(['A', NULL, 'B', NULL])",
             write={
                 "snowflake": "SELECT ARRAY_DISTINCT(['A', NULL, 'B', NULL])",
-                "duckdb": "SELECT CASE WHEN ARRAY_LENGTH(['A', NULL, 'B', NULL]) <> LIST_COUNT(['A', NULL, 'B', NULL]) THEN LIST_APPEND(LIST_DISTINCT(LIST_FILTER(['A', NULL, 'B', NULL], _u -> NOT _u IS NULL)), NULL) ELSE LIST_DISTINCT(['A', NULL, 'B', NULL]) END",
+                "duckdb": "SELECT CASE WHEN ARRAY_LENGTH(['A', NULL, 'B', NULL]) <> LIST_COUNT(['A', NULL, 'B', NULL]) THEN LIST_APPEND(LIST_DISTINCT(LIST_FILTER(['A', NULL, 'B', NULL], LAMBDA _u : NOT _u IS NULL)), NULL) ELSE LIST_DISTINCT(['A', NULL, 'B', NULL]) END",
             },
         )
 
@@ -3134,7 +3443,7 @@ class TestSnowflake(Validator):
             "SELECT ARRAY_DISTINCT([1, 2, 2, 3, 1])",
             write={
                 "snowflake": "SELECT ARRAY_DISTINCT([1, 2, 2, 3, 1])",
-                "duckdb": "SELECT CASE WHEN ARRAY_LENGTH([1, 2, 2, 3, 1]) <> LIST_COUNT([1, 2, 2, 3, 1]) THEN LIST_APPEND(LIST_DISTINCT(LIST_FILTER([1, 2, 2, 3, 1], _u -> NOT _u IS NULL)), NULL) ELSE LIST_DISTINCT([1, 2, 2, 3, 1]) END",
+                "duckdb": "SELECT CASE WHEN ARRAY_LENGTH([1, 2, 2, 3, 1]) <> LIST_COUNT([1, 2, 2, 3, 1]) THEN LIST_APPEND(LIST_DISTINCT(LIST_FILTER([1, 2, 2, 3, 1], LAMBDA _u : NOT _u IS NULL)), NULL) ELSE LIST_DISTINCT([1, 2, 2, 3, 1]) END",
             },
         )
 
@@ -3189,7 +3498,7 @@ class TestSnowflake(Validator):
             "NORMAL(0, 1, 42)",
             write={
                 "snowflake": "NORMAL(0, 1, 42)",
-                "duckdb": "0 + (1 * SQRT(-2 * LN(GREATEST((ABS(HASH(42)) % 1000000) / 1000000.0, 1e-10))) * COS(2 * PI() * (ABS(HASH(42 + 1)) % 1000000) / 1000000.0))",
+                "duckdb": "0 + (1 * SQRT(-2 * LN(GREATEST((ABS(HASH(42)) % 1000000) / 1000000.0, 1e-10))) * COS(2 * PI() * ((ABS(HASH(42 + 1)) % 1000000) / 1000000.0)))",
             },
         )
         self.validate_all(
@@ -3203,7 +3512,7 @@ class TestSnowflake(Validator):
             "NORMAL(10.5, 2.5, RANDOM(5))",
             write={
                 "snowflake": "NORMAL(10.5, 2.5, RANDOM(5))",
-                "duckdb": "10.5 + (2.5 * SQRT(-2 * LN(GREATEST((ABS(HASH(5)) % 1000000) / 1000000.0, 1e-10))) * COS(2 * PI() * (ABS(HASH(5 + 1)) % 1000000) / 1000000.0))",
+                "duckdb": "10.5 + (2.5 * SQRT(-2 * LN(GREATEST((ABS(HASH(5)) % 1000000) / 1000000.0, 1e-10))) * COS(2 * PI() * ((ABS(HASH(5 + 1)) % 1000000) / 1000000.0)))",
             },
         )
         self.validate_all(
@@ -3215,9 +3524,21 @@ class TestSnowflake(Validator):
         )
         self.validate_identity("SYSTIMESTAMP()", "CURRENT_TIMESTAMP()")
         self.validate_identity("GETDATE()", "CURRENT_TIMESTAMP()")
-        self.validate_identity("LOCALTIMESTAMP", "CURRENT_TIMESTAMP")
+        self.validate_identity("LOCALTIMESTAMP", "CURRENT_TIMESTAMP()")
         self.validate_identity("LOCALTIMESTAMP()", "CURRENT_TIMESTAMP()")
         self.validate_identity("LOCALTIMESTAMP(3)", "CURRENT_TIMESTAMP(3)")
+        self.parse_one("SELECT LOCALTIMESTAMP").selects[0].assert_is(exp.CurrentTimestamp)
+        # Snowflake's LOCALTIMESTAMP is an alias of CURRENT_TIMESTAMP, but other dialects read it
+        # as a timezone-naive timestamp, so it must never pass through as the literal keyword.
+        self.validate_all(
+            "LOCALTIMESTAMP",
+            write={
+                "snowflake": "CURRENT_TIMESTAMP()",
+                "duckdb": "CURRENT_TIMESTAMP",
+                "postgres": "CURRENT_TIMESTAMP",
+                "spark": "CURRENT_TIMESTAMP()",
+            },
+        )
 
         self.validate_all(
             "SELECT CURRENT_TIME(4)",
@@ -3317,7 +3638,6 @@ class TestSnowflake(Validator):
             },
         )
 
-        self.validate_identity("SELECT CURRENT_DATABASE()")
         self.validate_identity("SELECT CURRENT_SCHEMA()")
 
         self.validate_all(
@@ -3370,35 +3690,58 @@ class TestSnowflake(Validator):
             },
         )
 
+    def test_chained_pivots(self):
+        self.validate_identity(
+            "SELECT * FROM t UNPIVOT(a FOR b IN (c, d)) UNPIVOT(e FOR f IN (g, h))"
+        )
+        self.validate_identity(
+            "SELECT * FROM t PIVOT(SUM(v) FOR c IN ('a' AS a)) UNPIVOT(x FOR y IN (a))"
+        )
+
+    def test_pivot_output_column_names(self):
+        # Snowflake names a bare IN-list column after the literal, quotes included, but an
+        # explicit `<value> AS <alias>` names it after the alias. Both verified in-engine.
+        for pivot, expected in (
+            ("IN ('a', 'b')", ["ID", "'a'", "'b'"]),
+            ("IN ('a' AS a, 'b' AS b)", ["ID", "A", "B"]),
+        ):
+            with self.subTest(pivot):
+                expression = qualify(
+                    self.parse_one(f"SELECT * FROM t PIVOT(SUM(val) FOR cat {pivot})"),
+                    schema={"t": {"id": "int", "cat": "text", "val": "int"}},
+                    dialect="snowflake",
+                )
+                self.assertEqual([s.alias_or_name for s in expression.selects], expected)
+
     def test_null_treatment(self):
         self.validate_all(
             r"SELECT FIRST_VALUE(TABLE1.COLUMN1) OVER (PARTITION BY RANDOM_COLUMN1, RANDOM_COLUMN2 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS MY_ALIAS FROM TABLE1",
             write={
-                "snowflake": r"SELECT FIRST_VALUE(TABLE1.COLUMN1) OVER (PARTITION BY RANDOM_COLUMN1, RANDOM_COLUMN2) AS MY_ALIAS FROM TABLE1"
+                "snowflake": r"SELECT FIRST_VALUE(TABLE1.COLUMN1) OVER (PARTITION BY RANDOM_COLUMN1, RANDOM_COLUMN2 ORDER BY RANDOM_COLUMN1, RANDOM_COLUMN2) AS MY_ALIAS FROM TABLE1"
             },
         )
         self.validate_all(
             r"SELECT FIRST_VALUE(TABLE1.COLUMN1 RESPECT NULLS) OVER (PARTITION BY RANDOM_COLUMN1, RANDOM_COLUMN2 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS MY_ALIAS FROM TABLE1",
             write={
-                "snowflake": r"SELECT FIRST_VALUE(TABLE1.COLUMN1) RESPECT NULLS OVER (PARTITION BY RANDOM_COLUMN1, RANDOM_COLUMN2) AS MY_ALIAS FROM TABLE1"
+                "snowflake": r"SELECT FIRST_VALUE(TABLE1.COLUMN1) RESPECT NULLS OVER (PARTITION BY RANDOM_COLUMN1, RANDOM_COLUMN2 ORDER BY RANDOM_COLUMN1, RANDOM_COLUMN2) AS MY_ALIAS FROM TABLE1"
             },
         )
         self.validate_all(
             r"SELECT FIRST_VALUE(TABLE1.COLUMN1) RESPECT NULLS OVER (PARTITION BY RANDOM_COLUMN1, RANDOM_COLUMN2 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS MY_ALIAS FROM TABLE1",
             write={
-                "snowflake": r"SELECT FIRST_VALUE(TABLE1.COLUMN1) RESPECT NULLS OVER (PARTITION BY RANDOM_COLUMN1, RANDOM_COLUMN2) AS MY_ALIAS FROM TABLE1"
+                "snowflake": r"SELECT FIRST_VALUE(TABLE1.COLUMN1) RESPECT NULLS OVER (PARTITION BY RANDOM_COLUMN1, RANDOM_COLUMN2 ORDER BY RANDOM_COLUMN1, RANDOM_COLUMN2) AS MY_ALIAS FROM TABLE1"
             },
         )
         self.validate_all(
             r"SELECT FIRST_VALUE(TABLE1.COLUMN1 IGNORE NULLS) OVER (PARTITION BY RANDOM_COLUMN1, RANDOM_COLUMN2 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS MY_ALIAS FROM TABLE1",
             write={
-                "snowflake": r"SELECT FIRST_VALUE(TABLE1.COLUMN1) IGNORE NULLS OVER (PARTITION BY RANDOM_COLUMN1, RANDOM_COLUMN2) AS MY_ALIAS FROM TABLE1"
+                "snowflake": r"SELECT FIRST_VALUE(TABLE1.COLUMN1) IGNORE NULLS OVER (PARTITION BY RANDOM_COLUMN1, RANDOM_COLUMN2 ORDER BY RANDOM_COLUMN1, RANDOM_COLUMN2) AS MY_ALIAS FROM TABLE1"
             },
         )
         self.validate_all(
             r"SELECT FIRST_VALUE(TABLE1.COLUMN1) IGNORE NULLS OVER (PARTITION BY RANDOM_COLUMN1, RANDOM_COLUMN2 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS MY_ALIAS FROM TABLE1",
             write={
-                "snowflake": r"SELECT FIRST_VALUE(TABLE1.COLUMN1) IGNORE NULLS OVER (PARTITION BY RANDOM_COLUMN1, RANDOM_COLUMN2) AS MY_ALIAS FROM TABLE1"
+                "snowflake": r"SELECT FIRST_VALUE(TABLE1.COLUMN1) IGNORE NULLS OVER (PARTITION BY RANDOM_COLUMN1, RANDOM_COLUMN2 ORDER BY RANDOM_COLUMN1, RANDOM_COLUMN2) AS MY_ALIAS FROM TABLE1"
             },
         )
         self.validate_all(
@@ -3410,6 +3753,59 @@ class TestSnowflake(Validator):
                 "snowflake": "SELECT * FROM foo WHERE 'str' IN (SELECT value FROM TABLE(FLATTEN(INPUT => vals)) AS _u(seq, key, path, index, value, this))",
             },
         )
+
+    def test_list_stage(self):
+        for location in (
+            "@%table1",
+            "@schema1.%table1",
+            "@db1.schema1.%table1",
+            "@named_stage",
+            "@schema1.named_stage",
+            "@db1.schema1.named_stage",
+            "@~",
+            "@named_stage/path1",
+            "@%table1/path1",
+            "@~/path1",
+            '@"my_DB"."schEMA1"."MYstage"/CaseSensitivePath',
+            "'@\"my stage\"/my path'",
+            "@my_repo/branches/main/",
+        ):
+            with self.subTest(location=location):
+                expression = self.validate_identity(f"LIST {location}").assert_is(exp.ListStage)
+                self.assertEqual(expression.this, exp.var(location))
+
+    def test_list_stage_pattern(self):
+        for location, pattern in (
+            ("@%table1", ".*data_0.*"),
+            ("@named_stage/analysis/", ".*data_0.*"),
+            ("'@\"my stage\"/my path'", ".*[.]csv"),
+            ("@~", ""),
+        ):
+            with self.subTest(location=location, pattern=pattern):
+                expression = self.validate_identity(
+                    f"LIST {location} pattern='{pattern}'",
+                    f"LIST {location} PATTERN = '{pattern}'",
+                ).assert_is(exp.ListStage)
+                self.assertEqual(expression.this, exp.var(location))
+                self.assertEqual(expression.args["pattern"], exp.Literal.string(pattern))
+
+    def test_list_stage_alias(self):
+        self.validate_identity("LS @~", "LIST @~").assert_is(exp.ListStage)
+        self.validate_identity("ls @named_stage", "LIST @named_stage").assert_is(exp.ListStage)
+
+    def test_list_stage_invalid_pattern(self):
+        for sql in (
+            "LIST @stage PATTERN",
+            "LIST @stage PATTERN '.*'",
+            "LIST @stage PATTERN =",
+            "LIST @stage PATTERN = 123",
+        ):
+            with self.subTest(sql=sql), self.assertRaises(ParseError):
+                self.parse_one(sql)
+
+    def test_list_stage_identifiers(self):
+        self.validate_identity("SELECT list, ls FROM list").assert_is(exp.Select)
+        self.validate_identity("SELECT x AS list, y AS ls FROM t").assert_is(exp.Select)
 
     def test_staged_files(self):
         # Ensure we don't treat staged file paths as identifiers (i.e. they're not normalized)
@@ -3429,8 +3825,10 @@ class TestSnowflake(Validator):
         self.validate_identity("SELECT * FROM '@mystage'")
         self.validate_identity("SELECT * FROM @namespace.mystage/path/to/file.json.gz")
         self.validate_identity("SELECT * FROM @namespace.%table_name/path/to/file.json.gz")
+        self.validate_identity(
+            "SELECT $1, $2, metadata$filename FROM @mystage (PATTERN => '.*data-100.*')"
+        )
         self.validate_identity("SELECT * FROM '@external/location' (FILE_FORMAT => 'path.to.csv')")
-        self.validate_identity("PUT file:///dir/tmp.csv @%table", check_command_warning=True)
         self.validate_identity("SELECT * FROM (SELECT a FROM @foo)")
         self.validate_identity(
             "SELECT * FROM (SELECT * FROM '@external/location' (FILE_FORMAT => 'path.to.csv'))"
@@ -3453,11 +3851,92 @@ class TestSnowflake(Validator):
             "SELECT * FROM @foo/bar (PATTERN => 'test', FILE_FORMAT => ds_sandbox.test.my_csv_format) AS bla",
             "SELECT * FROM @foo/bar (FILE_FORMAT => ds_sandbox.test.my_csv_format, PATTERN => 'test') AS bla",
         )
-
         self.validate_identity(
             "SELECT * FROM @test.public.thing/location/somefile.csv( FILE_FORMAT => 'fmt' )",
             "SELECT * FROM @test.public.thing/location/somefile.csv (FILE_FORMAT => 'fmt')",
         )
+
+    def test_stage_path_tokenization(self):
+        for sql, token_type, text in (
+            ("SELECT $1 FROM @s/a--b", TokenType.STAGE_PATH, "@s/a--b"),
+            ("SELECT $1 FROM @s/a//b", TokenType.STAGE_PATH, "@s/a//b"),
+            ("SELECT $1 FROM @s/a/*b", TokenType.STAGE_PATH, "@s/a/*b"),
+            ("SELECT $1 FROM @s/a/*b*/c", TokenType.STAGE_PATH, "@s/a/*b*/c"),
+            ("LIST @s/a--b", TokenType.STAGE_PATH, "@s/a--b"),
+            ("LIST @~/a--b", TokenType.STAGE_PATH, "@~/a--b"),
+            ('LIST @stg/p"x"', TokenType.STAGE_PATH, '@stg/p"x"'),
+            ('LIST @"my_stage"/a--b', TokenType.STAGE_PATH, '@"my_stage"/a--b'),
+            ("COPY INTO t FROM @s/a--b/c", TokenType.STAGE_PATH, "@s/a--b/c"),
+        ):
+            with self.subTest(sql):
+                tokens = tokenize(sql, read="snowflake")
+                token = tokens[-1]
+                self.assertEqual(token.token_type, token_type)
+                self.assertEqual(token.text, text)
+                self.assertEqual((token.start, token.end), (len(sql) - len(text), len(sql) - 1))
+                self.assertFalse(any(t.comments for t in tokens))
+
+        token = tokenize("SELECT $1 FROM @s/a -- note", read="snowflake")[-1]
+        self.assertEqual((token.token_type, token.text), (TokenType.STAGE_PATH, "@s/a"))
+        self.assertEqual(token.comments, [" note"])
+
+        tokens = tokenize("LIST @stg/ppattern='.*'", read="snowflake")
+        self.assertEqual(
+            [(t.token_type, t.text) for t in tokens[1:]],
+            [(TokenType.STAGE_PATH, "@stg/ppattern="), (TokenType.STRING, ".*")],
+        )
+
+        self.assertEqual(tokenize("SELECT @", read="snowflake")[-1].token_type, TokenType.PARAMETER)
+
+        tokens = tokenize('PUT file:///tmp/a--b"c.csv @stg; SELECT 1 -- "', read="snowflake")
+        self.assertEqual(
+            [(t.token_type, t.text) for t in tokens[:4]],
+            [
+                (TokenType.PUT, "PUT"),
+                (TokenType.URI_START, 'file:///tmp/a--b"c.csv'),
+                (TokenType.STAGE_PATH, "@stg"),
+                (TokenType.SEMICOLON, ";"),
+            ],
+        )
+        self.assertEqual(tokens[-1].comments, [' "'])
+
+        with self.assertRaises(TokenError):
+            tokenize('LIST @"my stage"/a--b', read="snowflake")
+
+        tokens = tokenize("""LIST '@"a\nb"/x'; SELECT 1""", read="snowflake")
+        self.assertEqual(tokens[1].text, '@"a\nb"/x')
+        self.assertEqual([(t.line, t.col) for t in tokens[2:]], [(2, 6), (2, 13), (2, 15)])
+
+        for sql in (
+            "SELECT $1 FROM @s/a--b",
+            "SELECT $1 FROM @s/a//b",
+            "SELECT $1 FROM @s/a/*b",
+            "SELECT $1 FROM @~/a--b",
+            "SELECT $1 FROM @%t/a--b",
+            "SELECT $1 FROM @db.sch.stg/a--b",
+            "SELECT * FROM @s/a--b (FILE_FORMAT => 'f')",
+            "SELECT * FROM (SELECT $1 FROM @s/a--b) AS x",
+            "SELECT * FROM @s/a--b, @t/c--d",
+            "SELECT $1 FROM '@s/a--b'",
+            "LIST @s/a--b",
+            "COPY INTO t FROM @s/a--b/c",
+            "COPY INTO t FROM 's3://b/p'",
+            "LIST @s/a /* keep */",
+            "SELECT $1 FROM @s/a /* keep */ WHERE 1 = 1",
+            "SELECT * FROM @s /* keep */ (PATTERN => 'x')",
+            "SELECT * FROM DIRECTORY(@s /* keep */)",
+            "SELECT BUILD_SCOPED_FILE_URL(@s /* keep */, 'x')",
+        ):
+            with self.subTest(sql):
+                self.validate_identity(sql)
+
+        self.validate_identity("SELECT $1 FROM @s/a -- note", "SELECT $1 FROM @s/a /* note */")
+        self.validate_identity(
+            "PUT file:///tmp/a--b @s/p", "PUT 'file:///tmp/a--b' @s/p"
+        ).assert_is(exp.Put)
+        self.validate_identity(
+            'PUT file:///dir/a"b.csv @stg', "PUT 'file:///dir/a\"b.csv' @stg"
+        ).assert_is(exp.Put)
 
     def test_sample(self):
         self.validate_identity("SELECT * FROM testtable TABLESAMPLE BERNOULLI (20.3)")
@@ -3553,6 +4032,76 @@ class TestSnowflake(Validator):
                 "duckdb": UnsupportedError,
             },
         )
+
+    def test_subday_dateadd(self):
+        for unit in ("HOUR", "MINUTE", "SECOND"):
+            for amount in ("2", "-2", "0"):
+                self.validate_all(
+                    f"SELECT DATEADD({unit}, {amount}, ts) FROM t",
+                    read={
+                        "snowflake": f"SELECT TIMESTAMPADD({unit}, {amount}, ts) FROM t",
+                    },
+                    write={
+                        "hive": f"SELECT CAST(ts AS TIMESTAMP) + INTERVAL '{amount}' {unit} FROM t",
+                        "spark2": f"SELECT CAST(ts AS TIMESTAMP) + INTERVAL '{amount}' {unit} FROM t",
+                        "spark": f"SELECT TIMESTAMPADD({unit}, {amount}, ts) FROM t",
+                    },
+                )
+
+            for amount, wrapped in (("n", "n"), ("n + 1", "(n + 1)"), ("NULL", "NULL")):
+                self.validate_all(
+                    f"SELECT DATEADD({unit}, {amount}, ts) FROM t",
+                    write={
+                        "hive": f"SELECT IF({wrapped} IS NULL, NULL, CAST(ts AS TIMESTAMP)) "
+                        f"+ INTERVAL (COALESCE({amount}, 0)) {unit} FROM t",
+                        "spark2": UnsupportedError,
+                        "spark": f"SELECT TIMESTAMPADD({unit}, {amount}, ts) FROM t",
+                    },
+                )
+
+        self.validate_all(
+            "SELECT DATEADD(HOUR, 2, '2024-01-01 10:00:00.123456')",
+            write={
+                "hive": "SELECT CAST('2024-01-01 10:00:00.123456' AS TIMESTAMP) + INTERVAL '2' HOUR",
+                "spark2": "SELECT CAST('2024-01-01 10:00:00.123456' AS TIMESTAMP) + INTERVAL '2' HOUR",
+                "spark": "SELECT TIMESTAMPADD(HOUR, 2, '2024-01-01 10:00:00.123456')",
+            },
+        )
+        self.validate_all(
+            "SELECT ts < DATEADD(HOUR, 2, ts) FROM t",
+            write={
+                "hive": "SELECT ts < (CAST(ts AS TIMESTAMP) + INTERVAL '2' HOUR) FROM t",
+                "spark2": "SELECT ts < (CAST(ts AS TIMESTAMP) + INTERVAL '2' HOUR) FROM t",
+                "spark": "SELECT ts < TIMESTAMPADD(HOUR, 2, ts) FROM t",
+            },
+        )
+
+        self.validate_all(
+            "SELECT DATEADD(HOUR, 2, CAST('2024-01-01' AS DATE))",
+            write={
+                "hive": "SELECT CAST(CAST('2024-01-01' AS DATE) AS TIMESTAMP) + INTERVAL '2' HOUR",
+                "spark2": "SELECT CAST(CAST('2024-01-01' AS DATE) AS TIMESTAMP) + INTERVAL '2' HOUR",
+                "spark": "SELECT TIMESTAMPADD(HOUR, 2, CAST('2024-01-01' AS DATE))",
+            },
+        )
+        self.validate_all(
+            "SELECT DATEADD(HOUR, 2, CAST('2024-01-01 10:00:00' AS TIMESTAMP_NTZ))",
+            write={
+                "spark": "SELECT TIMESTAMPADD(HOUR, 2, CAST('2024-01-01 10:00:00' AS TIMESTAMP_NTZ))",
+            },
+        )
+
+        for unit in ("MILLISECOND", "MICROSECOND"):
+            for amount in ("500", "-500", "0"):
+                self.validate_all(
+                    f"SELECT DATEADD({unit}, {amount}, ts) FROM t",
+                    read={
+                        "snowflake": f"SELECT TIMESTAMPADD({unit}, {amount}, ts) FROM t",
+                    },
+                    write={
+                        "spark": f"SELECT TIMESTAMPADD({unit}, {amount}, ts) FROM t",
+                    },
+                )
 
     def test_timestamps(self):
         self.validate_identity("SELECT CAST('12:00:00' AS TIME)")
@@ -3693,6 +4242,26 @@ class TestSnowflake(Validator):
             },
         )
 
+        # Postgres counts complete units, so the operands are truncated to count boundary crossings
+        self.validate_all(
+            "DATEDIFF(MONTH, '2026-01-31', '2026-03-01')",
+            write={
+                "postgres": "CAST(EXTRACT(year FROM AGE(DATE_TRUNC('MONTH', CAST('2026-03-01' AS TIMESTAMP)), DATE_TRUNC('MONTH', CAST('2026-01-31' AS TIMESTAMP)))) * 12 + EXTRACT(month FROM AGE(DATE_TRUNC('MONTH', CAST('2026-03-01' AS TIMESTAMP)), DATE_TRUNC('MONTH', CAST('2026-01-31' AS TIMESTAMP)))) AS BIGINT)",
+            },
+        )
+        self.validate_all(
+            "DATEDIFF(YEAR, '2025-12-31', '2026-01-01')",
+            write={
+                "postgres": "CAST(EXTRACT(year FROM AGE(DATE_TRUNC('YEAR', CAST('2026-01-01' AS TIMESTAMP)), DATE_TRUNC('YEAR', CAST('2025-12-31' AS TIMESTAMP)))) AS BIGINT)",
+            },
+        )
+        self.validate_all(
+            "DATEDIFF(HOUR, '2026-01-01 10:59:00', '2026-01-01 11:01:00')",
+            write={
+                "postgres": "CAST(EXTRACT(epoch FROM DATE_TRUNC('HOUR', CAST('2026-01-01 11:01:00' AS TIMESTAMP)) - DATE_TRUNC('HOUR', CAST('2026-01-01 10:59:00' AS TIMESTAMP))) / 3600 AS BIGINT)",
+            },
+        )
+
         # Test DATEDIFF with NANOSECOND - DuckDB uses EPOCH_NS since DATE_DIFF doesn't support NANOSECOND
         self.validate_all(
             "DATEDIFF(NANOSECOND, '2023-01-01 10:00:00.000000000', '2023-01-01 10:00:00.123456789')",
@@ -3757,26 +4326,25 @@ class TestSnowflake(Validator):
         )
 
         self.validate_identity("DATEADD(y, 5, x)", "DATEADD(YEAR, 5, x)")
-        self.validate_identity("DATEADD(y, 5, x)", "DATEADD(YEAR, 5, x)")
         self.validate_identity("DATE_PART(yyy, x)", "DATE_PART(YEAR, x)")
         self.validate_identity("DATE_TRUNC(yr, x)", "DATE_TRUNC('YEAR', x)")
+        # DuckDB used to return DATE for date units, but now returns TIMESTAMP:
+        # https://github.com/duckdb/duckdb/pull/20120
+        # Cast to preserve Snowflake's input type with either behavior.
         self.validate_all(
             "DATE_TRUNC('YEAR', CAST('2024-06-15' AS DATE))",
             write={
                 "snowflake": "DATE_TRUNC('YEAR', CAST('2024-06-15' AS DATE))",
-                "duckdb": "DATE_TRUNC('YEAR', CAST('2024-06-15' AS DATE))",
+                "duckdb": "CAST(DATE_TRUNC('YEAR', CAST('2024-06-15' AS DATE)) AS DATE)",
             },
         )
         self.validate_all(
             "DATE_TRUNC('HOUR', CAST('2026-01-01 00:00:00' AS TIMESTAMP))",
             write={
                 "snowflake": "DATE_TRUNC('HOUR', CAST('2026-01-01 00:00:00' AS TIMESTAMP))",
-                "duckdb": "DATE_TRUNC('HOUR', CAST('2026-01-01 00:00:00' AS TIMESTAMP))",
+                "duckdb": "CAST(DATE_TRUNC('HOUR', CAST('2026-01-01 00:00:00' AS TIMESTAMP)) AS TIMESTAMP)",
             },
         )
-        # Snowflake's DATE_TRUNC return type matches type of the expresison
-        # DuckDB's DATE_TRUNC return type matches type of granularity part.
-        # In Snowflake --> DuckDB, DATE_TRUNC(date_part, timestamp) should be cast to timestamp to preserve Snowflake behavior.
         self.validate_all(
             "DATE_TRUNC(YEAR, TIMESTAMP '2026-01-01 00:00:00')",
             write={
@@ -3892,6 +4460,52 @@ class TestSnowflake(Validator):
                 "snowflake": "SELECT TRY_TO_TIME('11.15.00', 'hh24.mi.ss')",
                 "duckdb": "SELECT TRY_CAST(TRY_STRPTIME('11.15.00', '%H.%M.%S') AS TIME)",
             },
+        )
+
+    def test_date_trunc_preserves_date(self):
+        for unit in ("MONTH", "HOUR"):
+            for value in ("'2024-05-09'", "NULL"):
+                date = f"CAST({value} AS DATE)"
+                for sql in (
+                    f"DATE_TRUNC('{unit}', {date})",
+                    f"TRUNC({date}, '{unit}')",
+                    f"TRUNCATE({date}, '{unit}')",
+                ):
+                    self.validate_all(
+                        sql,
+                        write={
+                            "duckdb": f"CAST(DATE_TRUNC('{unit}', {date}) AS DATE)",
+                        },
+                    )
+
+            for sql in (f"DATE_TRUNC('{unit}', t.d)", f"TRUNC(t.d, '{unit}')"):
+                expression = annotate_types(
+                    self.parse_one(f"SELECT {sql} FROM t"),
+                    schema={"t": {"d": "DATE"}},
+                    dialect="snowflake",
+                )
+                self.assertEqual(
+                    expression.sql("duckdb"),
+                    f"SELECT CAST(DATE_TRUNC('{unit}', t.d) AS DATE) FROM t",
+                )
+
+        for sql, expected in (
+            (
+                "DATE_TRUNC('WEEK', CURRENT_DATE)",
+                "CAST(DATE_TRUNC('WEEK', CURRENT_DATE) AS DATE)",
+            ),
+            (
+                "DATE_TRUNC('MONTH', DATE_TRUNC('HOUR', CAST('2024-05-09' AS DATE)))",
+                "CAST(DATE_TRUNC('MONTH', CAST(DATE_TRUNC('HOUR', CAST('2024-05-09' AS DATE)) AS DATE)) AS DATE)",
+            ),
+        ):
+            expression = self.parse_one(sql)
+            self.assertIsNone(expression.this.type)
+            annotate_types(expression, dialect="snowflake")
+            self.assertEqual(expression.sql("duckdb"), expected)
+        self.validate_all(
+            "DATE_TRUNC('MONTH', d)",
+            write={"duckdb": "DATE_TRUNC('MONTH', d)"},
         )
 
     def test_to_date(self):
@@ -4028,7 +4642,7 @@ class TestSnowflake(Validator):
                 "snowflake": "TRUNC(3.14159)",
                 "oracle": "TRUNC(3.14159)",
                 "postgres": "TRUNC(3.14159)",
-                "mysql": "TRUNCATE(3.14159)",
+                "mysql": "TRUNCATE(3.14159, 0)",
                 "tsql": "ROUND(3.14159, 0, 1)",
             },
         )
@@ -4086,14 +4700,14 @@ class TestSnowflake(Validator):
             "ARRAYS_ZIP([1, 2], [3, 4], [4, 5])",
             write={
                 "snowflake": "ARRAYS_ZIP([1, 2], [3, 4], [4, 5])",
-                "duckdb": "CASE WHEN [1, 2] IS NULL OR [3, 4] IS NULL OR [4, 5] IS NULL THEN NULL WHEN LENGTH([1, 2]) = 0 AND LENGTH([3, 4]) = 0 AND LENGTH([4, 5]) = 0 THEN [{'$1': NULL, '$2': NULL, '$3': NULL}] ELSE LIST_TRANSFORM(RANGE(0, CASE WHEN LENGTH([1, 2]) IS NULL OR LENGTH([3, 4]) IS NULL OR LENGTH([4, 5]) IS NULL THEN NULL ELSE GREATEST(LENGTH([1, 2]), LENGTH([3, 4]), LENGTH([4, 5])) END), __i -> {'$1': COALESCE([1, 2], [])[__i + 1], '$2': COALESCE([3, 4], [])[__i + 1], '$3': COALESCE([4, 5], [])[__i + 1]}) END",
+                "duckdb": "CASE WHEN [1, 2] IS NULL OR [3, 4] IS NULL OR [4, 5] IS NULL THEN NULL WHEN LENGTH([1, 2]) = 0 AND LENGTH([3, 4]) = 0 AND LENGTH([4, 5]) = 0 THEN [{'$1': NULL, '$2': NULL, '$3': NULL}] ELSE LIST_TRANSFORM(RANGE(0, CASE WHEN LENGTH([1, 2]) IS NULL OR LENGTH([3, 4]) IS NULL OR LENGTH([4, 5]) IS NULL THEN NULL ELSE GREATEST(LENGTH([1, 2]), LENGTH([3, 4]), LENGTH([4, 5])) END), LAMBDA __i : {'$1': COALESCE([1, 2], [])[__i + 1], '$2': COALESCE([3, 4], [])[__i + 1], '$3': COALESCE([4, 5], [])[__i + 1]}) END",
             },
         )
         self.validate_all(
             "ARRAYS_ZIP([1, 2, 3])",
             write={
                 "snowflake": "ARRAYS_ZIP([1, 2, 3])",
-                "duckdb": "CASE WHEN [1, 2, 3] IS NULL THEN NULL WHEN LENGTH([1, 2, 3]) = 0 THEN [{'$1': NULL}] ELSE LIST_TRANSFORM(RANGE(0, LENGTH([1, 2, 3])), __i -> {'$1': COALESCE([1, 2, 3], [])[__i + 1]}) END",
+                "duckdb": "CASE WHEN [1, 2, 3] IS NULL THEN NULL WHEN LENGTH([1, 2, 3]) = 0 THEN [{'$1': NULL}] ELSE LIST_TRANSFORM(RANGE(0, LENGTH([1, 2, 3])), LAMBDA __i : {'$1': COALESCE([1, 2, 3], [])[__i + 1]}) END",
             },
         )
         self.validate_all(
@@ -4256,12 +4870,19 @@ class TestSnowflake(Validator):
                 )
 
         self.validate_identity("CREATE OR REPLACE TABLE foo COPY GRANTS USING TEMPLATE (SELECT 1)")
+        self.validate_identity("CREATE OR REPLACE TABLE foo (a INT) COPY TAGS")
+        self.validate_identity("CREATE OR REPLACE TABLE foo (a INT) COPY GRANTS COPY TAGS")
         self.validate_identity("USE SECONDARY ROLES ALL")
         self.validate_identity("USE SECONDARY ROLES NONE")
         self.validate_identity("USE SECONDARY ROLES a, b, c")
         self.validate_identity("CREATE SECURE VIEW table1 AS (SELECT a FROM table2)")
         self.validate_identity("CREATE OR REPLACE VIEW foo (uid) COPY GRANTS AS (SELECT 1)")
         self.validate_identity("CREATE TABLE geospatial_table (id INT, g GEOGRAPHY)")
+        self.validate_identity("CREATE TABLE t (id INT) CHANGE_TRACKING=TRUE")
+        self.validate_identity(
+            "CREATE TABLE t CHANGE_TRACKING=TRUE DATA_RETENTION_TIME_IN_DAYS=1 (id INT)",
+            "CREATE TABLE t (id INT) CHANGE_TRACKING=TRUE DATA_RETENTION_TIME_IN_DAYS=1",
+        )
         self.validate_identity("CREATE MATERIALIZED VIEW a COMMENT='...' AS SELECT 1 FROM x")
         self.validate_identity("CREATE DATABASE mytestdb_clone CLONE mytestdb")
         self.validate_identity("CREATE SCHEMA mytestschema_clone CLONE testschema")
@@ -4298,13 +4919,48 @@ class TestSnowflake(Validator):
             "CREATE DYNAMIC TABLE product (pre_tax_profit, taxes, after_tax_profit) TARGET_LAG='20 minutes' WAREHOUSE=mywh AS SELECT revenue - cost, (revenue - cost) * tax_rate, (revenue - cost) * (1.0 - tax_rate) FROM staging_table"
         )
         self.validate_identity(
+            "CREATE DYNAMIC TABLE dt TARGET_LAG='1 minute' WAREHOUSE=my_wh (id) AS SELECT * FROM bla",
+            "CREATE DYNAMIC TABLE dt (id) TARGET_LAG='1 minute' WAREHOUSE=my_wh AS SELECT * FROM bla",
+        )
+        create = self.validate_identity(
+            "CREATE HYBRID TABLE t (id INT PRIMARY KEY, customer INT)"
+        ).assert_is(exp.Create)
+        self.assertEqual(create.kind, "TABLE")
+        self.assertIsInstance(create.find(exp.HybridProperty), exp.HybridProperty)
+        create = self.validate_identity(
+            "CREATE INTERACTIVE TABLE t CLUSTER BY (a) AS SELECT a FROM s"
+        ).assert_is(exp.Create)
+        self.assertEqual(create.kind, "TABLE")
+        self.assertIsInstance(create.find(exp.InteractiveProperty), exp.InteractiveProperty)
+        self.validate_identity(
+            "CREATE OR REPLACE INTERACTIVE TABLE t CLUSTER BY (a, b) TARGET_LAG='5 minutes' WAREHOUSE=wh AS SELECT a, b FROM s"
+        )
+        self.validate_identity(
+            "CREATE INTERACTIVE TABLE IF NOT EXISTS db.s.t (a INT, b VARCHAR) CLUSTER BY (a) TARGET_LAG='1 hour' WAREHOUSE=wh INITIALIZATION_WAREHOUSE=init_wh AS SELECT a, b FROM s"
+        )
+        self.validate_all(
+            "CREATE OR REPLACE INTERACTIVE TABLE t CLUSTER BY (a) AS SELECT a FROM s",
+            write={
+                "duckdb": "CREATE OR REPLACE TABLE t AS SELECT a FROM s",
+                "snowflake": "CREATE OR REPLACE INTERACTIVE TABLE t CLUSTER BY (a) AS SELECT a FROM s",
+            },
+        )
+        self.validate_identity(
+            "CREATE INTERACTIVE WAREHOUSE wh WAREHOUSE_SIZE='SMALL'"
+        ).this.assert_is(exp.Identifier)
+        self.validate_identity(
+            "CREATE INTERACTIVE WAREHOUSE wh TABLES (t1, t2) WAREHOUSE_SIZE='SMALL'",
+            check_command_warning=True,
+        )
+        self.validate_identity(
             "ALTER TABLE db_name.schmaName.tblName ADD COLUMN_1 VARCHAR NOT NULL TAG (key1='value_1')"
         )
         self.validate_identity(
             "DROP FUNCTION my_udf (OBJECT(city VARCHAR, zipcode DECIMAL(38, 0), val ARRAY(BOOLEAN)))"
         )
         self.validate_identity(
-            "CREATE TABLE orders_clone_restore CLONE orders AT (TIMESTAMP => TO_TIMESTAMP_TZ('04/05/2013 01:02:03', 'mm/dd/yyyy hh24:mi:ss'))"
+            "CREATE TABLE orders_clone_restore CLONE orders AT (TIMESTAMP => TO_TIMESTAMP_TZ('04/05/2013 01:02:03', 'mm/dd/yyyy hh24:mi:ss'))",
+            "CREATE TABLE orders_clone_restore CLONE orders AT (TIMESTAMP => TO_TIMESTAMP_TZ('04/05/2013 01:02:03', 'mm/DD/yyyy hh24:mi:ss'))",
         )
         self.validate_identity(
             "CREATE TABLE orders_clone_restore CLONE orders BEFORE (STATEMENT => '8e5d0ca9-005e-44e6-b858-a8f5b37c5726')"
@@ -4316,11 +4972,14 @@ class TestSnowflake(Validator):
             "CREATE OR REPLACE TABLE EXAMPLE_DB.DEMO.USERS (ID DECIMAL(38, 0) NOT NULL, PRIMARY KEY (ID), FOREIGN KEY (CITY_CODE) REFERENCES EXAMPLE_DB.DEMO.CITIES (CITY_CODE))"
         )
         self.validate_identity(
+            "CREATE TABLE t (a ARRAY(INT), b ARRAY(ARRAY(INT)), c OBJECT(x INT), d MAP(VARCHAR, INT))"
+        )
+        self.validate_identity(
             "CREATE ICEBERG TABLE my_iceberg_table (amount ARRAY(INT)) CATALOG='SNOWFLAKE' EXTERNAL_VOLUME='my_external_volume' BASE_LOCATION='my/relative/path/from/extvol'"
         )
         self.validate_identity(
             """CREATE OR REPLACE FUNCTION ibis_udfs.public.object_values("obj" OBJECT) RETURNS ARRAY LANGUAGE JAVASCRIPT RETURNS NULL ON NULL INPUT AS ' return Object.values(obj) '"""
-        )
+        ).assert_is(exp.Create)
         self.validate_identity(
             """CREATE OR REPLACE FUNCTION ibis_udfs.public.object_values("obj" OBJECT) RETURNS ARRAY LANGUAGE JAVASCRIPT STRICT AS ' return Object.values(obj) '"""
         )
@@ -4364,6 +5023,24 @@ class TestSnowflake(Validator):
                 "bigquery": "CREATE TABLE orders_clone CLONE orders",
                 "snowflake": "CREATE TABLE orders_clone CLONE orders",
             },
+        )
+        self.validate_identity("CREATE SCOPED TEMPORARY TABLE t (a INT)")
+        self.validate_identity("CREATE OR REPLACE SCOPED TEMPORARY VIEW v AS SELECT 1 AS c")
+        self.validate_identity(
+            "CREATE SCOPED TEMP TABLE t (a INT)",
+            "CREATE SCOPED TEMPORARY TABLE t (a INT)",
+        )
+        self.validate_all(
+            "CREATE SCOPED TEMPORARY TABLE t (a INT)",
+            write={
+                "duckdb": "CREATE TEMPORARY TABLE t (a INT)",
+                "oracle": "CREATE GLOBAL TEMPORARY TABLE t (a INT)",
+                "snowflake": "CREATE SCOPED TEMPORARY TABLE t (a INT)",
+            },
+        )
+        self.validate_all(
+            "CREATE TEMPORARY TABLE ora$ptt_t (a INT)",
+            read={"oracle": "CREATE PRIVATE TEMPORARY TABLE ora$ptt_t (a INT)"},
         )
         self.validate_all(
             "CREATE OR REPLACE TRANSIENT TABLE a (id INT)",
@@ -4425,10 +5102,49 @@ class TestSnowflake(Validator):
                 "snowflake": "CREATE FUNCTION a() RETURNS INT IMMUTABLE AS 'SELECT 1'",
             },
         )
-
+        self.validate_identity(
+            "CREATE FUNCTION a(x DOUBLE) RETURNS DOUBLE LANGUAGE SQL CALLED ON NULL INPUT AS ' x * 2 '"
+        ).assert_is(exp.Create)
         self.validate_identity(
             "CREATE OR REPLACE FUNCTION repro_fn() RETURNS INT LANGUAGE PYTHON HANDLER = 'fn' RUNTIME_VERSION='3.11' PACKAGES=() AS '\\ndef fn():\\n    return 1\\n'"
         )
+
+    def test_unreserved_keywords_as_identifiers(self):
+        for name in ("returning", "glob", "using", "lateral", "exclude"):
+            with self.subTest(name=name):
+                expression = self.validate_identity(f"SELECT {name} FROM t")
+                self.assertIsInstance(expression.expressions[0], exp.Column)
+                self.assertEqual(expression.expressions[0].name, name)
+                self.validate_identity(f"SELECT 1 AS {name}")
+                self.validate_identity(f"CREATE TABLE t ({name} INT)")
+
+        for name in ("returning", "glob", "using", "lateral"):
+            with self.subTest(alias=name):
+                self.validate_identity(f"SELECT 1 {name}", f"SELECT 1 AS {name}")
+
+        for name in ("returning", "glob", "exclude", "concurrently"):
+            with self.subTest(table=name):
+                self.validate_identity(f"CREATE TABLE {name} (x INT)")
+                self.validate_identity(f"SELECT x FROM {name}")
+
+        for name in ("pivot", "unpivot"):
+            with self.subTest(describe=name):
+                expression = self.validate_identity(f"DESCRIBE TABLE {name}")
+                self.assertIsInstance(expression.this, exp.Table)
+                self.assertEqual(expression.this.name, name)
+
+    def test_rollback_as_identifier(self):
+        self.validate_identity("SELECT rollback FROM t")
+        self.validate_identity(
+            "WITH rollback(rollback) AS (SELECT 1) SELECT rollback.rollback FROM rollback"
+        )
+        self.validate_identity("SELECT ROLLBACK(3)")
+        self.validate_identity("SELECT 1 rollback", "SELECT 1 AS rollback")
+        self.validate_identity(
+            "SELECT rollback.x FROM (SELECT 1 AS x) rollback",
+            "SELECT rollback.x FROM (SELECT 1 AS x) AS rollback",
+        )
+        self.assertIsInstance(self.parse_one("ROLLBACK WORK"), exp.Rollback)
 
     def test_stored_procedures(self):
         self.validate_identity("CALL a.b.c(x, y)", check_command_warning=True)
@@ -4534,7 +5250,7 @@ FROM cs.telescope.dag_report, TABLE(FLATTEN(input => SPLIT(operators, ','))) AS 
     AND uc.user_id <> ALL (
       SELECT DISTINCT
         _id
-      FROM users, LATERAL IFF(_u.pos = _u_2.pos_2, _u_2.entity, NULL) AS datasource(SEQ, KEY, PATH, INDEX, VALUE, THIS)
+      FROM users, LATERAL FLATTEN(INPUT => PARSE_JSON(flags)) AS datasource(SEQ, KEY, PATH, INDEX, VALUE, THIS)
       WHERE
         GET_PATH(datasource.value, 'name') = 'something'
     )
@@ -4550,23 +5266,19 @@ LEFT JOIN (
   GROUP BY
     1
 ) AS aua
-  ON uc.user_id = aua.user_id
-CROSS JOIN TABLE(FLATTEN(INPUT => ARRAY_GENERATE_RANGE(0, (
-  GREATEST(ARRAY_SIZE(INPUT => PARSE_JSON(flags))) - 1
-) + 1))) AS _u(seq, key, path, index, pos, this)
-CROSS JOIN TABLE(FLATTEN(INPUT => PARSE_JSON(flags))) AS _u_2(seq, key, path, pos_2, entity, this)
-WHERE
-  _u.pos = _u_2.pos_2
-  OR (
-    _u.pos > (
-      ARRAY_SIZE(INPUT => PARSE_JSON(flags)) - 1
-    )
-    AND _u_2.pos_2 = (
-      ARRAY_SIZE(INPUT => PARSE_JSON(flags)) - 1
-    )
-  )""",
+  ON uc.user_id = aua.user_id""",
             },
             pretty=True,
+        )
+
+        self.validate_identity(
+            "SELECT value FROM TABLE(FLATTEN(input => SELECT PARSE_JSON('[1, 2]')))"
+        )
+        self.validate_identity(
+            "SELECT (SELECT 1 WHERE 1 IN (SELECT value FROM TABLE(FLATTEN(INPUT => PARSE_JSON('[1]'))))) AS nested_value"
+        )
+        self.validate_identity(
+            "SELECT (SELECT MAX(value) FROM TABLE(FLATTEN(INPUT => PARSE_JSON('[1, 2]')))) AS max_value"
         )
 
         # All examples from https://docs.snowflake.com/en/sql-reference/functions/flatten.html#syntax
@@ -4667,6 +5379,24 @@ FROM persons AS p, LATERAL FLATTEN(input => p.c, path => 'contact') AS _flattene
             read={
                 "oracle": "SELECT 1 MINUS SELECT 1",
                 "snowflake": "SELECT 1 MINUS SELECT 1",
+            },
+        )
+
+    def test_join_marker(self):
+        self.validate_identity("SELECT t1.c1, t2.c2 FROM t1, t2 WHERE t1.c1 = t2.c2 (+)")
+        self.validate_identity("SELECT t1.c1, t2.c2 FROM t1, t2 WHERE t1.c1 (+) = t2.c2")
+        self.validate_identity(
+            "SELECT t1.c1, t2.c2 FROM t1, t2 WHERE t1.c1 = t2.c2(+)",
+            "SELECT t1.c1, t2.c2 FROM t1, t2 WHERE t1.c1 = t2.c2 (+)",
+        )
+        self.validate_all(
+            "SELECT t1.c1, t2.c2 FROM t1, t2 WHERE t1.c1 = t2.c2 (+)",
+            read={
+                "oracle": "SELECT t1.c1, t2.c2 FROM t1, t2 WHERE t1.c1 = t2.c2 (+)",
+            },
+            write={
+                "oracle": "SELECT t1.c1, t2.c2 FROM t1, t2 WHERE t1.c1 = t2.c2 (+)",
+                "redshift": "SELECT t1.c1, t2.c2 FROM t1, t2 WHERE t1.c1 = t2.c2 (+)",
             },
         )
 
@@ -4859,14 +5589,14 @@ FROM persons AS p, LATERAL FLATTEN(input => p.c, path => 'contact') AS _flattene
         self.validate_all(
             "REGEXP_SUBSTR(subject, pattern)",
             write={
-                "duckdb": "REGEXP_EXTRACT(subject, pattern)",
+                "duckdb": "ARRAY_EXTRACT(REGEXP_EXTRACT_ALL(subject, pattern), 1)",
                 "snowflake": "REGEXP_SUBSTR(subject, pattern)",
             },
         )
         self.validate_all(
             "REGEXP_SUBSTR(subject, pattern, 3)",
             write={
-                "duckdb": "REGEXP_EXTRACT(NULLIF(SUBSTRING(subject, 3), ''), pattern)",
+                "duckdb": "ARRAY_EXTRACT(REGEXP_EXTRACT_ALL(NULLIF(SUBSTRING(subject, 3), ''), pattern), 1)",
                 "snowflake": "REGEXP_SUBSTR(subject, pattern, 3)",
             },
         )
@@ -4880,15 +5610,51 @@ FROM persons AS p, LATERAL FLATTEN(input => p.c, path => 'contact') AS _flattene
         self.validate_all(
             "REGEXP_SUBSTR(subject, pattern, 1, 1, 'e')",
             write={
-                "duckdb": "REGEXP_EXTRACT(subject, pattern)",
+                "duckdb": "ARRAY_EXTRACT(LIST_TRANSFORM(REGEXP_EXTRACT_ALL(subject, pattern, 1), LAMBDA x : COALESCE(x, '')), 1)",
                 "snowflake": "REGEXP_SUBSTR(subject, pattern, 1, 1, 'e')",
             },
         )
         self.validate_all(
             "REGEXP_SUBSTR(subject, pattern, 1, 1, 'e', 0)",
             write={
-                "duckdb": "REGEXP_EXTRACT(subject, pattern)",
-                "snowflake": "REGEXP_SUBSTR(subject, pattern, 1, 1, 'e')",
+                "duckdb": "ARRAY_EXTRACT(REGEXP_EXTRACT_ALL(subject, pattern), 1)",
+                "snowflake": "REGEXP_SUBSTR(subject, pattern, 1, 1, 'e', 0)",
+            },
+        )
+        for subject, pattern in (("Abc", "abc"), ("b", "a*")):
+            self.validate_all(
+                f"REGEXP_SUBSTR('{subject}', '{pattern}')",
+                write={
+                    "duckdb": f"ARRAY_EXTRACT(REGEXP_EXTRACT_ALL('{subject}', '{pattern}'), 1)",
+                },
+            )
+        for subject, pattern in (("b", "(a)?b"), ("b", "(a*)b"), ("x", "(a)?b")):
+            self.validate_all(
+                f"REGEXP_SUBSTR('{subject}', '{pattern}', 1, 1, 'e', 1)",
+                write={
+                    "duckdb": f"ARRAY_EXTRACT(LIST_TRANSFORM(REGEXP_EXTRACT_ALL('{subject}', '{pattern}', 1), LAMBDA x : COALESCE(x, '')), 1)",
+                },
+            )
+        self.validate_all(
+            "REGEXP_SUBSTR('AB', '(a)(b)', 1, 1, 'i', 2)",
+            write={
+                "duckdb": "ARRAY_EXTRACT(LIST_TRANSFORM(REGEXP_EXTRACT_ALL('AB', '(a)(b)', 2, 'i'), LAMBDA x : COALESCE(x, '')), 1)",
+            },
+        )
+        for occurrence in ("2", "n"):
+            self.validate_all(
+                f"REGEXP_SUBSTR('abb', '(a)?b', 1, {occurrence}, 'e', 1)",
+                write={
+                    "duckdb": f"ARRAY_EXTRACT(LIST_TRANSFORM(REGEXP_EXTRACT_ALL('abb', '(a)?b', 1), LAMBDA x : COALESCE(x, '')), {occurrence})",
+                },
+            )
+
+        # Capture group extraction: a non-participating group is '' on a match, NULL only on no-match
+        self.validate_all(
+            "REGEXP_SUBSTR(subject, pattern, 1, 1, 'e', 1)",
+            write={
+                "duckdb": "ARRAY_EXTRACT(LIST_TRANSFORM(REGEXP_EXTRACT_ALL(subject, pattern, 1), LAMBDA x : COALESCE(x, '')), 1)",
+                "snowflake": "REGEXP_SUBSTR(subject, pattern, 1, 1, 'e', 1)",
             },
         )
         self.validate_all(
@@ -4915,7 +5681,7 @@ FROM persons AS p, LATERAL FLATTEN(input => p.c, path => 'contact') AS _flattene
         self.validate_all(
             "REGEXP_SUBSTR_ALL(subject, pattern, 1, 1, 'e')",
             write={
-                "duckdb": "REGEXP_EXTRACT_ALL(subject, pattern)",
+                "duckdb": "REGEXP_EXTRACT_ALL(subject, pattern, 1)",
                 "snowflake": "REGEXP_SUBSTR_ALL(subject, pattern, 1, 1, 'e')",
             },
         )
@@ -4923,13 +5689,29 @@ FROM persons AS p, LATERAL FLATTEN(input => p.c, path => 'contact') AS _flattene
             "REGEXP_SUBSTR_ALL(subject, pattern, 1, 1, 'e', 0)",
             write={
                 "duckdb": "REGEXP_EXTRACT_ALL(subject, pattern)",
-                "snowflake": "REGEXP_SUBSTR_ALL(subject, pattern, 1, 1, 'e')",
+                "snowflake": "REGEXP_SUBSTR_ALL(subject, pattern, 1, 1, 'e', 0)",
+            },
+        )
+
+        # 'e' with no capture groups: falls back to whole match (group 0)
+        self.validate_all(
+            "REGEXP_SUBSTR('a1b2c3', 'a[0-9]', 1, 1, 'e')",
+            write={
+                "duckdb": "ARRAY_EXTRACT(REGEXP_EXTRACT_ALL('a1b2c3', 'a[0-9]'), 1)",
+                "snowflake": "REGEXP_SUBSTR('a1b2c3', 'a[0-9]', 1, 1, 'e')",
+            },
+        )
+
+        # Non-literal flags: group must not be stripped based on identifier name
+        self.validate_identity("REGEXP_SUBSTR(subject, pattern, 1, 1, regex_params)")
+        self.validate_all(
+            "REGEXP_SUBSTR(subject, pattern, 1, 1, regex_params, 1)",
+            write={
+                "snowflake": "REGEXP_SUBSTR(subject, pattern, 1, 1, regex_params, 1)",
             },
         )
 
         self.validate_identity("SELECT SEARCH((play, line), 'dream')")
-        self.validate_identity("SELECT SEARCH(line, 'king', ANALYZER => 'UNICODE_ANALYZER')")
-        self.validate_identity("SELECT SEARCH(character, 'king queen', SEARCH_MODE => 'AND')")
         self.validate_identity(
             "SELECT SEARCH(line, 'king', ANALYZER => 'UNICODE_ANALYZER', SEARCH_MODE => 'OR')"
         )
@@ -4991,7 +5773,7 @@ FROM persons AS p, LATERAL FLATTEN(input => p.c, path => 'contact') AS _flattene
             "SELECT REGEXP_COUNT('Hello World', 'L', 1, 'im')",
             write={
                 "snowflake": "SELECT REGEXP_COUNT('Hello World', 'L', 1, 'im')",
-                "duckdb": "SELECT CASE WHEN '(?im)' || 'L' = '' THEN 0 ELSE LENGTH(REGEXP_EXTRACT_ALL(SUBSTRING('Hello World', 1), '(?im)' || 'L')) END",
+                "duckdb": "SELECT CASE WHEN 'L' = '' THEN 0 ELSE LENGTH(REGEXP_EXTRACT_ALL(SUBSTRING('Hello World', 1), '(?im)' || 'L')) END",
             },
         )
 
@@ -5011,7 +5793,7 @@ FROM persons AS p, LATERAL FLATTEN(input => p.c, path => 'contact') AS _flattene
             "SELECT REGEXP_INSTR(subject, pattern)",
             write={
                 "snowflake": "SELECT REGEXP_INSTR(subject, pattern)",
-                "duckdb": "SELECT CASE WHEN subject IS NULL OR pattern IS NULL THEN NULL WHEN pattern = '' THEN 0 WHEN LENGTH(REGEXP_EXTRACT_ALL(subject, pattern)) < 1 THEN 0 ELSE 1 + COALESCE(LIST_SUM(LIST_TRANSFORM(STRING_SPLIT_REGEX(subject, pattern)[1:1], x -> LENGTH(x))), 0) + COALESCE(LIST_SUM(LIST_TRANSFORM(REGEXP_EXTRACT_ALL(subject, pattern)[1:1 - 1], x -> LENGTH(x))), 0) + 0 END",
+                "duckdb": "SELECT CASE WHEN subject IS NULL OR pattern IS NULL THEN NULL WHEN pattern = '' THEN 0 WHEN LENGTH(REGEXP_EXTRACT_ALL(subject, pattern)) < 1 THEN 0 ELSE 1 + COALESCE(LIST_SUM(LIST_TRANSFORM(STRING_SPLIT_REGEX(subject, pattern)[1:1], LAMBDA x : LENGTH(x))), 0) + COALESCE(LIST_SUM(LIST_TRANSFORM(REGEXP_EXTRACT_ALL(subject, pattern)[1:1 - 1], LAMBDA x : LENGTH(x))), 0) + 0 END",
             },
         )
 
@@ -5020,7 +5802,7 @@ FROM persons AS p, LATERAL FLATTEN(input => p.c, path => 'contact') AS _flattene
             "SELECT REGEXP_INSTR(subject, pattern, 5)",
             write={
                 "snowflake": "SELECT REGEXP_INSTR(subject, pattern, 5)",
-                "duckdb": "SELECT CASE WHEN subject IS NULL OR pattern IS NULL OR 5 IS NULL THEN NULL WHEN pattern = '' THEN 0 WHEN LENGTH(REGEXP_EXTRACT_ALL(SUBSTRING(subject, 5), pattern)) < 1 THEN 0 ELSE 1 + COALESCE(LIST_SUM(LIST_TRANSFORM(STRING_SPLIT_REGEX(SUBSTRING(subject, 5), pattern)[1:1], x -> LENGTH(x))), 0) + COALESCE(LIST_SUM(LIST_TRANSFORM(REGEXP_EXTRACT_ALL(SUBSTRING(subject, 5), pattern)[1:1 - 1], x -> LENGTH(x))), 0) + 5 - 1 END",
+                "duckdb": "SELECT CASE WHEN subject IS NULL OR pattern IS NULL OR 5 IS NULL THEN NULL WHEN pattern = '' THEN 0 WHEN LENGTH(REGEXP_EXTRACT_ALL(SUBSTRING(subject, 5), pattern)) < 1 THEN 0 ELSE 1 + COALESCE(LIST_SUM(LIST_TRANSFORM(STRING_SPLIT_REGEX(SUBSTRING(subject, 5), pattern)[1:1], LAMBDA x : LENGTH(x))), 0) + COALESCE(LIST_SUM(LIST_TRANSFORM(REGEXP_EXTRACT_ALL(SUBSTRING(subject, 5), pattern)[1:1 - 1], LAMBDA x : LENGTH(x))), 0) + (5 - 1) END",
             },
         )
 
@@ -5029,7 +5811,7 @@ FROM persons AS p, LATERAL FLATTEN(input => p.c, path => 'contact') AS _flattene
             "SELECT REGEXP_INSTR(subject, pattern, 1, 2)",
             write={
                 "snowflake": "SELECT REGEXP_INSTR(subject, pattern, 1, 2)",
-                "duckdb": "SELECT CASE WHEN subject IS NULL OR pattern IS NULL OR 1 IS NULL OR 2 IS NULL THEN NULL WHEN pattern = '' THEN 0 WHEN LENGTH(REGEXP_EXTRACT_ALL(subject, pattern)) < 2 THEN 0 ELSE 1 + COALESCE(LIST_SUM(LIST_TRANSFORM(STRING_SPLIT_REGEX(subject, pattern)[1:2], x -> LENGTH(x))), 0) + COALESCE(LIST_SUM(LIST_TRANSFORM(REGEXP_EXTRACT_ALL(subject, pattern)[1:2 - 1], x -> LENGTH(x))), 0) + 0 END",
+                "duckdb": "SELECT CASE WHEN subject IS NULL OR pattern IS NULL OR 1 IS NULL OR 2 IS NULL THEN NULL WHEN pattern = '' THEN 0 WHEN LENGTH(REGEXP_EXTRACT_ALL(subject, pattern)) < 2 THEN 0 ELSE 1 + COALESCE(LIST_SUM(LIST_TRANSFORM(STRING_SPLIT_REGEX(subject, pattern)[1:2], LAMBDA x : LENGTH(x))), 0) + COALESCE(LIST_SUM(LIST_TRANSFORM(REGEXP_EXTRACT_ALL(subject, pattern)[1:2 - 1], LAMBDA x : LENGTH(x))), 0) + 0 END",
             },
         )
 
@@ -5038,7 +5820,7 @@ FROM persons AS p, LATERAL FLATTEN(input => p.c, path => 'contact') AS _flattene
             "SELECT REGEXP_INSTR(subject, pattern, 1, 1, 0, 'im')",
             write={
                 "snowflake": "SELECT REGEXP_INSTR(subject, pattern, 1, 1, 0, 'im')",
-                "duckdb": "SELECT CASE WHEN subject IS NULL OR pattern IS NULL OR 1 IS NULL OR 1 IS NULL OR 0 IS NULL OR 'im' IS NULL THEN NULL WHEN '(?im)' || pattern = '' THEN 0 WHEN LENGTH(REGEXP_EXTRACT_ALL(subject, '(?im)' || pattern)) < 1 THEN 0 ELSE 1 + COALESCE(LIST_SUM(LIST_TRANSFORM(STRING_SPLIT_REGEX(subject, '(?im)' || pattern)[1:1], x -> LENGTH(x))), 0) + COALESCE(LIST_SUM(LIST_TRANSFORM(REGEXP_EXTRACT_ALL(subject, '(?im)' || pattern)[1:1 - 1], x -> LENGTH(x))), 0) + 0 END",
+                "duckdb": "SELECT CASE WHEN subject IS NULL OR pattern IS NULL OR 1 IS NULL OR 1 IS NULL OR 0 IS NULL OR 'im' IS NULL THEN NULL WHEN pattern = '' THEN 0 WHEN LENGTH(REGEXP_EXTRACT_ALL(subject, '(?im)' || pattern)) < 1 THEN 0 ELSE 1 + COALESCE(LIST_SUM(LIST_TRANSFORM(STRING_SPLIT_REGEX(subject, '(?im)' || pattern)[1:1], LAMBDA x : LENGTH(x))), 0) + COALESCE(LIST_SUM(LIST_TRANSFORM(REGEXP_EXTRACT_ALL(subject, '(?im)' || pattern)[1:1 - 1], LAMBDA x : LENGTH(x))), 0) + 0 END",
             },
         )
 
@@ -5479,6 +6261,10 @@ STORAGE_ALLOWED_LOCATIONS=('s3://mybucket1/path1/', 's3://mybucket2/path2/')""",
             },
         )
         self.validate_identity("SELECT TRY_CAST(x AS DOUBLE)")
+        self.validate_all(
+            "SELECT TRY_CAST('1.2345' AS NUMBER(10, 3))",
+            write={"bigquery": "SELECT SAFE_CAST('1.2345' AS NUMERIC)"},
+        )
         self.validate_identity(
             "SELECT TRY_CAST(FOO() AS TEXT)", "SELECT TRY_CAST(FOO() AS VARCHAR)"
         )
@@ -5541,6 +6327,30 @@ STORAGE_ALLOWED_LOCATIONS=('s3://mybucket1/path1/', 's3://mybucket2/path2/')""",
         self.validate_identity("COPY INTO mytable FILE_FORMAT = (TYPE='csv')")
         self.validate_identity(
             """COPY INTO MY_DATABASE.MY_SCHEMA.MY_TABLE FROM @MY_DATABASE.MY_SCHEMA.MY_STAGE/my_path FILE_FORMAT = (FORMAT_NAME=MY_DATABASE.MY_SCHEMA.MY_FILE_FORMAT)"""
+        )
+        for sql in (
+            "COPY INTO my_table FROM @my_stage/path/ FILE_FORMAT = my_format",
+            "COPY INTO my_table FROM @db.sch.my_stage/path/ FILE_FORMAT = db.sch.my_format",
+            'COPY INTO my_table FROM @"db"."sch"."my_stage"/path/ FILE_FORMAT = "db"."sch"."my_format"',
+            'COPY INTO my_table FROM (SELECT t.$1 FROM @"db"."sch"."my_stage"/path/ AS t) FILE_FORMAT = "db"."sch"."my_format"',
+            "COPY INTO my_table FROM @my_stage/path/ FILE_FORMAT = sch.my_format ON_ERROR = CONTINUE PURGE = TRUE",
+            "COPY INTO @my_stage/path/ FROM my_table FILE_FORMAT = sch.my_format",
+            "COPY INTO my_table FROM @my_stage/path/$FILENAME FILE_FORMAT = sch.my_format",
+            "COPY INTO my_table FROM @my_stage/path/ FILE_FORMAT = $FORMAT",
+            "COPY INTO my_table FROM @my_stage/path/ FILE_FORMAT = 'db.sch.my_format'",
+        ):
+            with self.subTest(sql):
+                self.validate_identity(sql).assert_is(exp.Copy)
+
+        file_format = (
+            self.validate_identity(
+                "COPY INTO my_table FROM @my_stage/path/ FILE_FORMAT = db.sch.my_format"
+            )
+            .args["params"][0]
+            .args["expression"]
+        )
+        self.assertEqual(
+            (file_format.catalog, file_format.db, file_format.name), ("db", "sch", "my_format")
         )
         self.validate_all(
             """COPY INTO 's3://example/data.csv'
@@ -5631,12 +6441,15 @@ SINGLE = TRUE""",
         # validate identity for different args and properties
         self.validate_identity("PUT 'file:///dir/tmp.csv' @s1/test")
 
-        # the unquoted URI variant is not fully supported yet
-        self.validate_identity("PUT file:///dir/tmp.csv @%table", check_command_warning=True)
+        ast = self.validate_identity(
+            "PUT file:///dir/tmp.csv @%table", "PUT 'file:///dir/tmp.csv' @%table"
+        ).assert_is(exp.Put)
+        self.assertEqual(ast.this, exp.Literal.string("file:///dir/tmp.csv"))
+        self.assertEqual(ast.args["target"], exp.Var(this="@%table"))
         self.validate_identity(
             "PUT file:///dir/tmp.csv @s1/test PARALLEL=1 AUTO_COMPRESS=FALSE source_compression=gzip OVERWRITE=TRUE",
-            check_command_warning=True,
-        )
+            "PUT 'file:///dir/tmp.csv' @s1/test PARALLEL=1 AUTO_COMPRESS=FALSE source_compression=gzip OVERWRITE=TRUE",
+        ).assert_is(exp.Put)
 
     def test_get_from_stage(self):
         self.validate_identity('GET @"my_DB"."schEMA1"."MYstage" \'file:///dir/tmp.csv\'')
@@ -5766,7 +6579,8 @@ SINGLE = TRUE""",
 
     def test_alter_session(self):
         expr = self.validate_identity(
-            "ALTER SESSION SET autocommit = FALSE, QUERY_TAG = 'qtag', JSON_INDENT = 1"
+            "ALTER SESSION SET autocommit = FALSE, QUERY_TAG = 'qtag', JSON_INDENT = 1",
+            identify=True,
         )
         self.assertEqual(
             expr.find(exp.AlterSession),
@@ -5774,19 +6588,19 @@ SINGLE = TRUE""",
                 expressions=[
                     exp.SetItem(
                         this=exp.EQ(
-                            this=exp.Column(this=exp.Identifier(this="autocommit", quoted=False)),
+                            this=exp.var("autocommit"),
                             expression=exp.Boolean(this=False),
                         ),
                     ),
                     exp.SetItem(
                         this=exp.EQ(
-                            this=exp.Column(this=exp.Identifier(this="QUERY_TAG", quoted=False)),
+                            this=exp.var("QUERY_TAG"),
                             expression=exp.Literal(this="qtag", is_string=True),
                         ),
                     ),
                     exp.SetItem(
                         this=exp.EQ(
-                            this=exp.Column(this=exp.Identifier(this="JSON_INDENT", quoted=False)),
+                            this=exp.var("JSON_INDENT"),
                             expression=exp.Literal(this="1", is_string=False),
                         ),
                     ),
@@ -5795,13 +6609,13 @@ SINGLE = TRUE""",
             ),
         )
 
-        expr = self.validate_identity("ALTER SESSION UNSET autocommit, QUERY_TAG")
+        expr = self.validate_identity("ALTER SESSION UNSET autocommit, QUERY_TAG", identify=True)
         self.assertEqual(
             expr.find(exp.AlterSession),
             exp.AlterSession(
                 expressions=[
-                    exp.SetItem(this=exp.Identifier(this="autocommit", quoted=False)),
-                    exp.SetItem(this=exp.Identifier(this="QUERY_TAG", quoted=False)),
+                    exp.SetItem(this=exp.var("autocommit")),
+                    exp.SetItem(this=exp.var("QUERY_TAG")),
                 ],
                 unset=True,
             ),
@@ -5873,6 +6687,46 @@ SINGLE = TRUE""",
 
     def test_listagg(self):
         self.validate_identity("LISTAGG(data['some_field'], ',')")
+        self.validate_all(
+            "LISTAGG(x, ',')",
+            write={
+                "spark, version=3.5": "ARRAY_JOIN(COLLECT_LIST(x), ',')",
+                "databricks, version=16.3": "ARRAY_JOIN(COLLECT_LIST(x), ',')",
+            },
+        )
+
+        for distinct in ("", "DISTINCT "):
+            for order in ("", " WITHIN GROUP (ORDER BY col)"):
+                source = f"SELECT LISTAGG({distinct}col){order} FROM t"
+                duckdb_order = " ORDER BY col" if order else ""
+                self.validate_all(
+                    source,
+                    write={
+                        "duckdb": f"SELECT LISTAGG({distinct}col, ''{duckdb_order}) FROM t",
+                        "postgres": f"SELECT STRING_AGG({distinct}col, ''{duckdb_order}) FROM t",
+                    },
+                )
+                expression = self.parse_one(source)
+                self.assertEqual(
+                    expression.find(exp.GroupConcat).args["separator"],
+                    exp.Literal.string(""),
+                )
+                self.assertEqual(self.parse_one(expression.sql("snowflake")), expression)
+
+        source = "SELECT LISTAGG(col) OVER (PARTITION BY k) FROM t"
+        self.validate_all(
+            source,
+            write={
+                "duckdb": "SELECT LISTAGG(col, '') OVER (PARTITION BY k) FROM t",
+            },
+        )
+        expression = self.parse_one(source)
+        self.assertEqual(self.parse_one(expression.sql("snowflake")), expression)
+
+        self.assertEqual(
+            parse_one("SELECT LISTAGG(col ORDER BY col) FROM t", read="duckdb").sql("duckdb"),
+            "SELECT LISTAGG(col, ',' ORDER BY col) FROM t",
+        )
 
         for distinct in ("", "DISTINCT "):
             self.validate_all(
@@ -5902,6 +6756,7 @@ SINGLE = TRUE""",
         self.assertEqual(expr.find(exp.Placeholder), exp.Placeholder(this="1"))
         self.validate_identity("SELECT :1, :2")
         self.validate_identity("SELECT :1 + :2")
+        self.validate_identity("SELECT ?::NUMBER(10,2)", "SELECT CAST(? AS DECIMAL(10, 2))")
 
     def test_max_by_min_by(self):
         max_by = self.validate_identity("MAX_BY(DISTINCT selected_col, filtered_col)")
@@ -5954,6 +6809,35 @@ SINGLE = TRUE""",
         self.validate_identity("CREATE OR REPLACE VIEW FOO (A, B) AS SELECT A, B FROM TBL")
         self.validate_identity(
             "CREATE OR REPLACE MATERIALIZED VIEW FOO (A, B) AS SELECT A, B FROM TBL"
+        )
+
+    def test_create_view_ignore_grants(self):
+        for sql in (
+            "CREATE OR REPLACE VIEW v IGNORE GRANTS AS SELECT 1 AS a",
+            "CREATE OR REPLACE VIEW v (a) IGNORE GRANTS AS SELECT 1 AS a",
+            "CREATE OR REPLACE TABLE t (a INT) IGNORE GRANTS AS SELECT 1 AS a",
+            "CREATE OR REPLACE MATERIALIZED VIEW v IGNORE GRANTS AS SELECT a FROM t",
+            "CREATE OR REPLACE MATERIALIZED VIEW v IGNORE GRANTS (a) AS SELECT a FROM t",
+            "CREATE OR REPLACE MATERIALIZED VIEW v IGNORE GRANTS (a) COMMENT='foo' AS SELECT a FROM t",
+        ):
+            parsed = self.validate_identity(sql)
+            self.assertIsInstance(parsed, exp.Create)
+
+    def test_create_function_ignore_grants(self):
+        for sql in (
+            "CREATE OR REPLACE FUNCTION f() IGNORE GRANTS RETURNS INT AS '1'",
+            "CREATE OR REPLACE FUNCTION f(x INT, y VARCHAR) IGNORE GRANTS RETURNS INT AS 'x + LENGTH(y)'",
+            "CREATE OR REPLACE FUNCTION f() IGNORE GRANTS RETURNS TABLE (a INT) AS 'SELECT 1'",
+        ):
+            parsed = self.validate_identity(sql)
+            self.assertIsInstance(parsed, exp.Create)
+            self.assertEqual(parsed.kind, "FUNCTION")
+
+    def test_create_view_change_tracking(self):
+        self.validate_identity("CREATE VIEW v (c) CHANGE_TRACKING=TRUE AS SELECT 1 AS c")
+        self.validate_identity(
+            "CREATE VIEW my_view CHANGE_TRACKING=TRUE (id) AS SELECT * FROM my_table",
+            "CREATE VIEW my_view (id) CHANGE_TRACKING=TRUE AS SELECT * FROM my_table",
         )
 
     def test_create_view_row_access_policy(self):
@@ -6141,7 +7025,7 @@ FROM SEMANTIC_VIEW(
         self.assertIsNotNone(set_item)
         self.assertIsNone(set_item.args.get("kind"))
 
-        expr = parse_one("SET a = 1", read="snowflake")
+        expr = self.validate_identity("SET a = 1", 'SET "a" = 1', identify=True)
         set_item = expr.find(exp.SetItem)
         self.assertIsNotNone(set_item)
         self.assertEqual(set_item.args.get("kind"), "VARIABLE")
@@ -6645,6 +7529,28 @@ FROM SEMANTIC_VIEW(
         self.validate_identity("TRY_DECRYPT_RAW(encrypted, key, iv, aad, 'AES-GCM')")
         self.validate_identity("TRY_DECRYPT_RAW(encrypted, key, iv, aad, 'AES-GCM', aead)")
 
+    def test_merge_all_by_name(self):
+        self.validate_all(
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE ALL BY NAME WHEN NOT MATCHED THEN INSERT ALL BY NAME",
+            read={
+                "databricks": "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *",
+                "": "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE * WHEN NOT MATCHED THEN INSERT *",
+            },
+            write={
+                "snowflake": "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE ALL BY NAME WHEN NOT MATCHED THEN INSERT ALL BY NAME",
+                "databricks": "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *",
+            },
+        )
+        self.validate_identity(
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.value > 0 THEN UPDATE ALL BY NAME WHEN MATCHED THEN DELETE WHEN NOT MATCHED AND s.value > 0 THEN INSERT ALL BY NAME"
+        )
+        self.validate_identity(
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE ALL BY NAME WHEN NOT MATCHED THEN INSERT (id, value) VALUES (s.id, s.value)"
+        )
+        self.validate_identity(
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET value = s.value WHEN NOT MATCHED THEN INSERT ALL BY NAME"
+        )
+
     def test_update_statement(self):
         self.validate_identity("UPDATE test SET t = 1 FROM t1")
         self.validate_identity("UPDATE test SET t = 1 FROM t2 JOIN t3 ON t2.id = t3.id")
@@ -6707,7 +7613,7 @@ FROM SEMANTIC_VIEW(
             "SELECT ARRAY_EXCEPT([1, 2, 3], [2])",
             write={
                 "snowflake": "SELECT ARRAY_EXCEPT([1, 2, 3], [2])",
-                "duckdb": "SELECT CASE WHEN [1, 2, 3] IS NULL OR [2] IS NULL THEN NULL ELSE LIST_TRANSFORM(LIST_FILTER(LIST_ZIP([1, 2, 3], GENERATE_SERIES(1, LENGTH([1, 2, 3]))), pair -> (LENGTH(LIST_FILTER([1, 2, 3][1:pair[2]], e -> e IS NOT DISTINCT FROM pair[1])) > LENGTH(LIST_FILTER([2], e -> e IS NOT DISTINCT FROM pair[1])))), pair -> pair[1]) END",
+                "duckdb": "SELECT CASE WHEN [1, 2, 3] IS NULL OR [2] IS NULL THEN NULL ELSE LIST_TRANSFORM(LIST_FILTER(LIST_ZIP([1, 2, 3], GENERATE_SERIES(1, LENGTH([1, 2, 3]))), LAMBDA pair : (LENGTH(LIST_FILTER([1, 2, 3][1:pair[2]], LAMBDA e : e IS NOT DISTINCT FROM pair[1])) > LENGTH(LIST_FILTER([2], LAMBDA e : e IS NOT DISTINCT FROM pair[1])))), LAMBDA pair : pair[1]) END",
             },
         )
 

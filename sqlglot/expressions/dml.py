@@ -212,6 +212,7 @@ class Insert(Expression, DDL, DML):
         "settings": False,
         "source": False,
         "default": False,
+        "using": False,
     }
 
     def with_(
@@ -304,6 +305,7 @@ class Update(Expression, DML):
         "limit": False,
         "options": False,
         "hint": False,
+        "alternative": False,
     }
 
     def table(
@@ -514,6 +516,7 @@ class Merge(Expression, DML):
         "whens": True,
         "with_": False,
         "returning": False,
+        "schema_evolution": False,
     }
 
 

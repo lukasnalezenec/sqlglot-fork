@@ -118,6 +118,12 @@ INT;
 UNICODE('bcd');
 INT;
 
+CEIL(tbl.double_col);
+DOUBLE;
+
+FLOOR(tbl.double_col);
+DOUBLE;
+
 LAST_DAY(tbl.timestamp_col);
 DATE;
 
@@ -193,6 +199,9 @@ BINARY;
 ARRAY_CONTAINS(tbl.array_col, '1');
 BOOLEAN;
 
+REPEAT(tbl.str_col, tbl.int_col);
+VARCHAR;
+
 --------------------------------------
 -- Spark2 / Spark3 / Databricks
 --------------------------------------
@@ -227,6 +236,22 @@ STRING;
 
 # dialect: spark2, spark, databricks
 REGEXP_EXTRACT(tbl.bin_col, pattern, 0);
+STRING;
+
+# dialect: hive, spark2, spark, databricks
+REGEXP_REPLACE(tbl.str_col, pattern, replacement);
+STRING;
+
+# dialect: spark, databricks
+REGEXP_REPLACE(tbl.str_col, pattern, replacement, 2);
+STRING;
+
+# dialect: spark2, spark, databricks
+REGEXP_REPLACE(tbl.bin_col, pattern, replacement);
+STRING;
+
+# dialect: spark, databricks
+REGEXP_REPLACE(tbl.bin_col, pattern, replacement, 2);
 STRING;
 
 # dialect: spark2, spark, databricks
@@ -375,14 +400,6 @@ STRING;
 
 # dialect: hive, spark2, spark
 COALESCE(tbl.date_col, tbl.bigint_col, tbl.str_col);
-STRING;
-
-# dialect: hive, spark2, spark
-COALESCE(tbl.str_col, tbl.date_col, tbl.bigint_col);
-STRING;
-
-# dialect: hive, spark2, spark
-COALESCE(tbl.date_col, tbl.str_col, tbl.bigint_col);
 STRING;
 
 # dialect: hive, spark2, spark
@@ -698,6 +715,10 @@ ARRAY_SIZE(tbl.array_col);
 INT;
 
 # dialect: hive, spark2, spark, databricks
+SIZE(tbl.array_col);
+INT;
+
+# dialect: hive, spark2, spark, databricks
 QUARTER(tbl.date_col);
 INT;
 
@@ -948,6 +969,101 @@ ARRAY<STRING>;
 # dialect: hive, spark2, spark, databricks
 MINUTE('2024-01-01 12:30:00');
 INT;
+
+# dialect: hive, spark, databricks
+TYPEOF(tbl.int_col);
+VARCHAR;
+
+# dialect: hive, spark, databricks
+TYPEOF(tbl.double_col);
+VARCHAR;
+
+# dialect: hive, spark, databricks
+TYPEOF(tbl.str_col);
+VARCHAR;
+
+TYPEOF(foo);
+VARCHAR;
+
+# dialect: spark2, spark, databricks
+tbl.int_col DIV tbl.int_col;
+BIGINT;
+
+# dialect: spark2, spark, databricks
+tbl.double_col DIV tbl.double_col;
+BIGINT;
+
+# dialect: databricks
+tbl.str_col REGEXP 'pattern';
+BOOLEAN;
+
+# dialect: databricks
+tbl.str_col REGEXP tbl.str_col;
+BOOLEAN;
+
+# dialect: databricks
+REGEXP_COUNT(tbl.str_col, 'l');
+INT;
+
+# dialect: databricks
+REGEXP_COUNT(tbl.str_col, tbl.str_col);
+INT;
+
+# dialect: databricks
+REGEXP_EXTRACT_ALL(tbl.str_col, 'pattern');
+ARRAY<VARCHAR>;
+
+# dialect: spark2, spark, databricks
+TO_JSON(STRUCT(1, 'hello'));
+STRING;
+
+# dialect: hive, databricks
+TO_JSON(PARSE_JSON('{"key": 123}'));
+STRING;
+
+# dialect: hive, spark2, spark, databricks
+GET_JSON_OBJECT('{"a":1}', '$.a');
+STRING;
+
+# dialect: hive, spark2, spark, databricks
+STR_TO_MAP('a:1,b:2', ',', ':');
+MAP<STRING, STRING>;
+
+# dialect: databricks
+REGEXP_INSTR(tbl.str_col, 'pattern');
+INT;
+
+# dialect: databricks
+REGEXP_LIKE(tbl.str_col, 'pattern');
+BOOLEAN;
+
+# dialect: databricks
+REGEXP_SUBSTR(tbl.str_col, 'pattern');
+VARCHAR;
+
+# dialect: databricks
+REGR_AVGX(tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_AVGX(tbl.int_col, tbl.int_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_AVGX(ALL tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_AVGX(DISTINCT tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_AVGX(tbl.double_col, tbl.double_col) OVER (PARTITION BY 1);
+DOUBLE;
+
+# dialect: hive
+tbl.bigint DIV tbl.bigint;
+BIGINT; 
 
 --------------------------------------
 -- BigQuery
@@ -1646,10 +1762,6 @@ NORMALIZE_AND_CASEFOLD('\u00ea', NFKC);
 STRING;
 
 # dialect: bigquery
-NORMALIZE_AND_CASEFOLD('\u00ea', NFKC);
-STRING;
-
-# dialect: bigquery
 OCTET_LENGTH("foo");
 BIGINT;
 
@@ -1863,14 +1975,6 @@ JSON;
 
 # dialect: bigquery
 JSON_ARRAY_APPEND(PARSE_JSON('["a", "b", "c"]'), '$', [1, 2], append_each_element => FALSE);
-JSON;
-
-# dialect: bigquery
-JSON_ARRAY_INSERT(PARSE_JSON('["a", ["b", "c"], "d"]'), '$[1]', 1);
-JSON;
-
-# dialect: bigquery
-JSON_ARRAY_INSERT(PARSE_JSON('["a", "b", "c"]'), '$[1]', [1, 2], insert_each_element => FALSE);
 JSON;
 
 # dialect: bigquery
@@ -2432,6 +2536,98 @@ DATETIME;
 # dialect: bigquery
 DATE_ADD(DATETIME '2008-12-25 15:30:00', INTERVAL 30 MINUTE);
 DATETIME;
+
+# dialect: bigquery
+DATE_ADD('2008-12-25', INTERVAL 5 DAY);
+DATE;
+
+# dialect: bigquery
+DATE_TRUNC('2008-12-25', MONTH);
+DATE;
+
+# dialect: bigquery
+DATETIME_TRUNC('2008-12-25', DAY);
+DATETIME;
+
+# dialect: bigquery
+DATETIME_TRUNC('2008-12-25 15:30:00', DAY);
+DATETIME;
+
+# dialect: bigquery
+TIMESTAMP_TRUNC('2008-12-25 15:30:00', DAY);
+TIMESTAMP;
+
+# dialect: bigquery
+TIMESTAMP_TRUNC('2008-12-25', DAY);
+TIMESTAMP;
+
+# dialect: bigquery
+DATE_SUB('2008-12-25', INTERVAL 1 MONTH);
+DATE;
+
+# dialect: bigquery
+DATE_SUB(DATE '2008-12-25', INTERVAL 1 MONTH);
+DATE;
+
+# dialect: bigquery
+DATE_SUB(DATETIME '2008-12-25 15:30:00', INTERVAL 1 DAY);
+DATETIME;
+
+# dialect: bigquery
+DATE_SUB(TIMESTAMP '2008-12-25 15:30:00', INTERVAL 1 HOUR);
+TIMESTAMP;
+
+# dialect: bigquery
+DATETIME_ADD('2008-12-25 15:30:00', INTERVAL 1 DAY);
+DATETIME;
+
+# dialect: bigquery
+DATETIME_SUB('2008-12-25 15:30:00', INTERVAL 1 DAY);
+DATETIME;
+
+# dialect: bigquery
+TIMESTAMP_ADD('2008-12-25 15:30:00', INTERVAL 1 HOUR);
+TIMESTAMP;
+
+# dialect: bigquery
+TIMESTAMP_SUB('2008-12-25 15:30:00', INTERVAL 1 HOUR);
+TIMESTAMP;
+
+# dialect: bigquery
+DATETIME_ADD(DATE '2008-12-25', INTERVAL 1 DAY);
+DATETIME;
+
+# dialect: bigquery
+DATETIME_ADD(TIMESTAMP '2008-12-25 15:30:00', INTERVAL 1 DAY);
+TIMESTAMP;
+
+# dialect: bigquery
+DATETIME_SUB(TIMESTAMP '2008-12-25 15:30:00', INTERVAL 1 DAY);
+TIMESTAMP;
+
+# dialect: bigquery
+TIMESTAMP_ADD(DATE '2008-12-25', INTERVAL 1 DAY);
+DATETIME;
+
+# dialect: bigquery
+TIMESTAMP_ADD(DATETIME '2008-12-25 15:30:00', INTERVAL 1 HOUR);
+DATETIME;
+
+# dialect: bigquery
+TIMESTAMP_SUB(DATETIME '2008-12-25 15:30:00', INTERVAL 1 HOUR);
+DATETIME;
+
+# dialect: bigquery
+TIME_ADD('08:50:48', INTERVAL 1 HOUR);
+TIME;
+
+# dialect: bigquery
+TIME_SUB('08:50:48', INTERVAL 1 HOUR);
+TIME;
+
+# dialect: bigquery
+TIME_TRUNC('08:50:48', HOUR);
+TIME;
 
 # dialect: bigquery
 UNIX_DATE(tbl.date_col);
@@ -4081,6 +4277,26 @@ DOUBLE;
 REGR_AVGY(tbl.decfloat_col, tbl.decfloat_col);
 DECFLOAT;
 
+# dialect: databricks
+REGR_AVGY(tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_AVGY(tbl.int_col, tbl.int_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_AVGY(ALL tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_AVGY(DISTINCT tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_AVGY(tbl.double_col, tbl.double_col) OVER (PARTITION BY 1);
+DOUBLE;
+
 # dialect: snowflake
 REGR_COUNT(tbl.double_col, tbl.double_col);
 DOUBLE;
@@ -4096,6 +4312,34 @@ DOUBLE;
 # dialect: snowflake
 REGR_COUNT(tbl.decfloat_col, tbl.decfloat_col);
 DECFLOAT;
+
+# dialect: databricks
+REGR_COUNT(tbl.double_col, tbl.double_col);
+BIGINT;
+
+# dialect: databricks
+REGR_COUNT(tbl.int_col, tbl.int_col);
+BIGINT;
+
+# dialect: databricks
+REGR_COUNT(ALL tbl.double_col, tbl.double_col);
+BIGINT;
+
+# dialect: databricks
+REGR_COUNT(DISTINCT tbl.double_col, tbl.double_col);
+BIGINT;
+
+# dialect: databricks
+REGR_COUNT(tbl.double_col, tbl.double_col) OVER (PARTITION BY 1);
+BIGINT;
+
+# dialect: spark, databricks
+GROUPING(tbl.str_col);
+TINYINT;
+
+# dialect: hive, spark2
+GROUPING(tbl.str_col);
+BIGINT;
 
 # dialect: snowflake
 REGR_INTERCEPT(tbl.double_col, tbl.double_col);
@@ -4113,6 +4357,26 @@ DOUBLE;
 REGR_INTERCEPT(tbl.decfloat_col, tbl.decfloat_col);
 DECFLOAT;
 
+# dialect: databricks
+REGR_INTERCEPT(tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_INTERCEPT(tbl.int_col, tbl.int_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_INTERCEPT(ALL tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_INTERCEPT(DISTINCT tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_INTERCEPT(tbl.double_col, tbl.double_col) OVER (PARTITION BY 1);
+DOUBLE;
+
 # dialect: snowflake
 REGR_R2(tbl.double_col, tbl.double_col);
 DOUBLE;
@@ -4128,6 +4392,26 @@ DOUBLE;
 # dialect: snowflake
 REGR_R2(tbl.decfloat_col, tbl.decfloat_col);
 DECFLOAT;
+
+# dialect: databricks
+REGR_R2(tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_R2(tbl.int_col, tbl.int_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_R2(ALL tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_R2(DISTINCT tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_R2(tbl.double_col, tbl.double_col) OVER (PARTITION BY 1);
+DOUBLE;
 
 # dialect: snowflake
 REGR_SXX(tbl.double_col, tbl.double_col);
@@ -4177,6 +4461,66 @@ DOUBLE;
 REGR_SYY(tbl.decfloat_col, tbl.decfloat_col);
 DECFLOAT;
 
+# dialect: databricks
+REGR_SXX(tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SXX(tbl.int_col, tbl.int_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SXX(ALL tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SXX(DISTINCT tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SXX(tbl.double_col, tbl.double_col) OVER (PARTITION BY 1);
+DOUBLE;
+
+# dialect: databricks
+REGR_SXY(tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SXY(tbl.int_col, tbl.int_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SXY(ALL tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SXY(DISTINCT tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SXY(tbl.double_col, tbl.double_col) OVER (PARTITION BY 1);
+DOUBLE;
+
+# dialect: databricks
+REGR_SYY(tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SYY(tbl.int_col, tbl.int_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SYY(ALL tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SYY(DISTINCT tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SYY(tbl.double_col, tbl.double_col) OVER (PARTITION BY 1);
+DOUBLE;
+
 # dialect: snowflake
 REGR_SLOPE(tbl.double_col, tbl.double_col);
 DOUBLE;
@@ -4192,6 +4536,82 @@ DOUBLE;
 # dialect: snowflake
 REGR_SLOPE(tbl.decfloat_col, tbl.decfloat_col);
 DECFLOAT;
+
+# dialect: databricks
+REGR_SLOPE(tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SLOPE(tbl.int_col, tbl.int_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SLOPE(ALL tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SLOPE(DISTINCT tbl.double_col, tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+REGR_SLOPE(tbl.double_col, tbl.double_col) OVER (PARTITION BY 1);
+DOUBLE;
+
+# dialect: databricks
+RINT(tbl.double_col);
+DOUBLE;
+
+# dialect: databricks
+RINT(tbl.float_col);
+DOUBLE;
+
+# dialect: databricks
+RINT(tbl.int_col);
+DOUBLE;
+
+# dialect: databricks
+RINT(tbl.bigint_col);
+DOUBLE;
+
+# dialect: databricks
+RPAD(tbl.str_col, 5);
+STRING;
+
+# dialect: databricks
+TO_CHAR(tbl.str_col, fmt);
+STRING;
+
+# dialect: spark
+TO_CHAR(tbl.str_col, fmt);
+STRING;
+
+# dialect: databricks
+RPAD(tbl.bin_col, 5);
+BINARY;
+
+# dialect: spark, databricks
+BITMAP_CONSTRUCT_AGG(tbl.int_col);
+BINARY;
+
+# dialect: databricks
+RTRIM(tbl.str_col);
+STRING;
+
+# dialect: databricks
+RTRIM('x', tbl.str_col);
+STRING;
+
+# dialect: databricks
+SEARCH(tbl.str_col, 'foo');
+BOOLEAN;
+
+# dialect: databricks
+SEARCH((tbl.str_col, tbl.str_col), 'foo');
+BOOLEAN;
+
+# dialect: databricks
+SEARCH(tbl.str_col, 'foo', mode => 'word');
+BOOLEAN;
 
 # dialect: snowflake
 REGR_VALX(NULL, 2.0);
@@ -4979,7 +5399,7 @@ DOUBLE;
 
 # dialect: snowflake
 SIGN(tbl.double_col);
-INT;
+DOUBLE;
 
 # dialect: snowflake
 SKEW(tbl.double_col);
@@ -6081,6 +6501,558 @@ VARCHAR;
 CURRENT_TIMESTAMP();
 DATETIME;
 
+# dialect: mysql
+REPLACE(tbl.str_col, tbl.str_col, tbl.str_col);
+VARCHAR;
+
+# dialect: mysql
+INSERT(tbl.str_col, tbl.int_col, tbl.int_col, tbl.str_col);
+VARCHAR;
+
+# dialect: mysql
+HEX(tbl.str_col);
+VARCHAR;
+
+# dialect: mysql
+LPAD(tbl.str_col, tbl.int_col, tbl.str_col);
+VARCHAR;
+
+# dialect: mysql
+LPAD(tbl.bin_col, tbl.int_col, tbl.str_col);
+BINARY;
+
+# dialect: mysql
+RPAD(tbl.str_col, tbl.int_col, tbl.str_col);
+VARCHAR;
+
+# dialect: mysql
+RPAD(tbl.bin_col, tbl.int_col, tbl.str_col);
+BINARY;
+
+# dialect: mysql
+LEFT(tbl.str_col, tbl.int_col);
+VARCHAR;
+
+# dialect: mysql
+LEFT(tbl.bin_col, tbl.int_col);
+BINARY;
+
+# dialect: mysql
+LOCALTIMESTAMP;
+DATETIME;
+
+# dialect: mysql
+LOCALTIMESTAMP();
+DATETIME;
+
+# dialect: mysql
+LOCALTIMESTAMP(3);
+DATETIME;
+
+# dialect: mysql
+REVERSE(tbl.str_col);
+VARCHAR;
+
+# dialect: mysql
+REVERSE(tbl.bin_col);
+BINARY;
+
+# dialect: mysql
+REVERSE(tbl.int_col);
+VARCHAR;
+
+# dialect: mysql
+FORMAT(tbl.double_col, tbl.int_col);
+VARCHAR;
+
+# dialect: mysql
+FORMAT(tbl.double_col, tbl.int_col, tbl.str_col);
+VARCHAR;
+
+# dialect: mysql
+MAKETIME(tbl.int_col, tbl.int_col, tbl.int_col);
+TIME;
+
+# dialect: mysql
+MAKETIME('12', '15', '30');
+TIME;
+
+# dialect: mysql
+MINUTE(tbl.timestamp_col);
+INT;
+
+# dialect: mysql
+MINUTE(tbl.str_col);
+INT;
+
+# dialect: mysql
+MINUTE(tbl.int_col);
+INT;
+
+# dialect: mysql
+RIGHT(tbl.str_col, tbl.int_col);
+VARCHAR;
+
+# dialect: mysql
+RIGHT(tbl.bin_col, tbl.int_col);
+BINARY;
+
+# dialect: mysql
+TRUNCATE(tbl.bigint_col, tbl.int_col);
+BIGINT;
+
+# dialect: mysql
+TRUNCATE(tbl.double_col, tbl.int_col);
+DOUBLE;
+
+# dialect: mysql
+TRUNCATE(tbl.str_col, tbl.int_col);
+DOUBLE;
+
+# dialect: mysql
+CONVERT_TZ('2024-01-01 12:00:00', '+00:00', '+05:30');
+DATETIME;
+
+# dialect: mysql
+UTC_DATE();
+DATE;
+
+# dialect: mysql
+UTC_TIME();
+TIME;
+
+# dialect: mysql
+UTC_TIME(6);
+TIME;
+
+# dialect: mysql
+UTC_TIMESTAMP();
+DATETIME;
+
+# dialect: mysql
+UTC_TIMESTAMP(6);
+DATETIME;
+
+# dialect: mysql
+SUBSTRING_INDEX(tbl.str_col, '.', tbl.int_col);
+VARCHAR;
+
+# dialect: mysql
+UNHEX(tbl.str_col);
+VARBINARY;
+
+# dialect: mysql
+UNHEX(tbl.bin_col);
+VARBINARY;
+
+# dialect: mysql
+UNHEX(tbl.int_col);
+VARBINARY;
+
+# dialect: mysql
+UNHEX(tbl.bigint_col);
+VARBINARY;
+
+# dialect: mysql
+REGEXP_SUBSTR(tbl.str_col, tbl.str_col);
+VARCHAR;
+
+# dialect: mysql
+REGEXP_SUBSTR(tbl.str_col, tbl.str_col, tbl.int_col);
+VARCHAR;
+
+# dialect: mysql
+REGEXP_SUBSTR(tbl.str_col, tbl.str_col, tbl.int_col, tbl.int_col);
+VARCHAR;
+
+# dialect: mysql
+REGEXP_SUBSTR(tbl.str_col, tbl.str_col, tbl.int_col, tbl.int_col, tbl.str_col);
+VARCHAR;
+
+# dialect: mysql
+REGEXP_REPLACE(tbl.str_col, tbl.str_col, tbl.str_col);
+LONGTEXT;
+
+# dialect: mysql
+REGEXP_REPLACE(tbl.str_col, tbl.str_col, tbl.str_col, tbl.int_col);
+LONGTEXT;
+
+# dialect: mysql
+REGEXP_REPLACE(tbl.str_col, tbl.str_col, tbl.str_col, tbl.int_col, tbl.int_col);
+LONGTEXT;
+
+# dialect: mysql
+REGEXP_REPLACE(tbl.str_col, tbl.str_col, tbl.str_col, tbl.int_col, tbl.int_col, tbl.str_col);
+LONGTEXT;
+
+# dialect: mysql
+REGEXP_REPLACE(tbl.str_col, tbl.bin_col, tbl.str_col);
+LONGBLOB;
+
+# dialect: mysql
+REGEXP_REPLACE(tbl.bin_col, tbl.str_col, tbl.bin_col);
+LONGBLOB;
+
+# dialect: mysql
+REGEXP_REPLACE(tbl.bin_col, tbl.bin_col, tbl.str_col);
+LONGBLOB;
+
+# dialect: mysql
+REGEXP_REPLACE(tbl.bin_col, tbl.bin_col, tbl.bin_col);
+LONGBLOB;
+
+# dialect: mysql
+REGEXP_REPLACE(tbl.bin_col, tbl.bin_col, tbl.bin_col, tbl.int_col);
+LONGBLOB;
+
+# dialect: mysql
+REGEXP_REPLACE(tbl.bin_col, tbl.bin_col, tbl.bin_col, tbl.int_col, tbl.int_col);
+LONGBLOB;
+
+# dialect: mysql
+REGEXP_REPLACE(tbl.bin_col, tbl.bin_col, tbl.bin_col, tbl.int_col, tbl.int_col, tbl.str_col);
+LONGBLOB;
+
+# dialect: mysql
+REGEXP_REPLACE(tbl.unknown_col, tbl.str_col, tbl.str_col);
+UNKNOWN;
+
+# dialect: mysql
+REGEXP_INSTR(tbl.str_col, tbl.str_col);
+BIGINT;
+
+# dialect: mysql
+REGEXP_INSTR(tbl.str_col, tbl.str_col, tbl.int_col);
+BIGINT;
+
+# dialect: mysql
+REGEXP_INSTR(tbl.str_col, tbl.str_col, tbl.int_col, tbl.int_col);
+BIGINT;
+
+# dialect: mysql
+REGEXP_INSTR(tbl.str_col, tbl.str_col, tbl.int_col, tbl.int_col, tbl.int_col);
+BIGINT;
+
+# dialect: mysql
+REGEXP_INSTR(tbl.str_col, tbl.str_col, tbl.int_col, tbl.int_col, tbl.int_col, tbl.str_col);
+BIGINT;
+
+# dialect: mysql
+REGEXP_INSTR(tbl.bin_col, tbl.bin_col);
+BIGINT;
+
+# dialect: mysql
+REGEXP_INSTR(tbl.bin_col, tbl.bin_col, tbl.int_col);
+BIGINT;
+
+# dialect: mysql
+REGEXP_INSTR(tbl.bin_col, tbl.bin_col, tbl.int_col, tbl.int_col);
+BIGINT;
+
+# dialect: mysql
+REGEXP_INSTR(tbl.bin_col, tbl.bin_col, tbl.int_col, tbl.int_col, tbl.int_col);
+BIGINT;
+
+# dialect: mysql
+REGEXP_INSTR(tbl.bin_col, tbl.bin_col, tbl.int_col, tbl.int_col, tbl.int_col, tbl.str_col);
+BIGINT;
+
+# dialect: mysql
+MATCH(tbl.str_col) AGAINST ('database');
+DOUBLE;
+
+# dialect: mysql
+MATCH(tbl.str_col) AGAINST ('database' IN BOOLEAN MODE);
+DOUBLE;
+
+# dialect: mysql
+MATCH(tbl.str_col) AGAINST ('database' WITH QUERY EXPANSION);
+DOUBLE;
+
+# dialect: mysql
+COMPRESS(CAST('test' AS TEXT));
+LONGBLOB;
+
+# dialect: mysql
+COMPRESS(CAST('test' AS MEDIUMTEXT));
+LONGBLOB;
+
+# dialect: mysql
+COMPRESS(CAST('test' AS LONGTEXT));
+LONGBLOB;
+
+# dialect: mysql
+COMPRESS(CAST('test' AS BLOB));
+LONGBLOB;
+
+# dialect: mysql
+COMPRESS(CAST('test' AS MEDIUMBLOB));
+LONGBLOB;
+
+# dialect: mysql
+COMPRESS(CAST('test' AS LONGBLOB));
+LONGBLOB;
+
+# dialect: mysql
+COMPRESS(CAST('{}' AS JSON));
+LONGBLOB;
+
+# dialect: mysql
+COMPRESS(CAST('test' AS TINYTEXT));
+BLOB;
+
+# dialect: mysql
+COMPRESS(CAST('test' AS CHAR));
+VARBINARY;
+
+# dialect: mysql
+COMPRESS(CAST('test' AS VARCHAR));
+VARBINARY;
+
+# dialect: mysql
+COMPRESS(CAST('test' AS BINARY));
+VARBINARY;
+
+# dialect: mysql
+COMPRESS(CAST('test' AS VARBINARY));
+VARBINARY;
+
+# dialect: mysql
+COMPRESS(CAST('test' AS TINYBLOB));
+VARBINARY;
+
+# dialect: mysql
+COMPRESS(CAST(1 AS INT));
+VARBINARY;
+
+# dialect: mysql
+COMPRESS(CAST(1 AS BIGINT));
+VARBINARY;
+
+# dialect: mysql
+COMPRESS(CAST(1.5 AS DECIMAL));
+VARBINARY;
+
+# dialect: mysql
+COMPRESS(CAST(1.5 AS DOUBLE));
+VARBINARY;
+
+# dialect: mysql
+COMPRESS(CAST('2024-01-01' AS DATE));
+VARBINARY;
+
+# dialect: mysql
+COMPRESS(CAST('2024-01-01 12:00:00' AS DATETIME));
+VARBINARY;
+
+# dialect: mysql
+COLLATION(tbl.str_col);
+VARCHAR;
+
+# dialect: mysql
+COLLATION(tbl.bin_col);
+VARCHAR;
+
+# dialect: mysql
+COLLATION(tbl.int_col);
+VARCHAR;
+
+# dialect: mysql
+COLLATION(tbl.date_col);
+VARCHAR;
+
+# dialect: mysql
+ST_Distance(tbl.geom_col, tbl.geom_col2);
+DOUBLE;
+
+# dialect: mysql
+ST_Distance(tbl.geom_col, tbl.geom_col2, 'metre');
+DOUBLE;
+
+# dialect: mysql
+BIT_AND(tbl.int_col);
+BIGINT UNSIGNED;
+
+# dialect: mysql
+BIT_AND(tbl.bin_col);
+VARBINARY;
+
+# dialect: mysql
+BIT_AND(tbl.int_col) OVER (ORDER BY tbl.int_col);
+BIGINT UNSIGNED;
+
+# dialect: mysql
+BIT_AND(tbl.bin_col) OVER (ORDER BY tbl.bin_col);
+VARBINARY;
+
+# dialect: mysql
+BIT_XOR(tbl.int_col);
+BIGINT UNSIGNED;
+
+# dialect: mysql
+BIT_XOR(tbl.bin_col);
+VARBINARY;
+
+# dialect: mysql
+BIT_XOR(tbl.int_col) OVER (ORDER BY tbl.int_col);
+BIGINT UNSIGNED;
+
+# dialect: mysql
+BIT_XOR(tbl.bin_col) OVER (ORDER BY tbl.bin_col);
+VARBINARY;
+
+# dialect: mysql
+BIT_OR(tbl.int_col);
+BIGINT UNSIGNED;
+
+# dialect: mysql
+BIT_OR(tbl.bin_col);
+VARBINARY;
+
+# dialect: mysql
+BIT_OR(tbl.int_col) OVER (ORDER BY tbl.int_col);
+BIGINT UNSIGNED;
+
+# dialect: mysql
+BIT_OR(tbl.bin_col) OVER (ORDER BY tbl.bin_col);
+VARBINARY;
+
+# dialect: mysql
+JSON_OBJECTAGG(tbl.int_col, tbl.int_col);
+JSON;
+
+# dialect: mysql
+JSON_OBJECTAGG(tbl.varchar_col, tbl.varchar_col);
+JSON;
+
+# dialect: mysql
+JSON_OBJECTAGG(tbl.int_col, tbl.int_col) OVER (ORDER BY tbl.int_col);
+JSON;
+
+# dialect: mysql
+JSON_OBJECTAGG(tbl.varchar_col, tbl.varchar_col) OVER (ORDER BY tbl.varchar_col);
+JSON;
+
+# dialect: mysql
+JSON_OBJECT(tbl.varchar_col, tbl.int_col);
+JSON;
+
+# dialect: mysql
+JSON_OBJECT(tbl.varchar_col, tbl.varchar_col);
+JSON;
+
+# dialect: mysql
+JSON_OBJECT(tbl.varchar_col, tbl.double_col);
+JSON;
+
+# dialect: mysql
+JSON_OBJECT(tbl.varchar_col, tbl.json_col);
+JSON;
+
+# dialect: mysql
+JSON_EXTRACT(tbl.json_col, '$.int_col');
+JSON;
+
+# dialect: mysql
+JSON_EXTRACT(tbl.json_col, '$.varchar_col');
+JSON;
+
+# dialect: mysql
+JSON_EXTRACT(tbl.json_col, '$.double_col');
+JSON;
+
+# dialect: mysql
+JSON_EXTRACT(tbl.json_col, '$.json_col');
+JSON;
+
+# dialect: mysql
+JSON_KEYS(tbl.json_col);
+JSON;
+
+# dialect: mysql
+JSON_KEYS(tbl.json_col, '$.json_col');
+JSON;
+
+# dialect: mysql
+JSON_TYPE(tbl.json_col);
+VARCHAR;
+
+# dialect: mysql
+JSON_TYPE(JSON_OBJECT(tbl.varchar_col, tbl.int_col));
+VARCHAR;
+
+# dialect: mysql
+JSON_TYPE(JSON_ARRAY(tbl.int_col, tbl.varchar_col));
+VARCHAR;
+
+# dialect: mysql
+JSON_ARRAY_APPEND(tbl.json_col, '$', tbl.int_col);
+JSON;
+
+# dialect: mysql
+JSON_ARRAY_APPEND(tbl.json_col, '$', tbl.varchar_col);
+JSON;
+
+# dialect: mysql
+JSON_ARRAY_APPEND(tbl.json_col, '$', tbl.double_col);
+JSON;
+
+# dialect: mysql
+JSON_ARRAY_APPEND(tbl.json_col, '$', tbl.json_col);
+JSON;
+
+# dialect: mysql
+JSON_ARRAY_INSERT(tbl.json_col, '$[0]', tbl.int_col);
+JSON;
+
+# dialect: mysql
+JSON_REMOVE(tbl.json_col, '$.a');
+JSON;
+
+# dialect: mysql
+JSON_SET(tbl.json_col, '$.a', tbl.int_col);
+JSON;
+
+# dialect: mysql
+GROUPING(tbl.int_col);
+BIGINT;
+
+# dialect: mysql
+GROUPING(tbl.str_col);
+BIGINT;
+
+# dialect: mysql
+UUID();
+VARCHAR;
+
+# dialect: mysql
+CURRENT_ROLE();
+LONGTEXT;
+
+# dialect: mysql
+LEAD(tbl.int_col) OVER (ORDER BY tbl.int_col);
+INT;
+
+# dialect: mysql
+LEAD(tbl.double_col) OVER (ORDER BY tbl.int_col);
+DOUBLE;
+
+# dialect: mysql
+LEAD(tbl.bin_col) OVER (ORDER BY tbl.int_col);
+BINARY;
+
+# dialect: mysql
+LAG(tbl.int_col) OVER (ORDER BY tbl.int_col);
+INT;
+
+# dialect: mysql
+LAG(tbl.str_col) OVER (ORDER BY tbl.int_col);
+VARCHAR;
+
+# dialect: mysql
+LAG(tbl.date_col) OVER (ORDER BY tbl.int_col);
+DATE;
+
 --------------------------------------
 -- DuckDB
 --------------------------------------
@@ -6238,6 +7210,22 @@ FORMAT('Benchmark "{}" took {} seconds', 'CSV', 42);
 VARCHAR;
 
 # dialect: duckdb
+DECODE(tbl.str_col);
+VARCHAR;
+
+# dialect: duckdb
+ENCODE(tbl.str_col);
+VARBINARY;
+
+# dialect: duckdb
+UNHEX(tbl.str_col);
+VARBINARY;
+
+# dialect: duckdb
+FROM_HEX(tbl.str_col);
+VARBINARY;
+
+# dialect: duckdb
 QUARTER(tbl.date_col);
 BIGINT;
 
@@ -6345,6 +7333,282 @@ BIGINT;
 EXTRACT('month' FROM tbl.timestamp_col);
 BIGINT;
 
+# dialect: duckdb
+REGEXP_FULL_MATCH(tbl.str_col, 'a');
+BOOLEAN;
+
+# dialect: duckdb
+tbl.str_col ~ 'a';
+BOOLEAN;
+
+# dialect: duckdb
+LIST_HAS_ANY(tbl.array_col, tbl.array_col);
+BOOLEAN;
+
+# dialect: duckdb
+tbl.array_col && tbl.array_col;
+BOOLEAN;
+
+# dialect: duckdb
+CURRENT_ROLE();
+VARCHAR;
+
+# dialect: duckdb
+BIT_AND(tbl.int_col);
+INTEGER;
+
+# dialect: duckdb
+BIT_AND(tbl.bigint_col);
+BIGINT;
+
+# dialect: duckdb
+BIT_AND(tbl.bit_col);
+BIT;
+
+# dialect: duckdb
+BIT_OR(tbl.int_col);
+INTEGER;
+
+# dialect: duckdb
+BIT_OR(tbl.bigint_col);
+BIGINT;
+
+# dialect: duckdb
+BIT_OR(tbl.bit_col);
+BIT;
+
+# dialect: duckdb
+BIT_XOR(tbl.int_col);
+INTEGER;
+
+# dialect: duckdb
+BIT_XOR(tbl.bigint_col);
+BIGINT;
+
+# dialect: duckdb
+BIT_XOR(tbl.bit_col);
+BIT;
+
+# dialect: duckdb
+Mode(tbl.int_col);
+INT;
+
+# dialect: duckdb
+Mode(tbl.str_col);
+VARCHAR;
+
+# dialect: duckdb
+Mode(tbl.date_col);
+DATE;
+
+--------------------------------------
+-- Postgres
+--------------------------------------
+
+# dialect: postgres
+tbl.str_col ~ 'a';
+BOOLEAN;
+
+# dialect: postgres
+tbl.str_col ~* 'a';
+BOOLEAN;
+
+# dialect: postgres
+tbl.array_col @> tbl.array_col;
+BOOLEAN;
+
+# dialect: postgres
+tbl.array_col <@ tbl.array_col;
+BOOLEAN;
+
+# dialect: postgres
+tbl.array_col && tbl.array_col;
+BOOLEAN;
+
+# dialect: postgres
+tbl.obj_col ? 'a';
+BOOLEAN;
+
+# dialect: postgres
+tbl.obj_col ?& tbl.array_col;
+BOOLEAN;
+
+# dialect: postgres
+tbl.obj_col ?| tbl.array_col;
+BOOLEAN;
+
+# dialect: postgres
+INT4RANGE(1, 2) -|- INT4RANGE(2, 3);
+BOOLEAN;
+
+# dialect: postgres
+INT4RANGE(1, 2) &< INT4RANGE(2, 3);
+BOOLEAN;
+
+# dialect: postgres
+INT4RANGE(1, 2) &> INT4RANGE(2, 3);
+BOOLEAN;
+
+# dialect: postgres
+(tbl.date_col, tbl.date_col) OVERLAPS (tbl.date_col, tbl.date_col);
+BOOLEAN;
+
+# dialect: postgres
+LEFT(tbl.str_col, tbl.int_col);
+TEXT;
+
+# dialect: postgres
+RPAD(tbl.str_col, 10, 'x');
+TEXT;
+
+# dialect: postgres
+TO_HEX(2147483647);
+TEXT;
+
+# dialect: postgres
+SPLIT_PART(tbl.str_col, '~@~', 2);
+TEXT;
+
+# dialect: postgres
+NORMALIZE(tbl.str_col);
+TEXT;
+
+# dialect: postgres
+WIDTH_BUCKET(5, 1, 10, 5);
+INT;
+
+# dialect: postgres
+TO_NUMBER('123.45', '999.99');
+NUMERIC;
+
+# dialect: postgres
+FORMAT('Hello %s, %1$s', 'World');
+TEXT;
+
+# dialect: postgres
+ENCODE(tbl.bin_col, 'base64');
+TEXT;
+
+# dialect: postgres
+RIGHT(tbl.str_col, tbl.int_col);
+TEXT;
+
+# dialect: postgres
+OVERLAY(tbl.str_col PLACING tbl.str_col FROM tbl.int_col FOR tbl.int_col);
+TEXT;
+
+# dialect: postgres
+REVERSE(tbl.str_col);
+TEXT;
+
+# dialect: postgres
+DECODE(tbl.str_col, 'base64');
+VARBINARY;
+
+# dialect: postgres
+MAKE_TIME(tbl.int_col, tbl.int_col, tbl.double_col);
+TIME;
+
+# dialect: postgres
+REGEXP_REPLACE(tbl.str_col, '[0-9]+', '');
+TEXT;
+
+# dialect: postgres
+REGEXP_REPLACE(tbl.str_col, '[0-9]+', '', 'g');
+TEXT;
+
+# dialect: postgres
+REGEXP_REPLACE(tbl.str_col, '.', 'X', 3);
+TEXT;
+
+# dialect: postgres
+REGEXP_REPLACE(tbl.str_col, '.', 'X', 3, 2);
+TEXT;
+
+# dialect: postgres
+REGEXP_REPLACE(tbl.str_col, '.', 'X', 3, 2, 'i');
+TEXT;
+
+# dialect: postgres
+REGEXP_REPLACE(string => tbl.str_col, pattern => 'l', replacement => 'XX');
+TEXT;
+
+# dialect: postgres
+REGEXP_REPLACE(string => tbl.str_col, pattern => 'l', replacement => 'XX', flags => 'g');
+TEXT;
+
+# dialect: postgres
+REGEXP_REPLACE(string => tbl.str_col, pattern => 'l', replacement => 'XX', start => 1);
+TEXT;
+
+# dialect: postgres
+REGEXP_REPLACE(string => tbl.str_col, pattern => 'l', replacement => 'XX', start => 1, "N" => 2);
+TEXT;
+
+# dialect: postgres
+REGEXP_REPLACE(string => tbl.str_col, pattern => 'l', replacement => 'XX', start => 1, "N" => 2, flags => 'i');
+TEXT;
+
+# dialect: postgres
+MAKE_TIMESTAMP(tbl.int_col, tbl.int_col, tbl.int_col, tbl.int_col, tbl.int_col, tbl.double_col);
+TIMESTAMP;
+
+# dialect: postgres
+BIT_AND(tbl.int_col);
+INT;
+
+# dialect: postgres
+BIT_AND(tbl.bigint_col);
+BIGINT;
+
+# dialect: postgres
+BIT_AND(tbl.smallint_col);
+SMALLINT;
+
+# dialect: postgres
+BIT_AND(tbl.bit_col);
+BIT;
+
+# dialect: postgres
+BIT_OR(tbl.int_col);
+INT;
+
+# dialect: postgres
+BIT_OR(tbl.bigint_col);
+BIGINT;
+
+# dialect: postgres
+BIT_OR(tbl.smallint_col);
+SMALLINT;
+
+# dialect: postgres
+BIT_OR(tbl.bit_col);
+BIT;
+
+# dialect: postgres
+BIT_XOR(tbl.int_col);
+INT;
+
+# dialect: postgres
+BIT_XOR(tbl.bigint_col);
+BIGINT;
+
+# dialect: postgres
+BIT_XOR(tbl.smallint_col);
+SMALLINT;
+
+# dialect: postgres
+BIT_XOR(tbl.bit_col);
+BIT;
+
+# dialect: postgres
+LOCALTIMESTAMP;
+TIMESTAMP;
+
+# dialect: postgres
+REPLACE(tbl.str_col, tbl.str_col, tbl.str_col);
+TEXT;
+
 --------------------------------------
 -- Presto / Trino
 --------------------------------------
@@ -6357,7 +7621,7 @@ VARBINARY;
 LEVENSHTEIN_DISTANCE(tbl.str_col, tbl.str_col);
 BIGINT;
 
-# dialect: presto, trino
+# dialect: presto, trino, athena
 LENGTH(tbl.str_col);
 BIGINT;
 
@@ -6365,7 +7629,7 @@ BIGINT;
 POSITION(tbl.str_col IN tbl.str_col);
 BIGINT;
 
-# dialect: presto, trino
+# dialect: presto, trino, athena
 STRPOS(tbl.str_col, tbl.str_col);
 BIGINT;
 
@@ -6389,6 +7653,14 @@ BIGINT;
 WIDTH_BUCKET(tbl.double_col, tbl.array_col);
 BIGINT;
 
+# dialect: athena
+FLOOR(2.5);
+DOUBLE;
+
+# dialect: athena
+CEIL(5.5);
+DOUBLE;
+
 # dialect: trino
 ARRAY_FIRST(ARRAY['a', 'b'], x -> x = 'b');
 VARCHAR;
@@ -6400,6 +7672,23 @@ VARCHAR;
 # dialect: clickhouse
 MD5(tbl.str_col);
 FIXEDSTRING(16);
+
+# dialect: clickhouse
+CORR(tbl.int_col, tbl.int_col);
+FLOAT64;
+
+# dialect: clickhouse
+CORR(tbl.float_col, tbl.float_col);
+FLOAT64;
+
+# dialect: clickhouse
+CORR(tbl.int_col, tbl.float_col);
+FLOAT64;
+
+# dialect: clickhouse
+CORR(tbl.float_col, tbl.int_col);
+FLOAT64;
+
 --------------------------------------
 -- IGNORE NULLS / RESPECT NULLS
 --------------------------------------
@@ -6542,6 +7831,22 @@ DOUBLE;
 # dialect: hive, spark2, spark, databricks
 PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY tbl.int_col);
 DOUBLE;
+
+# dialect: spark2, spark, databricks
+ABS(tbl.int_col);
+INT;
+
+# dialect: spark2, spark, databricks
+ABS(tbl.bigint_col);
+BIGINT;
+
+# dialect: spark2, spark, databricks
+ABS(tbl.double_col);
+DOUBLE;
+
+# dialect: spark2, spark, databricks
+ABS(tbl.float_col);
+FLOAT;
 
 # dialect: duckdb
 QUANTILE_DISC(tbl.int_col, 0.5);

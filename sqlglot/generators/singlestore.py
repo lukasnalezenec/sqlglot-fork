@@ -13,11 +13,12 @@ from sqlglot.dialects.dialect import (
     timestamptrunc_sql,
     date_add_interval_sql,
     timestampdiff_sql,
+    remove_ts_or_ds_to_date,
 )
 from sqlglot.expressions import DataType
 from sqlglot import generator
 from sqlglot.generator import unsupported_args
-from sqlglot.generators.mysql import MySQLGenerator, _remove_ts_or_ds_to_date, date_add_sql
+from sqlglot.generators.mysql import MySQLGenerator, date_add_sql
 
 
 def _unicode_substitute(m: re.Match[str]) -> str:
@@ -26,6 +27,7 @@ def _unicode_substitute(m: re.Match[str]) -> str:
 
 class SingleStoreGenerator(MySQLGenerator):
     SUPPORTS_UESCAPE = False
+    SUPPORTS_ALTER_COLUMN_NULLABILITY = False
     NULL_ORDERING_SUPPORTED: bool | None = True
     MATCH_AGAINST_TABLE_PREFIX: str | None = "TABLE "
     STRUCT_DELIMITER = ("(", ")")
@@ -121,7 +123,7 @@ class SingleStoreGenerator(MySQLGenerator):
             f"(DATE_FORMAT({self.sql(e, 'this')}, {self.dialect.DATEINT_FORMAT}) :> INT)"
         ),
         exp.Time: unsupported_args("zone")(lambda self, e: f"{self.sql(e, 'this')} :> TIME"),
-        exp.DatetimeAdd: _remove_ts_or_ds_to_date(date_add_sql("ADD")),
+        exp.DatetimeAdd: remove_ts_or_ds_to_date(date_add_sql("ADD")),
         exp.DatetimeTrunc: unsupported_args("zone")(timestamptrunc_sql()),
         exp.DatetimeSub: date_add_interval_sql("DATE", "SUB"),
         exp.DatetimeDiff: timestampdiff_sql,
@@ -191,7 +193,6 @@ class SingleStoreGenerator(MySQLGenerator):
                 e.args.get("error_tolerance"),
             )
         ),
-        exp.Variance: rename_func("VAR_SAMP"),
         exp.VariancePop: rename_func("VAR_POP"),
         exp.Xor: bool_xor_sql,
         exp.Cbrt: lambda self, e: self.sql(
@@ -204,7 +205,6 @@ class SingleStoreGenerator(MySQLGenerator):
             exp.Mul(this=self.func("LENGTH", e.this), expression=e.args.get("times")),
             e.this,
         ),
-        exp.IsAscii: lambda self, e: f"({self.sql(e, 'this')} RLIKE '^[\x00-\x7f]*$')",
         exp.MD5Digest: lambda self, e: self.func("UNHEX", self.func("MD5", e.this)),
         exp.Contains: rename_func("INSTR"),
         exp.RegexpExtractAll: unsupported_args("position", "occurrence", "group")(
@@ -1423,6 +1423,11 @@ class SingleStoreGenerator(MySQLGenerator):
         "zone",
     }
 
+    def isascii_sql(self, expression: exp.IsAscii) -> str:
+        return self.sql(
+            exp.paren(expression.this.rlike(exp.Literal.string("^[\x00-\x7f]*$")), copy=False)
+        )
+
     def jsonextractscalar_sql(self, expression: exp.JSONExtractScalar) -> str:
         json_type = expression.args.get("json_type")
         func_name = "JSON_EXTRACT_JSON" if json_type is None else f"JSON_EXTRACT_{json_type}"
@@ -1451,6 +1456,17 @@ class SingleStoreGenerator(MySQLGenerator):
             res = exp.Cast(this=res, to=returning)
 
         return self.sql(res)
+
+    def withingroup_sql(self, expression: exp.WithinGroup) -> str:
+        # SingleStore includes trailing NULLs in percentile calculations, so we sort them first
+        if isinstance(expression.this, (exp.PercentileCont, exp.PercentileDisc)) and isinstance(
+            expression.expression, exp.Order
+        ):
+            expression = expression.copy()
+            for ordered in expression.expression.expressions:
+                ordered.set("nulls_first", True)
+
+        return super().withingroup_sql(expression)
 
     def all_sql(self, expression: exp.All) -> str:
         self.unsupported("ALL subquery predicate is not supported in SingleStore")
@@ -1516,7 +1532,12 @@ class SingleStoreGenerator(MySQLGenerator):
 
     def collate_sql(self, expression: exp.Collate) -> str:
         # SingleStore does not support setting a collation for column in the SELECT query,
-        # so we cast column to a LONGTEXT type with specific collation
+        # so we cast column to a LONGTEXT type with specific collation. If the cast is
+        # already there (e.g. when regenerating previously generated SQL), don't add
+        # another one, so that generation stays idempotent.
+        this = expression.this
+        if isinstance(this, exp.Cast) and this.to.this == exp.DType.LONGTEXT:
+            return self.binary(expression, "COLLATE")
         return self.binary(expression, ":> LONGTEXT COLLATE")
 
     def currentdate_sql(self, expression: exp.CurrentDate) -> str:
@@ -1584,7 +1605,7 @@ class SingleStoreGenerator(MySQLGenerator):
         return f"CHANGE {old_column} {new_column}"
 
     def altercolumn_sql(self, expression: exp.AlterColumn) -> str:
-        for arg_name in ("drop", "comment", "allow_null", "visible", "using"):
+        for arg_name in ("drop", "comment", "visible", "using"):
             if expression.args.get(arg_name):
                 self.unsupported(f"ALTER COLUMN does not support {arg_name}")
         alter = super().altercolumn_sql(expression)

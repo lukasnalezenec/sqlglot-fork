@@ -5,6 +5,12 @@ from __future__ import annotations
 from sqlglot.expressions.core import Expression, Func, AggFunc, Binary
 
 
+class Agg(Expression, AggFunc):
+    @property
+    def output_name(self) -> str:
+        return self.this.name
+
+
 class AIAgg(Expression, AggFunc):
     arg_types = {"this": True, "expression": True}
     _sql_names = ["AI_AGG"]
@@ -69,7 +75,7 @@ class ArgMin(Expression, AggFunc):
 
 
 class ArrayAgg(Expression, AggFunc):
-    arg_types = {"this": True, "nulls_excluded": False}
+    arg_types = {"this": True, "nulls_excluded": False, "null_on_empty": False}
 
 
 class ArrayConcatAgg(Expression, AggFunc):
@@ -102,6 +108,7 @@ class Count(Expression, AggFunc):
 
 class CountIf(Expression, AggFunc):
     _sql_names = ["COUNT_IF", "COUNTIF"]
+    arg_types = {"this": True, "zero_on_all_null": False}
 
 
 class CovarPop(Expression, AggFunc):
@@ -131,7 +138,13 @@ class FirstValue(Expression, AggFunc):
 
 
 class GroupConcat(Expression, AggFunc):
-    arg_types = {"this": True, "separator": False, "on_overflow": False}
+    arg_types = {
+        "this": True,
+        "separator": False,
+        "on_overflow": False,
+        "null_separator_is_empty": False,
+        "empty_string_on_empty": False,
+    }
 
 
 class Grouping(Expression, AggFunc):
@@ -173,7 +186,7 @@ class LogicalOr(Expression, AggFunc):
 
 
 class Max(Expression, AggFunc):
-    arg_types = {"this": True, "expressions": False}
+    arg_types = {"this": True, "expressions": False, "count": False}
     is_var_len_args = True
 
 
@@ -182,7 +195,7 @@ class Median(Expression, AggFunc):
 
 
 class Min(Expression, AggFunc):
-    arg_types = {"this": True, "expressions": False}
+    arg_types = {"this": True, "expressions": False, "count": False}
     is_var_len_args = True
 
 
@@ -255,19 +268,19 @@ class RegrAvgy(Expression, AggFunc):
 
 
 class RegrCount(Expression, AggFunc):
-    arg_types = {"this": True, "expression": True}
+    arg_types = {"this": True, "expression": False}
 
 
 class RegrIntercept(Expression, AggFunc):
-    arg_types = {"this": True, "expression": True}
+    arg_types = {"this": True, "expression": False}
 
 
 class RegrR2(Expression, AggFunc):
-    arg_types = {"this": True, "expression": True}
+    arg_types = {"this": True, "expression": False}
 
 
 class RegrSlope(Expression, AggFunc):
-    arg_types = {"this": True, "expression": True}
+    arg_types = {"this": True, "expression": False}
 
 
 class RegrSxx(Expression, AggFunc):
@@ -315,6 +328,8 @@ class Sum(Expression, AggFunc):
 
 
 class Variance(Expression, AggFunc):
+    # single_value_returns_zero: Oracle's VARIANCE returns 0 instead of NULL for a single value
+    arg_types = {"this": True, "single_value_returns_zero": False}
     _sql_names = ["VARIANCE", "VARIANCE_SAMP", "VAR_SAMP"]
 
 

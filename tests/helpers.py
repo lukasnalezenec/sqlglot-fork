@@ -4,6 +4,10 @@ FILE_DIR = os.path.dirname(__file__)
 FIXTURES_DIR = os.path.join(FILE_DIR, "fixtures")
 
 
+def is_compiled(module):
+    return not getattr(module, "__file__", ".py").endswith(".py")
+
+
 def _filter_comments(s):
     return "\n".join([line for line in s.splitlines() if line and not line.startswith("--")])
 
@@ -29,7 +33,12 @@ def assert_logger_contains(message, logger, level="error"):
 
 def load_sql_fixtures(filename):
     with open(os.path.join(FIXTURES_DIR, filename), encoding="utf-8") as f:
-        yield from _filter_comments(f.read()).splitlines()
+        lines = []
+        for line in _filter_comments(f.read()).splitlines():
+            lines.append(line)
+            if not line.startswith("#"):
+                yield "\n".join(lines)
+                lines.clear()
 
 
 def load_sql_fixture_pairs(filename):

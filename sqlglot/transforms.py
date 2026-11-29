@@ -213,6 +213,13 @@ def eliminate_qualify(expression: exp.Expr) -> exp.Expr:
     corresponding expression to avoid creating invalid column references.
     """
     if isinstance(expression, exp.Select) and expression.args.get("qualify"):
+        parent = expression.parent
+        if isinstance(parent, exp.Insert) and isinstance(parent.parent, exp.MultitableInserts):
+            # A FROM-first multi-table INSERT branch shares its parent's FROM, so it can't be wrapped
+            raise UnsupportedError(
+                "QUALIFY is not supported in a FROM-first multi-table INSERT branch"
+            )
+
         taken = set(expression.named_selects)
         for select in expression.selects:
             if not select.alias_or_name:
@@ -252,7 +259,12 @@ def eliminate_qualify(expression: exp.Expr) -> exp.Expr:
                     qualify_filters = column
                 else:
                     select_candidate.replace(column)
-            elif select_candidate.name not in expression.named_selects:
+            elif select_candidate.name not in expression.named_selects and not (
+                select_candidate.find_ancestor(exp.Window)
+            ):
+                # A column that is only read by a window function is computed by the window
+                # itself, so projecting it in the subquery is redundant and can even produce
+                # invalid SQL, e.g. when the query is grouped
                 expression.select(select_candidate.copy(), copy=False)
 
         return outer_selects.from_(expression.subquery(alias="_t", copy=False), copy=False).where(
@@ -273,6 +285,38 @@ def remove_precision_parameterized_types(expression: exp.Expr) -> exp.Expr:
         )
 
     return expression
+
+
+def unnest_with_offset(
+    expression: exp.Unnest,
+    *,
+    require_alias: bool = False,
+    input_columns: tuple[str, str] | None = None,
+) -> exp.Subquery | None:
+    """Expose zero-based offsets from UNNEST WITH ORDINALITY."""
+    offset = expression.args.get("offset")
+    alias = expression.args.get("alias")
+    if (
+        expression.args.get("offset_base") == 0
+        and isinstance(offset, exp.Identifier)
+        and alias
+        and len(alias.columns) == 1
+        and len(expression.expressions) == 1
+        and not expression.args.get("explode_array")
+    ):
+        unnest: exp.Expr = exp.Unnest(expressions=expression.expressions, offset=True)
+        if input_columns:
+            unnest = unnest.as_("_u", table=input_columns, copy=False)
+        value_name, ordinality_name = input_columns or ("unnest", "ordinality")
+        value = exp.column(value_name).as_(alias.columns[0])
+        value.add_comments(alias.comments)
+        query = exp.select(value, (exp.column(ordinality_name) - 1).as_(offset)).from_(
+            unnest, copy=False
+        )
+        table_alias = alias.this or (alias.columns[0] if require_alias else None)
+        return query.subquery(table_alias, copy=False)
+
+    return None
 
 
 def unqualify_unnest(expression: exp.Expr) -> exp.Expr:
@@ -401,12 +445,13 @@ def unnest_to_explode(
 
 def explode_projection_to_unnest(
     index_offset: int = 0,
+    unnest_map: bool = False,
 ) -> t.Callable[[exp.Expr], exp.Expr]:
     """Convert explode/posexplode projections into unnests."""
 
     def _explode_projection_to_unnest(expression: exp.Expr) -> exp.Expr:
         if isinstance(expression, exp.Select):
-            from sqlglot.optimizer.scope import Scope
+            from sqlglot.optimizer.scope import Scope, find_in_scope
 
             taken_select_names = set(expression.named_selects)
             taken_source_names = {name for name, _ in Scope(expression).references}
@@ -428,9 +473,49 @@ def explode_projection_to_unnest(
 
             # we use list here because expression.selects is mutated inside the loop
             for select in list(expression.selects):
-                explode = select.find(exp.Explode)
+                explode = find_in_scope(select, exp.Explode)
 
                 if explode:
+                    if (
+                        unnest_map
+                        and type(explode) is exp.Explode
+                        and explode.this.is_type(exp.DType.MAP)
+                        and (select is explode or isinstance(select, exp.Aliases))
+                    ):
+                        map_key_alias: t.Any
+                        map_value_alias: t.Any
+                        if isinstance(select, exp.Aliases):
+                            map_key_alias, map_value_alias = select.aliases
+                        else:
+                            map_key_alias = new_name(taken_select_names, "key")
+                            map_value_alias = new_name(taken_select_names, "value")
+                        map_unnest_source = new_name(taken_source_names, "_u")
+
+                        map_key_select = select.replace(
+                            exp.column(map_key_alias, table=map_unnest_source).as_(map_key_alias)
+                        )
+
+                        expressions = expression.expressions
+                        expressions.insert(
+                            expressions.index(map_key_select) + 1,
+                            exp.column(map_value_alias, table=map_unnest_source).as_(
+                                map_value_alias
+                            ),
+                        )
+                        expression.set("expressions", expressions)
+
+                        unnest = exp.alias_(
+                            exp.Unnest(expressions=[explode.this.copy()]),
+                            map_unnest_source,
+                            table=[map_key_alias, map_value_alias],
+                        )
+                        if expression.args.get("from_"):
+                            expression.join(unnest, copy=False, join_type="CROSS")
+                        else:
+                            expression.from_(unnest, copy=False)
+
+                        continue
+
                     pos_alias: t.Any = ""
                     explode_alias: t.Any = ""
 
@@ -443,7 +528,7 @@ def explode_projection_to_unnest(
                         alias = select.replace(exp.alias_(select.this, "", copy=False))
                     else:
                         alias = select.replace(exp.alias_(select, ""))
-                        explode = alias.find(exp.Explode)
+                        explode = find_in_scope(alias, exp.Explode)
                         assert explode
 
                     is_posexplode = isinstance(explode, exp.Posexplode)
@@ -644,7 +729,6 @@ def eliminate_full_outer_join(expression: exp.Expr) -> exp.Expr:
 
         if len(full_outer_joins) == 1:
             expression_copy = expression.copy()
-            expression.set("limit", None)
             index, full_outer_join = full_outer_joins[0]
 
             tables = (expression.args["from_"].alias_or_name, full_outer_join.alias_or_name)
@@ -661,10 +745,15 @@ def eliminate_full_outer_join(expression: exp.Expr) -> exp.Expr:
             )
             expression_copy.args["joins"][index].set("side", "right")
             expression_copy = expression_copy.where(exp.Exists(this=anti_join_clause).not_())
-            expression_copy.set("with_", None)  # remove CTEs from RIGHT side
-            expression.set("order", None)  # remove order by from LEFT side
 
-            return exp.union(expression, expression_copy, copy=False, distinct=False)
+            union = exp.union(expression, expression_copy, copy=False, distinct=False)
+            for arg in ("with_", "order", "limit", "offset"):
+                value = expression.args.get(arg)
+                if value:
+                    expression.set(arg, None)
+                    expression_copy.set(arg, None)
+                    union.set(arg, value)
+            return union
 
     return expression
 
@@ -709,12 +798,13 @@ def move_ctes_to_top_level(expression: E) -> E:
 
 
 def ensure_bools(expression: exp.Expr) -> exp.Expr:
-    """Converts numeric values used in conditions into explicit boolean expressions."""
+    """Converts numeric values and boolean casts in conditions into explicit comparisons."""
     from sqlglot.optimizer.canonicalize import ensure_bools
 
     def _ensure_bool(node: exp.Expr) -> None:
         if (
             node.is_number
+            or (isinstance(node, exp.Cast) and node.is_type(exp.DType.BOOLEAN))
             or (
                 not isinstance(node, exp.SubqueryPredicate)
                 and node.is_type(exp.DType.UNKNOWN, *exp.DataType.NUMERIC_TYPES)
@@ -738,11 +828,28 @@ def unqualify_columns(expression: exp.Expr) -> exp.Expr:
     return expression
 
 
+def unqualify_pivot_fields(expression: exp.Expr) -> exp.Expr:
+    """
+    Some dialects only accept simple column names in a (UN)PIVOT's FOR clause and IN-list
+    (Oracle raises ORA-01748), even though the aggregate itself may stay qualified.
+
+    Example:
+        >>> from sqlglot import parse_one
+        >>> expr = parse_one("SELECT * FROM tbl PIVOT (SUM(tbl.sales) FOR tbl.quarter IN ('Q1', 'Q2'))")
+        >>> print(unqualify_pivot_fields(expr).sql(dialect="spark"))
+        SELECT * FROM tbl PIVOT(SUM(tbl.sales) FOR quarter IN ('Q1', 'Q2'))
+    """
+    if isinstance(expression, exp.Pivot):
+        expression.set("fields", [unqualify_columns(field) for field in expression.fields])
+
+    return expression
+
+
 def remove_unique_constraints(expression: exp.Expr) -> exp.Expr:
     assert isinstance(expression, exp.Create)
     for constraint in expression.find_all(exp.UniqueColumnConstraint):
-        if constraint.parent:
-            constraint.parent.pop()
+        parent = constraint.parent
+        (parent if isinstance(parent, (exp.ColumnConstraint, exp.Constraint)) else constraint).pop()
 
     return expression
 
@@ -981,33 +1088,53 @@ def any_to_exists(expression: exp.Expr) -> exp.Expr:
     return expression
 
 
-def eliminate_window_clause(expression: exp.Expr) -> exp.Expr:
-    """Eliminates the `WINDOW` query clause by inling each named window."""
-    windows: list[exp.Expr] | None = expression.args.get("windows")
+def eliminate_window_clause(
+    expression: exp.Expr,
+    should_inline: t.Callable[[exp.Window, exp.Window], bool] | None = None,
+) -> exp.Expr:
+    """Inline named windows. If provided, should_inline takes a use and its resolved definition."""
+    windows: list[exp.Window] | None = expression.args.get("windows")
     if isinstance(expression, exp.Select) and windows is not None:
         from sqlglot.optimizer.scope import find_all_in_scope
 
         expression.set("windows", None)
+        definitions: dict[str, exp.Window] = {}
 
-        window_expression: dict[str, exp.Expr] = {}
-
-        def _inline_inherited_window(window: exp.Expr) -> None:
-            inherited_window = window_expression.get(window.alias.lower())
-            if not inherited_window:
-                return
-
+        def _inline(window: exp.Window, inherited: exp.Window) -> None:
             window.set("alias", None)
             for key in ("partition_by", "order", "spec"):
-                arg: exp.Expr | None = inherited_window.args.get(key)
+                arg = inherited.args.get(key)
                 if arg is not None:
-                    window.set(key, arg.copy())
+                    window.set(
+                        key, [e.copy() for e in arg] if isinstance(arg, list) else arg.copy()
+                    )
 
         for window in windows:
-            _inline_inherited_window(window)
-            window_expression[window.name.lower()] = window
+            if inherited := definitions.get(window.alias.lower()):
+                if should_inline:
+                    window = window.copy()
+                _inline(window, inherited)
+            definitions[window.name.lower()] = window
 
+        keep = set()
+        inlined = set()
         for window in find_all_in_scope(expression, exp.Window):
-            _inline_inherited_window(window)
+            if inherited := definitions.get(window.alias.lower()):
+                if should_inline is None or should_inline(window, inherited):
+                    inlined.add(window.alias.lower())
+                    _inline(window, inherited)
+                else:
+                    keep.add(window.alias.lower())
+
+        if should_inline:
+            retained = []
+            for window in reversed(windows):
+                if window.name.lower() in inlined and window.name.lower() not in keep:
+                    inlined.add(window.alias.lower())
+                else:
+                    retained.append(window)
+                    keep.add(window.alias.lower())
+            expression.set("windows", retained[::-1] or None)
 
     return expression
 
@@ -1042,25 +1169,30 @@ def inherit_struct_field_names(expression: exp.Expr) -> exp.Expr:
     ):
         field_names: list[exp.Identifier] = [fld.this for fld in first_item.expressions]
 
-        # Apply field names to subsequent structs that don't have them
-        for struct in expression.expressions[1:]:
-            if not isinstance(struct, exp.Struct) or len(struct.expressions) != len(field_names):
-                continue
+        # Apply field names to subsequent structs/tuples that don't have them
+        for item in expression.expressions[1:]:
+            named_fields: list[exp.PropertyEQ] = []
 
-            # Convert unnamed expressions to PropertyEQ with inherited names
-            new_expressions: list[exp.PropertyEQ] = []
-            for i, expr in enumerate(struct.expressions):
-                if not isinstance(expr, exp.PropertyEQ):
-                    # Create PropertyEQ: field_name := value, preserving the type from the inner expression
-                    property_eq = exp.PropertyEQ(
-                        this=field_names[i].copy(),
-                        expression=expr,
-                    )
-                    property_eq.type = expr.type
-                    new_expressions.append(property_eq)
-                else:
-                    new_expressions.append(expr)
+            if isinstance(item, exp.Tuple) and len(item.expressions) == len(field_names):
+                for j, val in enumerate(item.expressions):
+                    property_eq = exp.PropertyEQ(this=field_names[j].copy(), expression=val)
+                    property_eq.type = val.type
+                    named_fields.append(property_eq)
+                new_struct = exp.Struct(expressions=named_fields)
+                new_struct.type = item.type
+                item.replace(new_struct)
+            elif isinstance(item, exp.Struct) and len(item.expressions) == len(field_names):
+                for j, expr in enumerate(item.expressions):
+                    if not isinstance(expr, exp.PropertyEQ):
+                        property_eq = exp.PropertyEQ(
+                            this=field_names[j].copy(),
+                            expression=expr,
+                        )
+                        property_eq.type = expr.type
+                        named_fields.append(property_eq)
+                    else:
+                        named_fields.append(expr)
 
-            struct.set("expressions", new_expressions)
+                item.set("expressions", named_fields)
 
     return expression

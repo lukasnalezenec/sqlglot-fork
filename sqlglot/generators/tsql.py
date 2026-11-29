@@ -10,23 +10,30 @@ from sqlglot.dialects.dialect import (
     generatedasidentitycolumnconstraint_sql,
     max_or_greatest,
     min_or_least,
+    no_filter_sql,
+    remove_ts_or_ds_to_date,
     rename_func,
     strposition_sql,
     timestrtotime_sql,
     trim_sql,
+    unit_to_var,
 )
 from sqlglot.helper import seq_get
+from sqlglot.optimizer.scope import find_in_scope
 from sqlglot.parsers.tsql import OPTIONS_THAT_REQUIRE_EQUAL
 from sqlglot.time import format_time
 from collections import defaultdict
 
 DATE_PART_UNMAPPING = {
+    "ISOWEEK": "ISO_WEEK",
     "WEEKISO": "ISO_WEEK",
     "DAYOFWEEK": "WEEKDAY",
     "TIMEZONE_MINUTE": "TZOFFSET",
 }
 
 BIT_TYPES = {exp.EQ, exp.NEQ, exp.Is, exp.In, exp.Select, exp.Alias}
+
+SET_OP_MODIFIERS = ("limit", "offset", "order", "for_", "options")
 
 
 def _format_sql(self: TSQLGenerator, expression: exp.NumberToStr | exp.TimeToStr) -> str:
@@ -46,9 +53,17 @@ def _format_sql(self: TSQLGenerator, expression: exp.NumberToStr | exp.TimeToStr
     return self.func("FORMAT", expression.this, fmt_sql, expression.args.get("culture"))
 
 
+def _sha2_sql(self: TSQLGenerator, expression: exp.SHA2 | exp.SHA2Digest) -> str:
+    return self.func(
+        "HASHBYTES",
+        exp.Literal.string(f"SHA2_{expression.args.get('length', 256)}"),
+        expression.this,
+    )
+
+
 def _string_agg_sql(self: TSQLGenerator, expression: exp.GroupConcat) -> str:
     this = expression.this
-    distinct = expression.find(exp.Distinct)
+    distinct = find_in_scope(expression, exp.Distinct)
     if distinct:
         # exp.Distinct can appear below an exp.Order or an exp.GroupConcat expression
         self.unsupported("T-SQL STRING_AGG doesn't support DISTINCT.")
@@ -73,7 +88,9 @@ def qualify_derived_table_outputs(expression: exp.Expr) -> exp.Expr:
         isinstance(expression, (exp.CTE, exp.Subquery))
         and isinstance(alias, exp.TableAlias)
         and not alias.columns
+        and isinstance(expression.this, exp.Query)
     ):
+        from sqlglot.dialects.tsql import TSQL
         from sqlglot.optimizer.qualify_columns import qualify_outputs
 
         # We keep track of the unaliased column projection indexes instead of the expressions
@@ -84,7 +101,7 @@ def qualify_derived_table_outputs(expression: exp.Expr) -> exp.Expr:
             i for i, c in enumerate(query.selects) if isinstance(c, exp.Column) and not c.alias
         )
 
-        qualify_outputs(query)
+        qualify_outputs(query, dialect=TSQL())
 
         # Preserve the quoting information of columns for newly added Alias nodes
         query_selects = query.selects
@@ -100,7 +117,16 @@ def qualify_derived_table_outputs(expression: exp.Expr) -> exp.Expr:
 def _json_extract_sql(
     self: TSQLGenerator, expression: exp.JSONExtract | exp.JSONExtractScalar
 ) -> str:
+    # JSON_QUERY returns objects and arrays, JSON_VALUE returns scalars. A scalar-only
+    # extraction maps to JSON_VALUE; a source that also returns non-scalar values as
+    # text (e.g. SQLite's ->>) needs to try both, like a generic JSONExtract does
+    if isinstance(expression, exp.JSONExtractScalar) and expression.args.get("scalar_only"):
+        return self.func("JSON_VALUE", expression.this, expression.expression)
+
     json_query = self.func("JSON_QUERY", expression.this, expression.expression)
+    if expression.args.get("json_query"):
+        return json_query
+
     json_value = self.func("JSON_VALUE", expression.this, expression.expression)
     return self.func("ISNULL", json_query, json_value)
 
@@ -116,18 +142,21 @@ def _timestrtotime_sql(self: TSQLGenerator, expression: exp.TimeStrToTime):
 
 
 class TSQLGenerator(generator.Generator):
-    SELECT_KINDS: tuple[str, ...] = ()
+    SELECT_KINDS = ()
     TRY_SUPPORTED = False
     SUPPORTS_UESCAPE = False
     SUPPORTS_DECODE_CASE = False
+    SUPPORTS_MULTI_ARG_CHR = False
 
     AFTER_HAVING_MODIFIER_TRANSFORMS = generator.AFTER_HAVING_MODIFIER_TRANSFORMS
 
     LIMIT_IS_TOP = True
+    SET_OP_LIMITS = True
     QUERY_HINTS = False
     RETURNING_END = False
     NVL2_SUPPORTED = False
     ALTER_TABLE_INCLUDE_COLUMN_KEYWORD = False
+    ALTER_TABLE_ADD_COLUMNS_WRAPPED = False
     LIMIT_FETCH = "FETCH"
     COMPUTED_COLUMN_WITH_TYPE = False
     CTE_RECURSIVE_KEYWORD_REQUIRED = False
@@ -138,12 +167,12 @@ class TSQLGenerator(generator.Generator):
     SUPPORTS_SELECT_INTO = True
     JSON_PATH_BRACKETED_KEY_SUPPORTED = False
     SUPPORTS_TO_NUMBER = False
-    SET_OP_MODIFIERS = False
     COPY_PARAMS_EQ_REQUIRED = True
     PARSE_JSON_NAME: str | None = None
     EXCEPT_INTERSECT_SUPPORT_ALL_CLAUSE = False
     ALTER_SET_WRAPPED = True
     ALTER_SET_TYPE = ""
+    SUPPORTS_ALTER_COLUMN_NULLABILITY = True
 
     EXPRESSIONS_WITHOUT_NESTED_CTES = {
         exp.Create,
@@ -181,6 +210,7 @@ class TSQLGenerator(generator.Generator):
         exp.DType.TIMESTAMPNTZ: "DATETIME2",
         exp.DType.TIMESTAMPTZ: "DATETIMEOFFSET",
         exp.DType.SMALLDATETIME: "SMALLDATETIME",
+        exp.DType.TINYINT: "SMALLINT",
         exp.DType.UTINYINT: "TINYINT",
         exp.DType.VARIANT: "SQL_VARIANT",
         exp.DType.UUID: "UNIQUEIDENTIFIER",
@@ -193,13 +223,15 @@ class TSQLGenerator(generator.Generator):
         exp.ArrayToString: rename_func("STRING_AGG"),
         exp.AutoIncrementColumnConstraint: lambda *_: "IDENTITY",
         exp.Ceil: rename_func("CEILING"),
-        exp.Chr: rename_func("CHAR"),
+        exp.Chr: lambda self, e: self.chr_sql(e, "CHAR"),
         exp.DateAdd: date_delta_sql("DATEADD"),
         exp.CTE: transforms.preprocess([qualify_derived_table_outputs]),
         exp.CurrentDate: rename_func("GETDATE"),
         exp.CurrentTimestamp: rename_func("GETDATE"),
         exp.CurrentTimestampLTZ: rename_func("SYSDATETIMEOFFSET"),
         exp.DateStrToDate: datestrtodate_sql,
+        exp.Day: remove_ts_or_ds_to_date(),
+        exp.Filter: no_filter_sql,
         exp.GeneratedAsIdentityColumnConstraint: generatedasidentitycolumnconstraint_sql,
         exp.GroupConcat: _string_agg_sql,
         exp.If: rename_func("IIF"),
@@ -210,6 +242,7 @@ class TSQLGenerator(generator.Generator):
         exp.Max: max_or_greatest,
         exp.MD5: lambda self, e: self.func("HASHBYTES", exp.Literal.string("MD5"), e.this),
         exp.Min: min_or_least,
+        exp.Month: remove_ts_or_ds_to_date(),
         exp.NumberToStr: _format_sql,
         exp.Repeat: rename_func("REPLICATE"),
         exp.CurrentSchema: rename_func("SCHEMA_NAME"),
@@ -228,9 +261,8 @@ class TSQLGenerator(generator.Generator):
         exp.Subquery: transforms.preprocess([qualify_derived_table_outputs]),
         exp.SHA: lambda self, e: self.func("HASHBYTES", exp.Literal.string("SHA1"), e.this),
         exp.SHA1Digest: lambda self, e: self.func("HASHBYTES", exp.Literal.string("SHA1"), e.this),
-        exp.SHA2: lambda self, e: self.func(
-            "HASHBYTES", exp.Literal.string(f"SHA2_{e.args.get('length', 256)}"), e.this
-        ),
+        exp.SHA2: _sha2_sql,
+        exp.SHA2Digest: _sha2_sql,
         exp.TemporaryProperty: lambda self, e: "",
         exp.TimeStrToTime: _timestrtotime_sql,
         exp.TimeToStr: _format_sql,
@@ -246,7 +278,9 @@ class TSQLGenerator(generator.Generator):
             exp.Literal.number(1),
         ),
         exp.Uuid: lambda *_: "NEWID()",
+        exp.Year: remove_ts_or_ds_to_date(),
         exp.DateFromParts: rename_func("DATEFROMPARTS"),
+        exp.DayOfYear: lambda self, e: self.func("DATEPART", "DAYOFYEAR", e.this),
     }
 
     PROPERTIES_LOCATION = {
@@ -257,7 +291,83 @@ class TSQLGenerator(generator.Generator):
     def scope_resolution(self, rhs: str, scope_name: str) -> str:
         return f"{scope_name}::{rhs}"
 
+    # Inline unsupported check: mypyc cannot compile @unsupported_args on an
+    # override of an undecorated base-class method.
+    def datetrunc_sql(self, expression: exp.DateTrunc) -> str:
+        self._warn_unsupported_arg(expression, "zone")
+        self._warn_unsupported_arg(expression, "century_from_zero")
+        unit_expr = expression.unit
+        if isinstance(unit_expr, exp.WeekStart):
+            unit: exp.Expr | None = exp.var(
+                "ISO_WEEK" if unit_expr.name.upper() == "MONDAY" else self.weekstart_name(unit_expr)
+            )
+        else:
+            if unit_expr.is_string and unit_expr.name.upper() in ("WEEK_OF_MONTH", "WEEK_OF_YEAR"):
+                self.unsupported(f"Unexpected interval unit: {unit_expr.name}")
+            unit = unit_to_var(expression)
+            if isinstance(unit, exp.Var) and unit.name.upper() == "ISOWEEK":
+                unit = exp.var("ISO_WEEK")
+        return self.func("DATETRUNC", unit, expression.this)
+
     def select_sql(self, expression: exp.Select) -> str:
+        self._prepare_limit_offset(expression)
+
+        # Handles transpiling a query like the following to T-SQL:
+        #   SELECT 1 AS x ORDER BY x NULLS FIRST FETCH FIRST 1 ROWS ONLY UNION ALL SELECT 2 AS x
+        if isinstance(expression.parent, exp.SetOperation) and isinstance(
+            expression.args.get("limit"), exp.Fetch
+        ):
+            return self.sql(
+                exp.select("*").from_(expression.subquery("_l_0", copy=False), copy=False)
+            )
+
+        return super().select_sql(expression)
+
+    def set_operations(self, expression: exp.SetOperation) -> str:
+        limit = expression.args.get("limit")
+        offset = expression.args.get("offset")
+        order = expression.args.get("order")
+
+        # Set operations cannot order by the CASE used to emulate null ordering,
+        # or by expressions that aren't in their select list.
+        wrap_order = False
+        if order:
+            selects = {select.unalias().unnest() for select in expression.selects}
+            for ordered in order.expressions:
+                this = ordered.this.unnest()
+                if this.is_int:
+                    continue
+
+                desc = ordered.args.get("desc")
+                nulls_first = ordered.args.get("nulls_first")
+
+                emulate_null_ordering = (desc and nulls_first) or (not desc and not nulls_first)
+                if emulate_null_ordering or (
+                    not isinstance(this, exp.Column) and this not in selects
+                ):
+                    wrap_order = True
+                    break
+
+        if (
+            wrap_order
+            or (isinstance(limit, exp.Limit) and not offset)
+            or (not order and (offset or isinstance(limit, exp.Fetch)))
+        ):
+            select = self._move_ctes_to_top_level(
+                exp.subquery(expression, "_l_0", copy=False).select("*", copy=False)
+            )
+            for arg in SET_OP_MODIFIERS:
+                value = expression.args.get(arg)
+                if value:
+                    expression.set(arg, None)
+                    select.set(arg, value)
+
+            return self.sql(select)
+
+        self._prepare_limit_offset(expression)
+        return super().set_operations(expression)
+
+    def _prepare_limit_offset(self, expression: exp.Query) -> None:
         limit = expression.args.get("limit")
         offset = expression.args.get("offset")
 
@@ -274,12 +384,10 @@ class TSQLGenerator(generator.Generator):
                 # See: https://www.microsoftpressstore.com/articles/article.aspx?p=2314819
                 expression.order_by(exp.select(exp.null()).subquery(), copy=False)
 
-            if isinstance(limit, exp.Limit):
+            if isinstance(limit, exp.Limit) and not limit.is_limit_all:
                 # TOP and OFFSET can't be combined, we need use FETCH instead of TOP
                 # we replace here because otherwise TOP would be generated in select_sql
                 limit.replace(exp.Fetch(direction="FIRST", count=limit.expression))
-
-        return super().select_sql(expression)
 
     def convert_sql(self, expression: exp.Convert) -> str:
         name = "TRY_CONVERT" if expression.args.get("safe") else "CONVERT"
@@ -325,11 +433,42 @@ class TSQLGenerator(generator.Generator):
             "PARSENAME", this, exp.Literal.number(split_count + 1 - part_index.to_py())
         )
 
-    def extract_sql(self, expression: exp.Extract) -> str:
-        part = expression.this
-        name = DATE_PART_UNMAPPING.get(part.name.upper()) or part
+    def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
+        return self.func("DATEPART", "WEEKDAY", expression.this)
 
-        return self.func("DATEPART", name, expression.expression)
+    def extract_sql(self, expression: exp.Extract) -> str:
+        if expression.args.get("uses_session_timezone") and expression.expression.is_type(
+            exp.DType.TIMESTAMPTZ
+        ):
+            self.unsupported(
+                f"Extracting {expression.this.name.upper()} from TIMESTAMPTZ depends on the source session time zone. "
+                "Use AT TIME ZONE on the input to make the time zone explicit."
+            )
+
+        if expression.args.get("zero_based_dow"):
+            # The earliest SQL Server date was a Monday, so the dividend is always positive.
+            days = exp.DateDiff(
+                this=exp.cast(expression.expression, exp.DType.DATE, dialect=self.dialect),
+                expression=exp.Literal.string("00010101"),
+                unit=exp.var("DAY"),
+            )
+            result: exp.Expr = (days + 1) % 7
+        else:
+            part = expression.this
+            name = ""
+            if not expression.args.get("date_part") or isinstance(part, (exp.Var, exp.Literal)):
+                name = part.name.upper()
+            if name != "DOY":
+                return self.func(
+                    "DATEPART", DATE_PART_UNMAPPING.get(name) or part, expression.expression
+                )
+            result = exp.DayOfYear(this=expression.expression.copy())
+
+        if expression.type and not expression.is_type(exp.DType.INT, exp.DType.UNKNOWN):
+            result = exp.cast(result, expression.type, copy=False)
+        elif isinstance(result, exp.Mod):
+            result = exp.paren(result, copy=False)
+        return self.sql(result)
 
     def timefromparts_sql(self, expression: exp.TimeFromParts) -> str:
         nano = expression.args.get("nano")
@@ -377,9 +516,10 @@ class TSQLGenerator(generator.Generator):
         return "(1 = 1)" if expression.this else "(1 = 0)"
 
     def is_sql(self, expression: exp.Is) -> str:
+        negate = expression.args.get("negate")
         if isinstance(expression.expression, exp.Boolean):
-            return self.binary(expression, "=")
-        return self.binary(expression, "IS")
+            return self.binary(expression, "<>" if negate else "=")
+        return self.binary(expression, "IS NOT" if negate else "IS")
 
     def createable_sql(self, expression: exp.Create, locations: defaultdict) -> str:
         sql = self.sql(expression, "this")
@@ -483,6 +623,12 @@ class TSQLGenerator(generator.Generator):
         func_name = "COUNT_BIG" if expression.args.get("big_int") else "COUNT"
         return rename_func(func_name)(self, expression)
 
+    def countif_sql(self, expression: exp.CountIf) -> str:
+        # T-SQL has no COUNT_IF, so count the rows where the predicate holds instead
+        return self.func(
+            "COUNT", exp.If(this=expression.this, true=exp.Literal.number(1), false=exp.null())
+        )
+
     def datediff_sql(self, expression: exp.DateDiff) -> str:
         func_name = "DATEDIFF_BIG" if expression.args.get("big_int") else "DATEDIFF"
         return date_delta_sql(func_name)(self, expression)
@@ -581,14 +727,17 @@ class TSQLGenerator(generator.Generator):
         return f"WITH (PARTITIONS({self.expressions(expression, flat=True)}))"
 
     def alter_sql(self, expression: exp.Alter) -> str:
-        action = seq_get(expression.args.get("actions") or [], 0)
-        if isinstance(action, exp.AlterRename):
-            return f"EXEC sp_rename '{self.sql(expression.this)}', '{action.this.name}'"
+        actions = expression.args.get("actions") or []
+        if len(actions) == 1 and isinstance(actions[0], exp.AlterRename):
+            old_name = self.sql(exp.Literal.string(self.sql(expression.this)))
+            new_name = self.sql(exp.Literal.string(actions[0].this.name))
+            return f"EXEC sp_rename {old_name}, {new_name}"
         return super().alter_sql(expression)
 
     def drop_sql(self, expression: exp.Drop) -> str:
         if expression.args["kind"] == "VIEW":
-            expression.this.set("catalog", None)
+            for table in expression.args.get("tables") or []:
+                table.set("catalog", None)
         return super().drop_sql(expression)
 
     def options_modifier(self, expression: exp.Expr) -> str:
@@ -639,7 +788,9 @@ class TSQLGenerator(generator.Generator):
         this = self.sql(expression, "this")
         expressions = self.expressions(expression)
         expressions = f" {expressions}" if expressions else ""
-        return f"EXECUTE {this}{expressions}"
+        return_status = self.sql(expression, "return_status")
+        return_status = f"{return_status} = " if return_status else ""
+        return f"EXECUTE {return_status}{this}{expressions}"
 
     def executesql_sql(self, expression: exp.ExecuteSql) -> str:
         return self.execute_sql(expression)

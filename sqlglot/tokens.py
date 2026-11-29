@@ -1,37 +1,26 @@
 from __future__ import annotations
 
-import threading
+import re
 import typing as t
 
+from sqlglot import tokenizer_core
 from sqlglot.trie import new_trie
 
 from sqlglot.tokenizer_core import Token, TokenizerCore, TokenType
 
-T = t.TypeVar("T")
+# PostgreSQL allows any non-ASCII character in a dollar-quote tag.
+_IDENTIFIER_HEREDOC_TAG = re.compile(r"[A-Za-z_\x80-\U0010ffff][A-Za-z_0-9\x80-\U0010ffff]*")
 
-
-class ThreadLocalCache(threading.local):
-    """Per-thread cache. Each thread sees its own dict; safe for caching stateful objects."""
-
-    def __init__(self) -> None:
-        self.cache: dict[type, t.Any] = {}
-
-    def get_or_build(self, key: type, build: t.Callable[[], T]) -> T:
-        if not (obj := self.cache.get(key)):
-            self.cache[key] = obj = build()
-        return obj
-
-
-try:
-    import sqlglotc  # noqa: F401
-except ImportError:
-    pass
+# The sqlglotc distribution ships no importable `sqlglotc` module; it overlays
+# compiled .so files onto sqlglot's modules, so detect it via the compiled core.
+SQLGLOTC_INSTALLED = not getattr(tokenizer_core, "__file__", "py").endswith(".py")
 
 try:
     import sqlglotrs  # type: ignore # noqa: F401
-    import warnings
 
-    if "sqlglotc" not in globals():
+    if not SQLGLOTC_INSTALLED:
+        import warnings
+
         warnings.warn(
             "sqlglot[rs] is deprecated and no longer compatible with sqlglot. "
             "Please use sqlglotc instead for faster parsing: pip install sqlglot[c]",
@@ -59,12 +48,13 @@ class _TokenizerBase:
     BIT_STRINGS: t.ClassVar[list[str | tuple[str, str]]]
     BYTE_STRINGS: t.ClassVar[list[str | tuple[str, str]]]
     HEX_STRINGS: t.ClassVar[list[str | tuple[str, str]]]
+    NATIONAL_RAW_STRINGS: t.ClassVar[list[str | tuple[str, str]]]
     RAW_STRINGS: t.ClassVar[list[str | tuple[str, str]]]
     HEREDOC_STRINGS: t.ClassVar[list[str | tuple[str, str]]]
     UNICODE_STRINGS: t.ClassVar[list[str | tuple[str, str]]]
+    UNICODE_IDENTIFIERS: t.ClassVar[list[str | tuple[str, str]]]
     STRING_ESCAPES: t.ClassVar[list[str]]
     BYTE_STRING_ESCAPES: t.ClassVar[list[str]]
-    ESCAPE_FOLLOW_CHARS: t.ClassVar[list[str]]
     IDENTIFIER_ESCAPES: t.ClassVar[list[str]]
     HINT_START: t.ClassVar[str]
     KEYWORDS: t.ClassVar[dict[str, TokenType]]
@@ -75,7 +65,14 @@ class _TokenizerBase:
     COMMAND_PREFIX_TOKENS: t.ClassVar[set[TokenType]]
     HEREDOC_TAG_IS_IDENTIFIER: t.ClassVar[bool]
     STRING_ESCAPES_ALLOWED_IN_RAW_STRINGS: t.ClassVar[bool]
+    NUMERIC_ESCAPES: t.ClassVar[dict[str, tuple[int, int, int, int]]]
+    DROP_UNKNOWN_ESCAPES: t.ClassVar[bool]
+    NUMERIC_ESCAPES_ARE_BYTES: t.ClassVar[bool]
+    LONE_SURROGATE_REPLACEMENT: t.ClassVar[str]
     NESTED_COMMENTS: t.ClassVar[bool]
+    DASH_COMMENT_REQUIRES_BOUNDARY: t.ClassVar[bool]
+    COMMENTS_TERMINATE_AT_NEWLINE_ONLY: t.ClassVar[bool]
+    UNQUOTED_PATH_TERMINATORS: t.ClassVar[set[str]]
     TOKENS_PRECEDING_HINT: t.ClassVar[set[TokenType]]
     HEREDOC_STRING_ALTERNATIVE: t.ClassVar[TokenType]
     COMMENTS: t.ClassVar[list[str | tuple[str, str]]]
@@ -84,7 +81,6 @@ class _TokenizerBase:
     _FORMAT_STRINGS: t.ClassVar[dict[str, tuple[str, TokenType]]]
     _STRING_ESCAPES: t.ClassVar[set[str]]
     _BYTE_STRING_ESCAPES: t.ClassVar[set[str]]
-    _ESCAPE_FOLLOW_CHARS: t.ClassVar[set[str]]
     _IDENTIFIER_ESCAPES: t.ClassVar[set[str]]
     _COMMENTS: t.ClassVar[dict[str, str | None]]
     _KEYWORD_TRIE: t.ClassVar[dict[str | int, object]]
@@ -103,15 +99,18 @@ class _TokenizerBase:
             **_quotes_to_format(TokenType.BIT_STRING, cls.BIT_STRINGS),
             **_quotes_to_format(TokenType.BYTE_STRING, cls.BYTE_STRINGS),
             **_quotes_to_format(TokenType.HEX_STRING, cls.HEX_STRINGS),
+            **_quotes_to_format(TokenType.NATIONAL_RAW_STRING, cls.NATIONAL_RAW_STRINGS),
             **_quotes_to_format(TokenType.RAW_STRING, cls.RAW_STRINGS),
             **_quotes_to_format(TokenType.HEREDOC_STRING, cls.HEREDOC_STRINGS),
             **_quotes_to_format(TokenType.UNICODE_STRING, cls.UNICODE_STRINGS),
+            **_quotes_to_format(TokenType.UNICODE_IDENTIFIER, cls.UNICODE_IDENTIFIERS),
         }
-        if "BYTE_STRING_ESCAPES" not in cls.__dict__:
+        if not any(
+            "BYTE_STRING_ESCAPES" in k.__dict__ for k in cls.__mro__ if k.__module__ != __name__
+        ):
             cls.BYTE_STRING_ESCAPES = cls.STRING_ESCAPES.copy()
         cls._STRING_ESCAPES = set(cls.STRING_ESCAPES)
         cls._BYTE_STRING_ESCAPES = set(cls.BYTE_STRING_ESCAPES)
-        cls._ESCAPE_FOLLOW_CHARS = set(cls.ESCAPE_FOLLOW_CHARS)
         cls._IDENTIFIER_ESCAPES = set(cls.IDENTIFIER_ESCAPES)
         cls._COMMENTS = {
             **{c: None for c in cls.COMMENTS if isinstance(c, str)},
@@ -170,15 +169,16 @@ class Tokenizer(_TokenizerBase):
     BIT_STRINGS: t.ClassVar[list[str | tuple[str, str]]] = []
     BYTE_STRINGS: t.ClassVar[list[str | tuple[str, str]]] = []
     HEX_STRINGS: t.ClassVar[list[str | tuple[str, str]]] = []
+    NATIONAL_RAW_STRINGS: t.ClassVar[list[str | tuple[str, str]]] = []
     RAW_STRINGS: t.ClassVar[list[str | tuple[str, str]]] = []
     HEREDOC_STRINGS: t.ClassVar[list[str | tuple[str, str]]] = []
     UNICODE_STRINGS: t.ClassVar[list[str | tuple[str, str]]] = []
+    UNICODE_IDENTIFIERS: t.ClassVar[list[str | tuple[str, str]]] = []
     IDENTIFIERS: t.ClassVar[list[str | tuple[str, str]]] = ['"']
     QUOTES: t.ClassVar[list[tuple[str, str] | str]] = ["'"]
     STRING_ESCAPES: t.ClassVar[list[str]] = ["'"]
     BYTE_STRING_ESCAPES: t.ClassVar[list[str]] = []
     VAR_SINGLE_TOKENS: t.ClassVar[set[str]] = set()
-    ESCAPE_FOLLOW_CHARS: t.ClassVar[list[str]] = []
 
     # The strings in this list can always be used as escapes, regardless of the surrounding
     # identifier delimiters. By default, the closing delimiter is assumed to also act as an
@@ -188,13 +188,42 @@ class Tokenizer(_TokenizerBase):
     # Whether the heredoc tags follow the same lexical rules as unquoted identifiers
     HEREDOC_TAG_IS_IDENTIFIER = False
 
+    # Overrides the identifier rule for dialects with a different tag syntax.
+    HEREDOC_TAG_PATTERN: t.ClassVar[re.Pattern[str] | None] = None
+
     # Token that we'll generate as a fallback if the heredoc prefix doesn't correspond to a heredoc
     HEREDOC_STRING_ALTERNATIVE = TokenType.VAR
 
     # Whether string escape characters function as such when placed within raw strings
     STRING_ESCAPES_ALLOWED_IN_RAW_STRINGS = True
 
+    # Maps the char after a backslash to (base, min digits, max digits, max value) for escape
+    # sequences that encode a code point, e.g. {"x": (16, 2, 2, 0xFF)} decodes '\x41' as 'A'.
+    # Digits are read until the next one would exceed the max value; if fewer than the min digits
+    # are read, the sequence isn't decoded. Octal escapes, e.g. '\101', are keyed by "0".
+    NUMERIC_ESCAPES: t.ClassVar[dict[str, tuple[int, int, int, int]]] = {}
+
+    # Whether the backslash is dropped from escape sequences that aren't otherwise decoded,
+    # e.g. '\z' is 'z'
+    DROP_UNKNOWN_ESCAPES = False
+
+    # Whether byte-valued numeric escapes (e.g. \xhh) are raw bytes, so that consecutive ones are
+    # decoded together as UTF-8, e.g. '\xC3\xA9' is 'é' instead of 'Ã©'
+    NUMERIC_ESCAPES_ARE_BYTES = False
+
+    # What an unpaired surrogate escape (e.g. \uD800) decodes to. If empty, it isn't decoded
+    LONE_SURROGATE_REPLACEMENT = ""
+
     NESTED_COMMENTS = True
+
+    # Whether "--" only starts a comment when followed by whitespace or a control character
+    DASH_COMMENT_REQUIRES_BOUNDARY = False
+
+    # Whether "--"/"#" line comments are terminated only by "\n", and not also by "\r"
+    COMMENTS_TERMINATE_AT_NEWLINE_ONLY = False
+
+    # Punctuation that ends an unquoted stage path or file URI in addition to whitespace.
+    UNQUOTED_PATH_TERMINATORS: t.ClassVar[set[str]] = set()
 
     HINT_START = "/*+"
 
@@ -209,7 +238,6 @@ class Tokenizer(_TokenizerBase):
     _STRING_ESCAPES: t.ClassVar[set[str]] = set()
     _BYTE_STRING_ESCAPES: t.ClassVar[set[str]] = set()
     _KEYWORD_TRIE: t.ClassVar[dict[str | int, object]] = {}
-    _ESCAPE_FOLLOW_CHARS: t.ClassVar[set[str]] = set()
 
     KEYWORDS: t.ClassVar[dict[str, TokenType]] = {
         **{f"{{%{postfix}": TokenType.BLOCK_START for postfix in ("", "+", "-")},
@@ -221,7 +249,6 @@ class Tokenizer(_TokenizerBase):
         "&>": TokenType.AMP_GT,
         "==": TokenType.EQ,
         "::": TokenType.DCOLON,
-        "?::": TokenType.QDCOLON,
         "||": TokenType.DPIPE,
         "|>": TokenType.PIPE_GT,
         ">=": TokenType.GTE,
@@ -258,7 +285,6 @@ class Tokenizer(_TokenizerBase):
         "CACHE": TokenType.CACHE,
         "UNCACHE": TokenType.UNCACHE,
         "CASE": TokenType.CASE,
-        "CHARACTER SET": TokenType.CHARACTER_SET,
         "CLUSTER BY": TokenType.CLUSTER_BY,
         "COLLATE": TokenType.COLLATE,
         "COLUMN": TokenType.COLUMN,
@@ -338,6 +364,7 @@ class Tokenizer(_TokenizerBase):
         "NOTNULL": TokenType.NOTNULL,
         "NULL": TokenType.NULL,
         "OBJECT": TokenType.OBJECT,
+        "REF": TokenType.REF,
         "OFFSET": TokenType.OFFSET,
         "ON": TokenType.ON,
         "OR": TokenType.OR,
@@ -385,7 +412,6 @@ class Tokenizer(_TokenizerBase):
         "SOME": TokenType.SOME,
         "SORT BY": TokenType.SORT_BY,
         "SQL SECURITY": TokenType.SQL_SECURITY,
-        "START WITH": TokenType.START_WITH,
         "STRAIGHT_JOIN": TokenType.STRAIGHT_JOIN,
         "TABLE": TokenType.TABLE,
         "TABLESAMPLE": TokenType.TABLE_SAMPLE,
@@ -524,10 +550,10 @@ class Tokenizer(_TokenizerBase):
         "REVOKE": TokenType.REVOKE,
         "OPTIMIZE": TokenType.COMMAND,
         "PREPARE": TokenType.COMMAND,
+        "RELEASE": TokenType.COMMAND,
+        "SAVEPOINT": TokenType.COMMAND,
         "VACUUM": TokenType.COMMAND,
         "USER-DEFINED": TokenType.USERDEFINED,
-        "FOR VERSION": TokenType.VERSION_SNAPSHOT,
-        "FOR TIMESTAMP": TokenType.TIMESTAMP_SNAPSHOT,
     }
 
     COMMANDS = {
@@ -548,8 +574,6 @@ class Tokenizer(_TokenizerBase):
 
     COMMENTS = ["--", ("/*", "*/")]
 
-    _core_cache: t.ClassVar[ThreadLocalCache] = ThreadLocalCache()
-
     __slots__ = (
         "dialect",
         "_core",
@@ -559,7 +583,7 @@ class Tokenizer(_TokenizerBase):
         from sqlglot.dialects.dialect import Dialect
 
         self.dialect = Dialect.get_or_raise(dialect)
-        self._core = self._core_cache.get_or_build(type(self), self._init_core)
+        self._core = self._init_core()
 
     def _init_core(self) -> TokenizerCore:
         return TokenizerCore(
@@ -572,10 +596,11 @@ class Tokenizer(_TokenizerBase):
             string_escapes=self._STRING_ESCAPES,
             byte_string_escapes=self._BYTE_STRING_ESCAPES,
             identifier_escapes=self._IDENTIFIER_ESCAPES,
-            escape_follow_chars=self._ESCAPE_FOLLOW_CHARS,
             commands=self.COMMANDS,
             command_prefix_tokens=self.COMMAND_PREFIX_TOKENS,
             nested_comments=self.NESTED_COMMENTS,
+            dash_comment_requires_boundary=self.DASH_COMMENT_REQUIRES_BOUNDARY,
+            comments_terminate_at_newline_only=self.COMMENTS_TERMINATE_AT_NEWLINE_ONLY,
             hint_start=self.HINT_START,
             tokens_preceding_hint=self.TOKENS_PRECEDING_HINT,
             has_bit_strings=bool(self.BIT_STRINGS),
@@ -583,13 +608,20 @@ class Tokenizer(_TokenizerBase):
             numeric_literals=self.NUMERIC_LITERALS,
             var_single_tokens=self.VAR_SINGLE_TOKENS,
             string_escapes_allowed_in_raw_strings=self.STRING_ESCAPES_ALLOWED_IN_RAW_STRINGS,
-            heredoc_tag_is_identifier=self.HEREDOC_TAG_IS_IDENTIFIER,
+            heredoc_tag_pattern=self.HEREDOC_TAG_PATTERN
+            or (_IDENTIFIER_HEREDOC_TAG if self.HEREDOC_TAG_IS_IDENTIFIER else None),
             heredoc_string_alternative=self.HEREDOC_STRING_ALTERNATIVE,
             keyword_trie=self._KEYWORD_TRIE,
             numbers_can_be_underscore_separated=self.dialect.NUMBERS_CAN_BE_UNDERSCORE_SEPARATED,
             numbers_can_have_decimals=self.NUMBERS_CAN_HAVE_DECIMALS,
             identifiers_can_start_with_digit=self.dialect.IDENTIFIERS_CAN_START_WITH_DIGIT,
             unescaped_sequences=self.dialect.UNESCAPED_SEQUENCES,
+            numeric_escapes=self.NUMERIC_ESCAPES,
+            drop_unknown_escapes=self.DROP_UNKNOWN_ESCAPES,
+            numeric_escapes_are_bytes=self.NUMERIC_ESCAPES_ARE_BYTES,
+            byte_strings_are_bytes=self.dialect.BYTE_STRING_IS_BYTES_TYPE,
+            lone_surrogate_replacement=self.LONE_SURROGATE_REPLACEMENT,
+            unquoted_path_terminators=self.UNQUOTED_PATH_TERMINATORS,
         )
 
     def tokenize(self, sql: str) -> list[Token]:

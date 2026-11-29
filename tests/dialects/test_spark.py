@@ -2,12 +2,108 @@ from unittest import mock
 
 from sqlglot import exp, parse_one
 from sqlglot.dialects.dialect import Dialects
-from sqlglot.errors import UnsupportedError
+from sqlglot.errors import ErrorLevel, ParseError, UnsupportedError
 from tests.dialects.test_dialect import Validator
 
 
 class TestSpark(Validator):
     dialect = "spark"
+
+    def test_merge_schema_evolution(self):
+        sql = (
+            "MERGE WITH SCHEMA EVOLUTION INTO target AS t USING source AS s ON t.id = s.id "
+            "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"
+        )
+        self.validate_all(
+            sql,
+            read={"databricks": sql},
+            write={
+                "spark, version=4.0": sql,
+                "spark, version=3.5": UnsupportedError,
+                "databricks, version=15.2": sql,
+                "databricks, version=15.1": UnsupportedError,
+                "postgres": UnsupportedError,
+            },
+        )
+
+    def test_trunc_unknown_format(self):
+        sql = "TRUNC(CAST('2024-05-15' AS DATE), 'WW')"
+        self.assertEqual(self.parse_one(sql).sql("spark", unsupported_level=ErrorLevel.RAISE), sql)
+
+    def test_trunc_aliases(self):
+        for fmt, unit in (("MM", "MONTH"), ("MON", "MONTH"), ("YY", "YEAR"), ("YYYY", "YEAR")):
+            for dialect in ("spark2", "spark", "databricks"):
+                for alias in (fmt, fmt.lower()):
+                    with self.subTest(dialect=dialect, alias=alias):
+                        expression = parse_one(f"TRUNC(DATE '2024-05-15', '{alias}')", read=dialect)
+                        self.assertEqual(
+                            expression.sql(dialect, unsupported_level=ErrorLevel.RAISE),
+                            f"TRUNC(CAST('2024-05-15' AS DATE), '{fmt}')",
+                        )
+                        for target in ("oracle", "teradata"):
+                            self.assertEqual(
+                                expression.sql(target, unsupported_level=ErrorLevel.RAISE),
+                                f"TRUNC(CAST('2024-05-15' AS DATE), '{unit}')",
+                            )
+
+    def test_create_table_options(self):
+        sql = "CREATE TABLE t (a INT) USING PARQUET OPTIONS ('path'='s3://b/t')"
+        dialects = ("spark2", "spark", "databricks")
+        for key in ("path", "'path'", "`path`"):
+            for separator in ("=", ""):
+                with self.subTest(key=key, separator=separator):
+                    self.validate_all(
+                        sql,
+                        read=dict.fromkeys(
+                            dialects,
+                            f"CREATE TABLE t (a INT) USING parquet OPTIONS ({key} {separator} 's3://b/t')",
+                        ),
+                    )
+        self.validate_all(sql, write={**dict.fromkeys(dialects, sql), "hive": UnsupportedError})
+        expression = self.validate_identity(sql)
+        self.assertIsInstance(expression, exp.Create)
+        options = expression.find(exp.OptionsProperty)
+        self.assertIsNotNone(options)
+        self.assertEqual(
+            options.expressions,
+            [exp.Property(this=exp.Literal.string("path"), value=exp.Literal.string("s3://b/t"))],
+        )
+
+        self.validate_identity(
+            "CREATE TABLE t (a INT) USING CSV "
+            "OPTIONS (header = TRUE, maxColumns = 10, sep = '|') "
+            "TBLPROPERTIES ('purpose' = 'test')",
+            "CREATE TABLE t (a INT) USING CSV "
+            "OPTIONS ('header'=TRUE, 'maxColumns'=10, 'sep'='|') "
+            "TBLPROPERTIES ('purpose'='test')",
+        )
+        self.validate_identity(
+            "CREATE TABLE t USING PARQUET "
+            "OPTIONS ('parquet.bloom.filter.enabled'='true') AS SELECT 1 AS a"
+        )
+        self.validate_all(
+            "CREATE TABLE t (a INT) USING CSV "
+            "OPTIONS ('header'=TRUE, 'maxColumns'=10, 'sep'='|') "
+            "TBLPROPERTIES ('options'='v')",
+            read=dict.fromkeys(
+                dialects,
+                "CREATE TABLE t (a INT) USING CSV "
+                "OPTIONS ('header' TRUE, maxColumns 10, 'sep' '|') "
+                "TBLPROPERTIES (options='v')",
+            ),
+        )
+        self.validate_all(
+            "CREATE TABLE t (a INT) USING PARQUET TBLPROPERTIES ('options'='v')",
+            read=dict.fromkeys(
+                dialects,
+                "CREATE TABLE t (a INT) USING PARQUET TBLPROPERTIES (options='v')",
+            ),
+        )
+
+    def test_string_escapes(self):
+        self.validate_identity(r"'\U0001F600'", "'\U0001f600'")
+        self.validate_identity(r"r'\u0041\101\z'", r"'\\u0041\\101\\z'")
+        self.validate_all("'U0001F600'", read={"spark2": r"'\U0001F600'"})
 
     def test_ddl(self):
         self.validate_identity("DAYOFWEEK(TO_DATE(x))")
@@ -29,7 +125,24 @@ class TestSpark(Validator):
             "CREATE TABLE foo (col STRING) CLUSTERED BY (col) SORTED BY (col) INTO 10 BUCKETS"
         )
         self.validate_identity("TRUNCATE TABLE t1 PARTITION(age = 10, name = 'test', address)")
+        self.validate_identity(
+            "CREATE FUNCTION f(col STRING) RETURNS STRING DETERMINISTIC RETURN col"
+        )
+        self.validate_identity(
+            "CREATE FUNCTION f(col STRING) RETURNS STRING NOT DETERMINISTIC RETURN col"
+        )
 
+        self.validate_all(
+            "CREATE TABLE t (a INT, b STRING, UNIQUE (a))",
+            write={
+                "databricks": "CREATE TABLE t (a INT, b STRING)",
+                "hive": "CREATE TABLE t (a INT, b STRING)",
+                "materialize": "CREATE TABLE t (a INT, b TEXT)",
+                "spark": "CREATE TABLE t (a INT, b STRING)",
+                "spark2": "CREATE TABLE t (a INT, b STRING)",
+                "duckdb": "CREATE TABLE t (a INT, b TEXT, UNIQUE (a))",
+            },
+        )
         self.validate_all(
             "CREATE TABLE db.example_table (col_a struct<struct_col_a:int, struct_col_b:string>)",
             write={
@@ -57,7 +170,7 @@ class TestSpark(Validator):
                 "presto": "CREATE TABLE db.example_table (col_a ARRAY(INTEGER), col_b ARRAY(ARRAY(INTEGER)))",
                 "hive": "CREATE TABLE db.example_table (col_a ARRAY<INT>, col_b ARRAY<ARRAY<INT>>)",
                 "spark": "CREATE TABLE db.example_table (col_a ARRAY<INT>, col_b ARRAY<ARRAY<INT>>)",
-                "snowflake": "CREATE TABLE db.example_table (col_a ARRAY, col_b ARRAY)",
+                "snowflake": "CREATE TABLE db.example_table (col_a ARRAY(INT), col_b ARRAY(ARRAY(INT)))",
             },
         )
         self.validate_all(
@@ -135,6 +248,42 @@ TBLPROPERTIES (
                 "spark": "ALTER TABLE StudentInfo ADD COLUMNS (LastName STRING, DOB TIMESTAMP)",
             },
         )
+        self.validate_identity(
+            "ALTER TABLE t ADD COLUMNS (a.b INT COMMENT 'x' AFTER c, d.e.f STRING)"
+        )
+        for sql, expected in (
+            ("ALTER TABLE t DROP COLUMN a", None),
+            ("ALTER TABLE t DROP COLUMN IF EXISTS a.b", None),
+            ("ALTER TABLE t DROP COLUMNS (a, b.c)", None),
+            ("ALTER TABLE t DROP COLUMNS (from)", None),
+            ("ALTER TABLE t DROP COLUMNS IF EXISTS (a, b.c)", None),
+            ("ALTER TABLE t DROP COLUMNS a, b", "ALTER TABLE t DROP COLUMNS (a, b)"),
+        ):
+            with self.subTest(sql):
+                # A Command would round-trip too, so check that a real AST is built
+                ast = self.validate_identity(sql, expected)
+                self.assertIsInstance(ast, exp.Alter)
+                self.assertIsInstance(ast.args["actions"][0], exp.Drop)
+
+        for sql, expected in (
+            ("ALTER TABLE t REPLACE COLUMNS (a INT COMMENT 'c', b STRING)", None),
+            ("ALTER TABLE t REPLACE COLUMNS (from INT)", None),
+            (
+                "ALTER TABLE t REPLACE COLUMNS a INT, b STRING",
+                "ALTER TABLE t REPLACE COLUMNS (a INT, b STRING)",
+            ),
+        ):
+            with self.subTest(sql):
+                ast = self.validate_identity(sql, expected)
+                self.assertIsInstance(ast, exp.Alter)
+                self.assertIsInstance(ast.args["actions"][0], exp.ReplaceColumns)
+
+        # An empty column list is not valid, but it must not raise
+        for sql in ("ALTER TABLE t REPLACE COLUMNS", "ALTER TABLE t REPLACE COLUMNS ()"):
+            with self.subTest(sql):
+                self.assertIsInstance(
+                    self.validate_identity(sql, check_command_warning=True), exp.Command
+                )
         self.validate_all(
             "ALTER TABLE db.example ALTER COLUMN col_a TYPE BIGINT",
             write={
@@ -331,6 +480,7 @@ TBLPROPERTIES (
         self.validate_identity("SELECT TRANSFORM(ARRAY(1, 2, 3), x -> x + 1)")
         self.validate_identity("SELECT TRANSFORM(ARRAY(1, 2, 3), (x, i) -> x + i)")
         self.validate_identity("REFRESH TABLE a.b.c")
+        self.validate_identity("REFRESH FUNCTION db.func1", check_command_warning=True)
         self.validate_identity("INTERVAL '-86' DAYS")
         self.validate_identity("TRIM('    SparkSQL   ')")
         self.validate_identity("TRIM(BOTH 'SL' FROM 'SSparkSQLS')")
@@ -659,14 +809,149 @@ TBLPROPERTIES (
             },
         )
         self.validate_all(
-            "SELECT TO_TIMESTAMP('2016-12-31', 'yyyy-MM-dd')",
+            "SELECT TO_TIMESTAMP('2016-1-1', 'yyyy-M-d')",
             read={
-                "duckdb": "SELECT STRPTIME('2016-12-31', '%Y-%m-%d')",
+                "duckdb": "SELECT STRPTIME('2016-1-1', '%Y-%m-%d')",
             },
             write={
-                "": "SELECT STR_TO_TIME('2016-12-31', '%Y-%m-%d')",
+                "": "SELECT STR_TO_TIME('2016-1-1', '%Y-%-m-%-d')",
+                "duckdb": "SELECT STRPTIME('2016-1-1', '%Y-%-m-%-d')",
+                "spark": "SELECT TO_TIMESTAMP('2016-1-1', 'yyyy-M-d')",
+            },
+        )
+        # An explicit non-padded format must not be simplified away as the CAST default
+        self.validate_identity("SELECT TO_DATE(x, 'yyyy-M-d')")
+        # The strict MM/dd roundtrips but widens to the lax %m/%d elsewhere
+        self.validate_all(
+            "SELECT TO_TIMESTAMP('2016-12-31', 'yyyy-MM-dd')",
+            write={
+                "": "SELECT STR_TO_TIME('2016-12-31', '%Y-%mstrict-%dstrict')",
                 "duckdb": "SELECT STRPTIME('2016-12-31', '%Y-%m-%d')",
                 "spark": "SELECT TO_TIMESTAMP('2016-12-31', 'yyyy-MM-dd')",
+                "databricks": "SELECT TO_TIMESTAMP('2016-12-31', 'yyyy-MM-dd')",
+            },
+        )
+        # A lax %m/%d adjacent to another field stays zero-padded ('yyyyMd' can't parse '20200101')
+        self.validate_all(
+            "SELECT TO_TIMESTAMP('20161231', 'yyyyMMdd')",
+            read={
+                "duckdb": "SELECT STRPTIME('20161231', '%Y%m%d')",
+            },
+            write={
+                "duckdb": "SELECT STRPTIME('20161231', '%Y%m%d')",
+                "spark": "SELECT TO_TIMESTAMP('20161231', 'yyyyMMdd')",
+            },
+        )
+        # Formatting keeps zero-padded MM/dd, unlike the lenient parsing above.
+        self.validate_identity("SELECT DATE_FORMAT(x, 'yyyy-MM-dd')")
+        # The strict format must also degrade in BigQuery's FORMAT clause (leaked as 'MMstrict')
+        self.validate_all(
+            "SELECT TO_DATE(x, 'MM/dd/yyyy')",
+            write={
+                "": "SELECT CAST(STR_TO_TIME(x, '%mstrict/%dstrict/%Y') AS DATE)",
+                "duckdb": "SELECT CAST(CAST(TRY_STRPTIME(x, '%m/%d/%Y') AS TIMESTAMP) AS DATE)",
+                "bigquery": "SELECT CAST(SAFE_CAST(x AS TIMESTAMP FORMAT 'MM/DD/YYYY') AS DATE)",
+                "spark": "SELECT TO_DATE(x, 'MM/dd/yyyy')",
+                "databricks": "SELECT TO_DATE(x, 'MM/dd/yyyy')",
+            },
+        )
+        # UNIX_TIMESTAMP also *parses* its input, so a lax foreign %m/%d becomes M/d
+        self.validate_all(
+            "SELECT UNIX_TIMESTAMP('2016-1-1', 'yyyy-M-d')",
+            read={
+                "": "SELECT STR_TO_UNIX('2016-1-1', '%Y-%m-%d')",
+            },
+            write={
+                "duckdb": "SELECT EPOCH(STRPTIME('2016-1-1', '%Y-%-m-%-d'))",
+                "spark": "SELECT UNIX_TIMESTAMP('2016-1-1', 'yyyy-M-d')",
+            },
+        )
+        self.validate_all(
+            "SELECT UNIX_TIMESTAMP('2016-12-31', 'yyyy-MM-dd')",
+            write={
+                "duckdb": "SELECT EPOCH(STRPTIME('2016-12-31', '%Y-%m-%d'))",
+                "spark": "SELECT UNIX_TIMESTAMP('2016-12-31', 'yyyy-MM-dd')",
+            },
+        )
+        # Spark 3+ also parses zero-padded HH/hh/mm/ss strictly, so a lax time from another
+        # dialect widens to the non-padded H/h/m/s, exactly like the month/day handling above.
+        self.validate_all(
+            "SELECT TO_TIMESTAMP('2016-1-1 3:4:5', 'yyyy-M-d H:m:s')",
+            read={
+                "duckdb": "SELECT STRPTIME('2016-1-1 3:4:5', '%Y-%m-%d %H:%M:%S')",
+            },
+            write={
+                "": "SELECT STR_TO_TIME('2016-1-1 3:4:5', '%Y-%-m-%-d %-H:%-M:%-S')",
+                "duckdb": "SELECT STRPTIME('2016-1-1 3:4:5', '%Y-%-m-%-d %-H:%-M:%-S')",
+                "spark": "SELECT TO_TIMESTAMP('2016-1-1 3:4:5', 'yyyy-M-d H:m:s')",
+            },
+        )
+        # The strict HH:mm:ss roundtrips but widens to the lax %H:%M:%S for lenient dialects
+        self.validate_all(
+            "SELECT TO_TIMESTAMP('2016-12-31 03:04:05', 'yyyy-MM-dd HH:mm:ss')",
+            write={
+                "": "SELECT STR_TO_TIME('2016-12-31 03:04:05', '%Y-%mstrict-%dstrict %Hstrict:%Mstrict:%Sstrict')",
+                "duckdb": "SELECT STRPTIME('2016-12-31 03:04:05', '%Y-%m-%d %H:%M:%S')",
+                "spark": "SELECT TO_TIMESTAMP('2016-12-31 03:04:05', 'yyyy-MM-dd HH:mm:ss')",
+                "databricks": "SELECT TO_TIMESTAMP('2016-12-31 03:04:05', 'yyyy-MM-dd HH:mm:ss')",
+            },
+        )
+        # A lax time adjacent to another field stays zero-padded (a digit run can't be split)
+        self.validate_all(
+            "SELECT TO_TIMESTAMP('20161231030405', 'yyyyMMddHHmmss')",
+            read={
+                "duckdb": "SELECT STRPTIME('20161231030405', '%Y%m%d%H%M%S')",
+            },
+            write={
+                "duckdb": "SELECT STRPTIME('20161231030405', '%Y%m%d%H%M%S')",
+                "spark": "SELECT TO_TIMESTAMP('20161231030405', 'yyyyMMddHHmmss')",
+            },
+        )
+        # The 12-hour hh widens too; formatting (below) still keeps zero-padded HH:mm:ss
+        self.validate_all(
+            "SELECT TO_TIMESTAMP('3:4:5 PM', 'h:m:s a')",
+            read={
+                "duckdb": "SELECT STRPTIME('3:4:5 PM', '%I:%M:%S %p')",
+            },
+            write={
+                "spark": "SELECT TO_TIMESTAMP('3:4:5 PM', 'h:m:s a')",
+            },
+        )
+        self.validate_identity("SELECT DATE_FORMAT(x, 'yyyy-MM-dd HH:mm:ss')")
+        self.validate_all(
+            "SELECT DATE_FORMAT(x, 'yyyy-MM-dd HH:mm:ss.SSS')",
+            write={
+                "duckdb": "SELECT STRFTIME(CAST(x AS TIMESTAMP), '%Y-%m-%d %H:%M:%S.%g')",
+                "snowflake": "SELECT TO_CHAR(CAST(x AS TIMESTAMP), 'yyyy-mm-DD hh24:mi:ss.ff3')",
+                "spark": "SELECT DATE_FORMAT(x, 'yyyy-MM-dd HH:mm:ss.SSS')",
+            },
+        )
+        self.validate_all(
+            "SELECT TO_TIMESTAMP(x, 'yyyy-MM-dd HH:mm:ss.SSS')",
+            write={
+                "duckdb": "SELECT STRPTIME(x, '%Y-%m-%d %H:%M:%S.%g')",
+                "spark": "SELECT TO_TIMESTAMP(x, 'yyyy-MM-dd HH:mm:ss.SSS')",
+            },
+        )
+        self.validate_all(
+            "SELECT TO_TIMESTAMP(x, 'yyyy-M-d H:m:s.SSS')",
+            read={
+                "snowflake": "SELECT TO_TIMESTAMP(x, 'YYYY-MM-DD HH24:MI:SS.FF3')",
+            },
+        )
+        self.validate_all(
+            "SELECT DATE_FORMAT(x, 'yyyy-MM-dd HH:mm:ss.SSSSSS')",
+            write={
+                "duckdb": "SELECT STRFTIME(CAST(x AS TIMESTAMP), '%Y-%m-%d %H:%M:%S.%f')",
+                "snowflake": "SELECT TO_CHAR(CAST(x AS TIMESTAMP), 'yyyy-mm-DD hh24:mi:ss.ff6')",
+                "spark": "SELECT DATE_FORMAT(x, 'yyyy-MM-dd HH:mm:ss.SSSSSS')",
+            },
+        )
+        self.validate_all(
+            "SELECT TO_TIMESTAMP(x, 'yyyy-MM-dd HH:mm:ss.SSSSSS')",
+            write={
+                "duckdb": "SELECT STRPTIME(x, '%Y-%m-%d %H:%M:%S.%f')",
+                "spark": "SELECT TO_TIMESTAMP(x, 'yyyy-MM-dd HH:mm:ss.SSSSSS')",
             },
         )
         self.validate_all(
@@ -820,9 +1105,7 @@ TBLPROPERTIES (
         self.validate_all(
             "ARRAY_SORT(x, (left, right) -> -1)",
             write={
-                "duckdb": "ARRAY_SORT(x)",
                 "presto": 'ARRAY_SORT(x, ("left", "right") -> -1)',
-                "hive": "SORT_ARRAY(x)",
                 "spark": "ARRAY_SORT(x, (left, right) -> -1)",
             },
         )
@@ -888,10 +1171,18 @@ TBLPROPERTIES (
         self.validate_all(
             "SELECT LEFT(x, 2), RIGHT(x, 2)",
             write={
-                "duckdb": "SELECT LEFT(x, 2), RIGHT(x, 2)",
+                "duckdb": "SELECT LEFT(x, CASE WHEN 2 < 0 THEN 0 ELSE 2 END), RIGHT(x, CASE WHEN 2 < 0 THEN 0 ELSE 2 END)",
                 "presto": "SELECT SUBSTR(x, 1, 2), SUBSTR(x, LENGTH(x) - (2 - 1))",
                 "hive": "SELECT SUBSTRING(x, 1, 2), SUBSTRING(x, LENGTH(x) - (2 - 1))",
                 "spark": "SELECT LEFT(x, 2), RIGHT(x, 2)",
+            },
+        )
+        self.validate_all(
+            "SELECT LEFT(x, n), RIGHT(x, -1)",
+            write={
+                "duckdb": "SELECT LEFT(x, CASE WHEN n < 0 THEN 0 ELSE n END), RIGHT(x, CASE WHEN -1 < 0 THEN 0 ELSE -1 END)",
+                "postgres": "SELECT LEFT(x, CASE WHEN n < 0 THEN 0 ELSE n END), RIGHT(x, CASE WHEN -1 < 0 THEN 0 ELSE -1 END)",
+                "spark": "SELECT LEFT(x, n), RIGHT(x, -1)",
             },
         )
         self.validate_identity(
@@ -903,6 +1194,13 @@ TBLPROPERTIES (
             "SELECT SUBSTRING(ENCODE('Spark SQL', 'utf-8'), 5)",
         )
         self.validate_all(
+            "SELECT SUBSTR(s, p, n) FROM t",
+            write={
+                "duckdb": "SELECT SUBSTRING(s, CASE WHEN p = 0 THEN 1 ELSE p END, CASE WHEN n < 0 THEN 0 ELSE n END) FROM t",
+                "spark": "SELECT SUBSTRING(s, p, n) FROM t",
+            },
+        )
+        self.validate_all(
             "MAP_FROM_ARRAYS(ARRAY(1), c)",
             write={
                 "duckdb": "MAP([1], c)",
@@ -910,15 +1208,6 @@ TBLPROPERTIES (
                 "hive": "MAP(ARRAY(1), c)",
                 "spark": "MAP_FROM_ARRAYS(ARRAY(1), c)",
                 "snowflake": "OBJECT_CONSTRUCT([1], c)",
-            },
-        )
-        self.validate_all(
-            "SELECT ARRAY_SORT(x)",
-            write={
-                "duckdb": "SELECT ARRAY_SORT(x)",
-                "presto": "SELECT ARRAY_SORT(x)",
-                "hive": "SELECT SORT_ARRAY(x)",
-                "spark": "SELECT ARRAY_SORT(x)",
             },
         )
         self.validate_all(
@@ -1001,17 +1290,42 @@ TBLPROPERTIES (
         self.validate_all(
             "STRING_AGG(x, ', ')",
             write={
-                "spark, version=3.0.0": "ARRAY_JOIN(COLLECT_LIST(x), ', ')",
+                "spark, version=3.0.0": "ARRAY_JOIN(NULLIF(COLLECT_LIST(x), ARRAY()), ', ')",
                 "spark, version=4.0.0": "LISTAGG(x, ', ')",
                 "spark": "LISTAGG(x, ', ')",
             },
         )
         self.validate_all(
             "LISTAGG(x, ', ')",
+            read={
+                "spark": "LISTAGG(ALL x, ', ')",
+                "databricks": "LISTAGG(ALL x, ', ')",
+            },
             write={
-                "spark, version=3.0.0": "ARRAY_JOIN(COLLECT_LIST(x), ', ')",
+                "spark, version=3.0.0": "ARRAY_JOIN(NULLIF(COLLECT_LIST(x), ARRAY()), ', ')",
                 "spark, version=4.0.0": "LISTAGG(x, ', ')",
                 "spark": "LISTAGG(x, ', ')",
+            },
+        )
+        self.validate_all(
+            "LISTAGG(x, '-') WITHIN GROUP (ORDER BY x DESC)",
+            read={
+                "spark": "LISTAGG(ALL x, '-') WITHIN GROUP (ORDER BY x DESC)",
+                "databricks": "LISTAGG(ALL x, '-') WITHIN GROUP (ORDER BY x DESC)",
+            },
+        )
+        self.validate_all(
+            "LISTAGG(DISTINCT x, '-')",
+            write={
+                "spark": "LISTAGG(DISTINCT x, '-')",
+                "databricks": "LISTAGG(DISTINCT x, '-')",
+            },
+        )
+        self.validate_all(
+            "LISTAGG(DISTINCT x, '-') WITHIN GROUP (ORDER BY x DESC)",
+            write={
+                "spark": "LISTAGG(DISTINCT x, '-') WITHIN GROUP (ORDER BY x DESC)",
+                "databricks": "LISTAGG(DISTINCT x, '-') WITHIN GROUP (ORDER BY x DESC)",
             },
         )
         self.validate_all(
@@ -1069,6 +1383,8 @@ TBLPROPERTIES (
                 "databricks": "SELECT * FROM foo TIMESTAMP AS OF '2020-01-01 00:00:00' AS bar",
             },
         )
+        self.validate_identity("SELECT timestamp AS of FROM t")
+        self.validate_identity("SELECT version AS of FROM t")
 
         self.validate_all(
             "WITH RECURSIVE t(n) AS (SELECT * FROM VALUES (1) AS _values) SELECT n FROM t",
@@ -1079,6 +1395,10 @@ TBLPROPERTIES (
             write={
                 "databricks": "WITH RECURSIVE t(n) AS (SELECT * FROM VALUES (1) AS _values) SELECT n FROM t",
             },
+        )
+        self.validate_identity(
+            "SELECT 1 AS a UNION ALL (VALUES (2), (3) AS v(a) ORDER BY 1 DESC LIMIT 1)",
+            "SELECT 1 AS a UNION ALL (SELECT * FROM VALUES (2), (3) AS v(a) ORDER BY 1 DESC LIMIT 1)",
         )
 
     def test_named_struct(self):
@@ -1095,6 +1415,47 @@ TBLPROPERTIES (
             "SELECT a, LOGICAL_OR(b) FROM table GROUP BY a",
             write={"spark": "SELECT a, BOOL_OR(b) FROM table GROUP BY a"},
         )
+
+    def test_grouping_sets_as_group_by_element(self):
+        suffix_sql = "SELECT COUNT(1), d, h FROM t GROUP BY d, h GROUPING SETS ((d, h), (d))"
+        element_sql = "SELECT COUNT(1), d, h FROM t GROUP BY d, h, GROUPING SETS ((d, h), (d))"
+
+        for sql, is_suffix in (
+            (suffix_sql, True),
+            (element_sql, False),
+            ("SELECT a FROM t GROUP BY a, GROUPING SETS ((a)), GROUPING SETS ((a))", False),
+            ("SELECT COUNT(1), d, h FROM t GROUP BY GROUPING SETS ((d, h), (d))", False),
+        ):
+            with self.subTest(sql=sql):
+                group = self.validate_identity(sql).args["group"]
+                self.assertIs(bool(group.args.get("grouping_sets")), is_suffix)
+                self.assertIs(
+                    any(isinstance(e, exp.GroupingSets) for e in group.expressions), not is_suffix
+                )
+
+        # The relative order of GROUP BY items must be preserved
+        self.validate_identity("SELECT c1, c2, c3, c4 FROM t GROUP BY CUBE (c1, c2), c3, c4")
+        self.validate_identity("SELECT c1, c2, c3, c4 FROM t GROUP BY c3, CUBE (c1, c2), c4")
+        self.validate_identity("SELECT a, b, c FROM t GROUP BY ROLLUP (a), b, CUBE (c)")
+        self.validate_identity("SELECT a, b, c FROM t GROUP BY a, GROUPING SETS ((a), (b)), c")
+
+        with self.assertRaises(ParseError):
+            self.parse_one("SELECT a FROM t GROUP BY a GROUPING SETS ((a)), GROUPING SETS ((a))")
+
+        suffix_expression = self.parse_one(suffix_sql)
+        for dialect in ("hive", "spark"):
+            with self.subTest(dialect=dialect):
+                self.assertEqual(
+                    suffix_expression.sql(dialect, unsupported_level=ErrorLevel.RAISE),
+                    suffix_sql,
+                )
+
+        self.assertEqual(
+            suffix_expression.sql("trino", unsupported_level=ErrorLevel.IGNORE),
+            element_sql,
+        )
+        with self.assertRaises(UnsupportedError):
+            suffix_expression.sql("trino", unsupported_level=ErrorLevel.RAISE)
 
     def test_current_user(self):
         self.validate_all(
@@ -1122,6 +1483,15 @@ TBLPROPERTIES (
         )
         self.validate_identity(
             "SELECT TRANSFORM(zip_code, name, age) USING 'cat' FROM person WHERE zip_code > 94500"
+        )
+
+    def test_multitable_inserts(self):
+        self.validate_identity(
+            "FROM x INSERT OVERWRITE TABLE a PARTITION(ds = '1') SELECT k WHERE v > 0 INSERT INTO b SELECT k, v"
+        )
+        self.validate_identity(
+            "FROM (SELECT k, v FROM x QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) = 1) AS s INSERT INTO t SELECT s.v INSERT INTO u SELECT s.k",
+            "FROM (SELECT k, v FROM (SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS _w FROM x) AS _t WHERE _w = 1) AS s INSERT INTO t SELECT s.v INSERT INTO u SELECT s.k",
         )
 
     def test_insert_cte(self):
@@ -1213,6 +1583,90 @@ TBLPROPERTIES (
             write={
                 "presto": "SELECT col, pos, IF(_u_2.pos_2 = _u_3.pos_3, _u_3.col_2) AS col_2, IF(_u_2.pos_2 = _u_3.pos_3, _u_3.pos_3) AS pos_3 FROM _u CROSS JOIN UNNEST(SEQUENCE(1, GREATEST(CARDINALITY(ARRAY[2, 3])))) AS _u_2(pos_2) CROSS JOIN UNNEST(ARRAY[2, 3]) WITH ORDINALITY AS _u_3(col_2, pos_3) WHERE _u_2.pos_2 = _u_3.pos_3 OR (_u_2.pos_2 > CARDINALITY(ARRAY[2, 3]) AND _u_3.pos_3 = CARDINALITY(ARRAY[2, 3]))",
             },
+        )
+        self.validate_all(
+            "SELECT EXPLODE(x) AS a, (SELECT MAX(b) FROM (SELECT EXPLODE(ARRAY(1, 2)) AS b)) AS m FROM tbl",
+            write={
+                "bigquery": "SELECT IF(pos = pos_2, a, NULL) AS a, (SELECT MAX(b) FROM (SELECT IF(pos = pos_2, b, NULL) AS b FROM UNNEST(GENERATE_ARRAY(0, GREATEST(ARRAY_LENGTH([1, 2])) - 1)) AS pos CROSS JOIN UNNEST([1, 2]) AS b WITH OFFSET AS pos_2 WHERE pos = pos_2 OR (pos > (ARRAY_LENGTH([1, 2]) - 1) AND pos_2 = (ARRAY_LENGTH([1, 2]) - 1)))) AS m FROM tbl CROSS JOIN UNNEST(GENERATE_ARRAY(0, GREATEST(ARRAY_LENGTH(x)) - 1)) AS pos CROSS JOIN UNNEST(x) AS a WITH OFFSET AS pos_2 WHERE pos = pos_2 OR (pos > (ARRAY_LENGTH(x) - 1) AND pos_2 = (ARRAY_LENGTH(x) - 1))",
+                "presto": "SELECT IF(_u.pos = _u_2.pos_2, _u_2.a) AS a, (SELECT MAX(b) FROM (SELECT IF(_u.pos = _u_2.pos_2, _u_2.b) AS b FROM UNNEST(SEQUENCE(1, GREATEST(CARDINALITY(ARRAY[1, 2])))) AS _u(pos) CROSS JOIN UNNEST(ARRAY[1, 2]) WITH ORDINALITY AS _u_2(b, pos_2) WHERE _u.pos = _u_2.pos_2 OR (_u.pos > CARDINALITY(ARRAY[1, 2]) AND _u_2.pos_2 = CARDINALITY(ARRAY[1, 2])))) AS m FROM tbl CROSS JOIN UNNEST(SEQUENCE(1, GREATEST(CARDINALITY(x)))) AS _u(pos) CROSS JOIN UNNEST(x) WITH ORDINALITY AS _u_2(a, pos_2) WHERE _u.pos = _u_2.pos_2 OR (_u.pos > CARDINALITY(x) AND _u_2.pos_2 = CARDINALITY(x))",
+                "spark": "SELECT EXPLODE(x) AS a, (SELECT MAX(b) FROM (SELECT EXPLODE(ARRAY(1, 2)) AS b)) AS m FROM tbl",
+            },
+        )
+
+    def test_lateral_view_outer(self):
+        for sql in (
+            "SELECT a FROM x LATERAL VIEW OUTER EXPLODE(y) t AS a",
+            "SELECT a FROM x LATERAL VIEW EXPLODE_OUTER(y) t AS a",
+        ):
+            with self.subTest(sql):
+                self.validate_all(
+                    sql,
+                    write={
+                        "athena": "SELECT a FROM x LEFT JOIN UNNEST(y) AS t(a) ON TRUE",
+                        "duckdb": "SELECT a FROM x LEFT JOIN UNNEST(y) AS t(a) ON TRUE",
+                        "presto": "SELECT a FROM x CROSS JOIN UNNEST(y) AS t(a)",
+                        "trino": "SELECT a FROM x LEFT JOIN UNNEST(y) AS t(a) ON TRUE",
+                        "spark": sql,
+                    },
+                )
+                with self.assertRaises(UnsupportedError):
+                    self.parse_one(sql).sql("presto", unsupported_level=ErrorLevel.RAISE)
+
+        for sql in (
+            "SELECT a FROM x LATERAL VIEW OUTER POSEXPLODE(y) t AS pos, col",
+            "SELECT a FROM x LATERAL VIEW POSEXPLODE_OUTER(y) t AS pos, col",
+        ):
+            with self.subTest(sql):
+                self.validate_all(
+                    sql,
+                    write={
+                        "duckdb": "SELECT a FROM x LEFT JOIN LATERAL (SELECT pos - 1 AS pos, col FROM UNNEST(y) WITH ORDINALITY AS t(col, pos)) ON TRUE",
+                        "presto": "SELECT a FROM x CROSS JOIN LATERAL (SELECT pos - 1 AS pos, col FROM UNNEST(y) WITH ORDINALITY AS t(col, pos))",
+                        "trino": "SELECT a FROM x LEFT JOIN LATERAL (SELECT pos - 1 AS pos, col FROM UNNEST(y) WITH ORDINALITY AS t(col, pos)) ON TRUE",
+                        "spark": sql,
+                    },
+                )
+
+        self.validate_all(
+            "SELECT a, b FROM x LATERAL VIEW OUTER INLINE(y) t AS a, b",
+            write={
+                "duckdb": "SELECT a, b FROM x LEFT JOIN LATERAL (SELECT UNNEST(y, max_depth => 2)) AS t(a, b) ON TRUE",
+                "presto": "SELECT a, b FROM x CROSS JOIN UNNEST(y) AS t(a, b)",
+                "trino": "SELECT a, b FROM x LEFT JOIN UNNEST(y) AS t(a, b) ON TRUE",
+                "spark": "SELECT a, b FROM x LATERAL VIEW OUTER INLINE(y) t AS a, b",
+            },
+        )
+
+    def test_explode_map(self):
+        from sqlglot.optimizer.annotate_types import annotate_types
+        from sqlglot.optimizer.qualify import qualify
+
+        expression = annotate_types(self.parse_one("SELECT EXPLODE(MAP(1, 'a')) AS (k, v)"))
+        self.assertEqual(
+            expression.sql("presto"),
+            "SELECT _u_2.k AS k, _u_2.v AS v FROM UNNEST(MAP(ARRAY[1], ARRAY['a'])) AS _u_2(k, v)",
+        )
+
+        schema = {"tbl": {"cells": "MAP<INT, STRING>"}}
+        expression = qualify(
+            self.parse_one("SELECT EXPLODE(cells) AS (cell_id, cell_name) FROM tbl"),
+            dialect="spark",
+            schema=schema,
+        )
+        expression = annotate_types(expression, dialect="spark", schema=schema)
+        self.assertEqual(
+            expression.sql("trino"),
+            'SELECT _u_2."cell_id" AS "cell_id", _u_2."cell_name" AS "cell_name" FROM "tbl" AS "tbl" CROSS JOIN UNNEST("tbl"."cells") AS _u_2("cell_id", "cell_name")',
+        )
+
+        expression = annotate_types(
+            self.parse_one("SELECT EXPLODE(tbl.cells) FROM tbl"),
+            dialect="spark",
+            schema=schema,
+        )
+        self.assertEqual(
+            expression.sql("trino"),
+            "SELECT _u_2.key AS key, _u_2.value AS value FROM tbl CROSS JOIN UNNEST(tbl.cells) AS _u_2(key, value)",
         )
 
     def test_strip_modifiers(self):
@@ -1316,6 +1770,39 @@ TBLPROPERTIES (
                     """WITH "test_table" AS (SELECT 12345 AS "id_column", ARRAY[CAST(ROW('John', 30) AS ROW("name" VARCHAR, "age" INTEGER)), CAST(ROW('Mary', 20) AS ROW("name" VARCHAR, "age" INTEGER)), CAST(ROW('Mike', 80) AS ROW("name" VARCHAR, "age" INTEGER)), CAST(ROW('Dan', 50) AS ROW("name" VARCHAR, "age" INTEGER))] AS "struct_column") SELECT "test_table"."id_column" AS "id_column", "explode_view"."name" AS "name", "explode_view"."age" AS "age" FROM "test_table" AS "test_table" CROSS JOIN UNNEST("test_table"."struct_column") AS "explode_view"("name", "age")""",
                 )
 
+        with self.subTest("Annotated exploded column of a previous exploded column"):
+            expr = self.parse_one(
+                "WITH t AS (SELECT ARRAY(STRUCT(ARRAY(1, 2) AS a)) AS arr) "
+                "SELECT x FROM t LATERAL VIEW EXPLODE(arr) t1 AS s LATERAL VIEW EXPLODE(s.a) t2 AS x"
+            )
+            annotated = annotate_types(qualify(expr, dialect="spark"), dialect="spark")
+
+            self.assertEqual(
+                annotated.sql("presto"),
+                """WITH "t" AS (SELECT ARRAY[CAST(ROW(ARRAY[1, 2]) AS ROW("a" ARRAY(INTEGER)))] AS "arr") SELECT "t2"."x" AS "x" FROM "t" AS "t" CROSS JOIN UNNEST("t"."arr") AS "t1"("a") CROSS JOIN UNNEST("t1"."a") AS "t2"("x")""",
+            )
+
+    def test_ordered_percentiles(self):
+        cont = "PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY x DESC)"
+        disc = "PERCENTILE_DISC(0.25) WITHIN GROUP (ORDER BY x DESC)"
+        approx = "PERCENTILE_APPROX(x, 0.25)"
+        source = "FROM VALUES (0), (10) AS t(x)"
+        sql = f"SELECT {cont}, {disc} {source}"
+        fallback = f"SELECT {approx}, {approx} {source}"
+        self.validate_all(
+            sql,
+            read={"databricks": sql},
+            write={
+                "spark2": fallback,
+                "spark, version=3.2": fallback,
+                "spark, version=3.3": sql,
+                "databricks, version=10.3": fallback,
+                "databricks, version=10.4": f"SELECT {cont}, {approx} {source}",
+                "databricks, version=11.3": sql,
+                "databricks": sql,
+            },
+        )
+
     def test_approx_percentile(self):
         self.validate_all(
             "PERCENTILE_APPROX(DISTINCT col, 0.3)",
@@ -1352,6 +1839,38 @@ TBLPROPERTIES (
             write={
                 "databricks": "SELECT ARRAY_INSERT(ARRAY('a', 'b', 'c'), 1, 'z')",
                 "spark": "SELECT ARRAY_INSERT(ARRAY('a', 'b', 'c'), 1, 'z')",
+                "snowflake": "SELECT ARRAY_INSERT(['a', 'b', 'c'], 0, 'z')",
+            },
+        )
+        self.validate_all(
+            "SELECT ARRAY_INSERT(ARRAY('a', 'b', 'c'), -2, 'z')",
+            read={
+                "snowflake": "SELECT ARRAY_INSERT(['a', 'b', 'c'], -1, 'z')",
+            },
+            write={
+                "snowflake": "SELECT ARRAY_INSERT(['a', 'b', 'c'], -1, 'z')",
+            },
+        )
+        self.validate_all(
+            "SELECT ARRAY_INSERT(ARRAY('a', 'b', 'c'), -1, 'z')",
+            write={
+                "snowflake": "SELECT ARRAY_INSERT(['a', 'b', 'c'], ARRAY_SIZE(['a', 'b', 'c']), 'z')",
+            },
+        )
+        self.validate_all(
+            "SELECT ARRAY_INSERT(ARRAY('a', 'b', 'c'), 3, 'z')",
+            read={
+                "snowflake": "SELECT ARRAY_INSERT(['a', 'b', 'c'], 2, 'z')",
+            },
+        )
+
+    def test_array_slice(self):
+        self.validate_all(
+            "SLICE(x, 2, 3)",
+            read={
+                "clickhouse": "arraySlice(x, 2, 3)",
+                "presto": "SLICE(x, 2, 3)",
+                "spark": "SLICE(x, 2, 3)",
             },
         )
 

@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import typing as t
+
 from sqlglot import exp
 from sqlglot.dialects.dialect import (
     approx_count_distinct_sql,
+    no_filter_sql,
     property_sql,
     rename_func,
     time_format,
-    unit_to_str,
+    weekstart_unit_to_str,
 )
 from sqlglot.generators.mysql import MySQLGenerator
+from sqlglot.optimizer.scope import find_in_scope
 
 
 def _lag_lead_sql(self, expression: exp.Lag | exp.Lead) -> str:
@@ -21,7 +25,15 @@ def _lag_lead_sql(self, expression: exp.Lag | exp.Lead) -> str:
 
 
 class DorisGenerator(MySQLGenerator):
+    def match_sql(self, expression: exp.Match) -> str:
+        kind = expression.text("kind")
+        sql = self.binary(expression, f"MATCH_{kind}" if kind else "MATCH")
+        analyzer = self.sql(expression, "analyzer")
+        return f"{sql} USING ANALYZER {analyzer}" if analyzer else sql
+
     LAST_DAY_SUPPORTS_DATE_PART = False
+    NULL_ORDERING_SUPPORTED: bool | None = True
+    SUPPORTS_ALTER_COLUMN_NULLABILITY = False
     VARCHAR_REQUIRES_SIZE = False
     WITH_PROPERTIES_PREFIX = "PROPERTIES"
     RENAME_TABLE_WITH_DB = False
@@ -29,6 +41,7 @@ class DorisGenerator(MySQLGenerator):
 
     TYPE_MAPPING = {
         **MySQLGenerator.TYPE_MAPPING,
+        exp.DType.INT128: "LARGEINT",
         exp.DType.TEXT: "STRING",
         exp.DType.TIMESTAMP: "DATETIME",
         exp.DType.TIMESTAMPTZ: "DATETIME",
@@ -39,23 +52,26 @@ class DorisGenerator(MySQLGenerator):
         exp.UniqueKeyProperty: exp.Properties.Location.POST_SCHEMA,
         exp.PartitionedByProperty: exp.Properties.Location.POST_SCHEMA,
         exp.BuildProperty: exp.Properties.Location.POST_SCHEMA,
+        exp.Property: exp.Properties.Location.POST_WITH,
     }
 
-    CAST_MAPPING = {}
-    TIMESTAMP_FUNC_TYPES = set()
+    CAST_MAPPING: t.ClassVar[dict[exp.DType, str]] = {}
+    TIMESTAMP_FUNC_TYPES: t.ClassVar[set[exp.DType]] = set()
 
     TRANSFORMS = {
-        **MySQLGenerator.TRANSFORMS,
+        **{k: v for k, v in MySQLGenerator.TRANSFORMS.items() if k != exp.ArrayAgg},
         exp.AddMonths: rename_func("MONTHS_ADD"),
         exp.ApproxDistinct: approx_count_distinct_sql,
         exp.ArgMax: rename_func("MAX_BY"),
         exp.ArgMin: rename_func("MIN_BY"),
-        exp.ArrayAgg: rename_func("COLLECT_LIST"),
+        exp.ArrayFilter: lambda self, e: self.func("ARRAY_FILTER", e.expression, e.this),
         exp.ArrayToString: rename_func("ARRAY_JOIN"),
         exp.ArrayUniqueAgg: rename_func("COLLECT_SET"),
         exp.CurrentDate: lambda self, _: self.func("CURRENT_DATE"),
         exp.CurrentTimestamp: lambda self, _: self.func("NOW"),
-        exp.DateTrunc: lambda self, e: self.func("DATE_TRUNC", e.this, unit_to_str(e)),
+        exp.DateTrunc: lambda self, e: self.func(
+            "DATE_TRUNC", e.this, weekstart_unit_to_str(self, e)
+        ),
         exp.EuclideanDistance: rename_func("L2_DISTANCE"),
         exp.GroupConcat: lambda self, e: self.func(
             "GROUP_CONCAT", e.this, e.args.get("separator") or exp.Literal.string(",")
@@ -75,7 +91,9 @@ class DorisGenerator(MySQLGenerator):
         exp.TsOrDsAdd: lambda self, e: self.func("DATE_ADD", e.this, e.expression),
         exp.TsOrDsToDate: lambda self, e: self.func("TO_DATE", e.this),
         exp.TimeToUnix: rename_func("UNIX_TIMESTAMP"),
-        exp.TimestampTrunc: lambda self, e: self.func("DATE_TRUNC", e.this, unit_to_str(e)),
+        exp.TimestampTrunc: lambda self, e: self.func(
+            "DATE_TRUNC", e.this, weekstart_unit_to_str(self, e)
+        ),
         exp.UnixToStr: lambda self, e: self.func(
             "FROM_UNIXTIME", e.this, time_format("doris")(self, e)
         ),
@@ -97,6 +115,7 @@ class DorisGenerator(MySQLGenerator):
         "alter",
         "analyze",
         "analyzed",
+        "analyzer",
         "and",
         "anti",
         "append",
@@ -104,6 +123,7 @@ class DorisGenerator(MySQLGenerator):
         "array_range",
         "as",
         "asc",
+        "asof",
         "at",
         "authors",
         "auto",
@@ -125,6 +145,7 @@ class DorisGenerator(MySQLGenerator):
         "bitxor",
         "blob",
         "boolean",
+        "both",
         "brief",
         "broker",
         "buckets",
@@ -141,6 +162,7 @@ class DorisGenerator(MySQLGenerator):
         "catalogs",
         "chain",
         "char",
+        "char_filter",
         "character",
         "charset",
         "check",
@@ -220,6 +242,7 @@ class DorisGenerator(MySQLGenerator):
         "drop",
         "dropp",
         "dual",
+        "dump",
         "duplicate",
         "dynamic",
         "else",
@@ -322,8 +345,10 @@ class DorisGenerator(MySQLGenerator):
         "largeint",
         "last",
         "lateral",
+        "layout",
         "ldap",
         "ldap_admin_password",
+        "leading",
         "left",
         "less",
         "level",
@@ -345,6 +370,7 @@ class DorisGenerator(MySQLGenerator):
         "match",
         "match_all",
         "match_any",
+        "match_condition",
         "match_phrase",
         "match_phrase_edge",
         "match_phrase_prefix",
@@ -370,6 +396,7 @@ class DorisGenerator(MySQLGenerator):
         "next",
         "ngram_bf",
         "no",
+        "no_use_mv",
         "non_nullable",
         "not",
         "null",
@@ -403,6 +430,7 @@ class DorisGenerator(MySQLGenerator):
         "permissive",
         "physical",
         "plan",
+        "play",
         "process",
         "plugin",
         "plugins",
@@ -513,6 +541,9 @@ class DorisGenerator(MySQLGenerator):
         "timestampdiff",
         "tinyint",
         "to",
+        "token_filter",
+        "tokenizer",
+        "trailing",
         "transaction",
         "trash",
         "tree",
@@ -520,6 +551,7 @@ class DorisGenerator(MySQLGenerator):
         "trim",
         "true",
         "truncate",
+        "try_cast",
         "type",
         "type_cast",
         "types",
@@ -532,6 +564,7 @@ class DorisGenerator(MySQLGenerator):
         "unsigned",
         "update",
         "use",
+        "use_mv",
         "user",
         "using",
         "value",
@@ -555,6 +588,59 @@ class DorisGenerator(MySQLGenerator):
         "xor",
         "year",
     }
+
+    def filter_sql(self, expression: exp.Filter) -> str:
+        agg = expression.this
+        arg = agg.this
+        count_star = isinstance(agg, exp.Count) and (arg is None or arg == exp.Star())
+        if isinstance(arg, exp.Distinct) and len(arg.expressions) == 1:
+            arg = arg.expressions[0]
+        if isinstance(arg, exp.Paren):
+            arg = arg.unnest()
+
+        if (
+            not isinstance(agg, (exp.Count, exp.Sum, exp.Avg, exp.Min, exp.Max, exp.AnyValue))
+            or (isinstance(expression.parent, exp.Window) and expression.arg_key == "this")
+            or agg.expressions
+            or isinstance(arg, (exp.Distinct, exp.Order, exp.Limit, exp.HavingMax, exp.Tuple))
+            or (not count_star and find_in_scope(agg, exp.Star))
+        ):
+            self.unsupported("Cannot rewrite this aggregate FILTER for Doris")
+            return super().filter_sql(expression)
+
+        expression = expression.copy()
+        if count_star:
+            # Rewrite COUNT(*) as COUNT(1) to avoid generating COUNT_IF, which Doris lacks.
+            expression.this.set("this", exp.Literal.number(1))
+        return no_filter_sql(self, expression)
+
+    def array_sql(self, expression: exp.Array) -> str:
+        args = expression.expressions
+        has_single_query_arg = len(args) == 1 and isinstance(args[0], (exp.Query, exp.Values))
+        if has_single_query_arg and not expression.args.get("value_constructor"):
+            self.unsupported("Doris does not support ARRAY constructors from a query")
+        return self.func("ARRAY", *args)
+
+    def arrayagg_sql(self, expression: exp.ArrayAgg) -> str:
+        name = "COLLECT_LIST" if expression.args.get("nulls_excluded") else "ARRAY_AGG"
+        sql = self.func(name, expression.this)
+        if isinstance(expression.this, exp.Order) or isinstance(
+            expression.parent, (exp.Filter, exp.WithinGroup)
+        ):
+            self.unsupported(f"Doris does not support aggregate ORDER BY or FILTER on {name}")
+            return sql
+        if expression.args.get("null_on_empty") and not (
+            isinstance(expression.parent, exp.Window) and expression.arg_key == "this"
+        ):
+            return self.func("NULLIF", sql, exp.array())
+        return sql
+
+    def window_sql(self, expression: exp.Window) -> str:
+        sql = super().window_sql(expression)
+        agg = expression.this
+        if isinstance(agg, exp.ArrayAgg) and agg.args.get("null_on_empty"):
+            return self.func("NULLIF", sql, exp.array())
+        return sql
 
     def uniquekeyproperty_sql(
         self, expression: exp.UniqueKeyProperty, prefix: str = "UNIQUE KEY"

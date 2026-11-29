@@ -16,14 +16,24 @@ class ClickHouse(Dialect):
     INDEX_OFFSET = 1
     NORMALIZE_FUNCTIONS: bool | str = False
     NULL_ORDERING = "nulls_are_last"
+    SUPPORTS_ORDER_BY_ALL = True
     SUPPORTS_USER_DEFINED_TYPES = False
-    SAFE_DIVISION = True
     LOG_BASE_FIRST: bool | None = None
     FORCE_EARLY_ALIAS_REF_EXPANSION = True
-    PRESERVE_ORIGINAL_NAMES = True
+    SUPPORTS_FORWARD_ALIAS_REFS = True
+    PREFER_PROJECTION_ALIASES_IN_DOT_PATHS = True
+    ORIGINAL_NAME_META_KEY = "clickhouse_name"
     NUMBERS_CAN_BE_UNDERSCORE_SEPARATED = True
     IDENTIFIERS_CAN_START_WITH_DIGIT = True
     HEX_STRING_IS_INTEGER_TYPE = True
+
+    # https://clickhouse.com/docs/sql-reference/functions/date-time-functions#formatDateTime
+    TIME_MAPPING = {
+        "%%": "%%",
+        "%M": "%B",
+        "%i": "%M",
+        "%W": "%A",
+    }
 
     # https://github.com/ClickHouse/ClickHouse/issues/33935#issue-1112165779
     NORMALIZATION_STRATEGY = NormalizationStrategy.CASE_SENSITIVE
@@ -32,6 +42,13 @@ class ClickHouse(Dialect):
 
     UNESCAPED_SEQUENCES = {
         "\\0": "\0",
+        "\\e": "\x1b",
+        "\\N": "",
+        "\\/": "/",
+        '\\"': '"',
+        "\\=": "=",
+        "\\`": "`",
+        **{"\\" + chr(i): chr(i) for i in range(1, 32)},
     }
 
     CREATABLE_KIND_MAPPING = {"DATABASE": "SCHEMA"}
@@ -69,7 +86,10 @@ class ClickHouse(Dialect):
         return column_aliases
 
     class Tokenizer(tokens.Tokenizer):
+        NUMERIC_ESCAPES = {"x": (16, 2, 2, 0xFF)}
+        NUMERIC_ESCAPES_ARE_BYTES = True
         COMMENTS = ["--", "#", "#!", ("/*", "*/")]
+        COMMENTS_TERMINATE_AT_NEWLINE_ONLY = True
         IDENTIFIERS = ['"', "`"]
         IDENTIFIER_ESCAPES = ["\\"]
         STRING_ESCAPES = ["'", "\\"]
@@ -107,7 +127,9 @@ class ClickHouse(Dialect):
             "UINT8": TokenType.UTINYINT,
             "IPV4": TokenType.IPV4,
             "IPV6": TokenType.IPV6,
+            "PASTE": TokenType.PASTE,
             "POINT": TokenType.POINT,
+            "PROJECTION": TokenType.PROJECTION,
             "RING": TokenType.RING,
             "LINESTRING": TokenType.LINESTRING,
             "MULTILINESTRING": TokenType.MULTILINESTRING,

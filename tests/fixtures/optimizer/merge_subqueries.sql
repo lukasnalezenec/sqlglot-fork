@@ -20,6 +20,44 @@ SELECT (x.a * x.b) + x.a AS e FROM x AS x;
 SELECT 2 * foo AS bar FROM (SELECT CAST(b AS DOUBLE) AS foo FROM x);
 SELECT 2 * CAST(x.b AS DOUBLE) AS bar FROM x AS x;
 
+# title: Wrap comparison in IN
+SELECT c IN (FALSE) AS d FROM (SELECT a > 1 AS c FROM x);
+SELECT (x.a > 1) IN (FALSE) AS d FROM x AS x;
+
+# title: Wrap IS NULL in BETWEEN
+SELECT c BETWEEN FALSE AND TRUE AS d FROM (SELECT a IS NULL AS c FROM x);
+SELECT (x.a IS NULL) BETWEEN FALSE AND TRUE AS d FROM x AS x;
+
+# title: Wrap comparison used as a BETWEEN bound
+SELECT FALSE BETWEEN FALSE AND c AS d FROM (SELECT a > 1 AS c FROM x);
+SELECT FALSE BETWEEN FALSE AND (x.a > 1) AS d FROM x AS x;
+
+# title: Wrap AND in IN
+SELECT c IN (FALSE) AS d FROM (SELECT a > 1 AND b > 1 AS c FROM x);
+SELECT (x.a > 1 AND x.b > 1) IN (FALSE) AS d FROM x AS x;
+
+# title: Wrap equality in IN
+SELECT c IN (FALSE) AS d FROM (SELECT a = 1 AS c FROM x);
+SELECT (x.a = 1) IN (FALSE) AS d FROM x AS x;
+
+# title: Don't wrap equality in AND
+SELECT c AND b = 1 AS d FROM (SELECT a = 1 AS c, b FROM x);
+SELECT x.a = 1 AND x.b = 1 AS d FROM x AS x;
+
+# title: Wrap OR in AND
+SELECT c AND b > 0 AS d FROM (SELECT a > 1 OR b > 1 AS c, b FROM x);
+SELECT (x.a > 1 OR x.b > 1) AND x.b > 0 AS d FROM x AS x;
+
+# title: Don't wrap an IN list element
+SELECT TRUE IN (c, FALSE) AS d FROM (SELECT a > 1 AS c FROM x);
+SELECT TRUE IN (x.a > 1, FALSE) AS d FROM x AS x;
+
+# title: Don't wrap the list operand of DuckDB's IN
+# dialect: duckdb
+# execute_min_python: 3.11
+SELECT 1 IN f AS d FROM (SELECT [a, b][1:1] AS f FROM x);
+SELECT 1 IN [x.a, x.b][1:1] AS d FROM x AS x;
+
 # title: Don't wrap a wrapped expression
 SELECT foo * 2 AS bar FROM (SELECT (1 + 2 + 3) AS foo FROM x);
 SELECT (1 + 2 + 3) * 2 AS bar FROM x AS x;
@@ -56,6 +94,10 @@ SELECT x.a AS a, y.c AS c FROM x AS x JOIN y AS y ON x.b = y.b;
 # title: Inner query has conflicting name in outer query
 SELECT a, c FROM (SELECT q.a, q.b FROM x AS q) AS x JOIN y AS q ON x.b = q.b;
 SELECT q_2.a AS a, q.c AS c FROM x AS q_2 JOIN y AS q ON q_2.b = q.b;
+
+# title: Inner query has conflicting name in ANTI join source
+SELECT d2.c1 FROM (SELECT a AS c1 FROM x AS x) AS d2 ANTI JOIN x AS x ON c1 >= 0;
+SELECT x_2.a AS c1 FROM x AS x_2 ANTI JOIN x AS x ON x_2.a >= 0;
 
 # title: Inner query has conflicting name in joined source
 SELECT x.a, q.c FROM (SELECT a, x.b FROM x JOIN y AS q ON x.b = q.b) AS x JOIN y AS q ON x.b = q.b;
@@ -144,6 +186,154 @@ SELECT x.b AS b, y.b AS b2 FROM (SELECT x.b AS b FROM x AS x WHERE x.b = 1) AS x
 # title: Right join, no predicates
 SELECT x.b AS b, y.b AS b2 FROM (SELECT x.b AS b FROM x AS x) AS x RIGHT JOIN (SELECT y.b AS b FROM y AS y) AS y ON x.b = y.b;
 SELECT x.b AS b, y.b AS b2 FROM x AS x RIGHT JOIN y AS y ON x.b = y.b;
+
+# title: Left join with a constant projection
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, 1 AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN (SELECT y.b AS b, 1 AS c FROM y AS y) AS q ON x.a = q.b;
+
+# title: Left join with COALESCE
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, COALESCE(y.c, 0) AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN (SELECT y.b AS b, COALESCE(y.c, 0) AS c FROM y AS y) AS q ON x.a = q.b;
+
+# title: Left join with CASE
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, CASE WHEN y.c IS NULL THEN 0 ELSE y.c END AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN (SELECT y.b AS b, CASE WHEN y.c IS NULL THEN 0 ELSE y.c END AS c FROM y AS y) AS q ON x.a = q.b;
+
+# title: Left join with IS NULL
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, y.c IS NULL AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN (SELECT y.b AS b, y.c IS NULL AS c FROM y AS y) AS q ON x.a = q.b;
+
+# title: Left join with a null-safe comparison
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, y.c IS NOT DISTINCT FROM NULL AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN (SELECT y.b AS b, y.c IS NOT DISTINCT FROM NULL AS c FROM y AS y) AS q ON x.a = q.b;
+
+# title: Left join with a null-safe inequality
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, y.c IS DISTINCT FROM NULL AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN (SELECT y.b AS b, y.c IS DISTINCT FROM NULL AS c FROM y AS y) AS q ON x.a = q.b;
+
+# title: Left join with OR TRUE
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, y.c = 1 OR TRUE AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN (SELECT y.b AS b, y.c = 1 OR TRUE AS c FROM y AS y) AS q ON x.a = q.b;
+
+# title: Left join with CONCAT
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, CONCAT(y.c, 'x') AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN (SELECT y.b AS b, CONCAT(y.c, 'x') AS c FROM y AS y) AS q ON x.a = q.b;
+
+# title: Left join with GREATEST
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, GREATEST(y.c, 1) AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN (SELECT y.b AS b, GREATEST(y.c, 1) AS c FROM y AS y) AS q ON x.a = q.b;
+
+# title: Left join with a binary function
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, POWER(y.c, 0) AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN (SELECT y.b AS b, POWER(y.c, 0) AS c FROM y AS y) AS q ON x.a = q.b;
+
+# title: Left join with NULLIF
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, NULLIF(1, y.c) AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN (SELECT y.b AS b, NULLIF(1, y.c) AS c FROM y AS y) AS q ON x.a = q.b;
+
+# title: Left join with dialect-dependent concatenation
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, CAST(y.c AS TEXT) || 'x' AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN (SELECT y.b AS b, CAST(y.c AS TEXT) || 'x' AS c FROM y AS y) AS q ON x.a = q.b;
+
+# title: Left join with a nested non-null-propagating expression
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, COALESCE(y.c, 0) + 1 AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN (SELECT y.b AS b, COALESCE(y.c, 0) + 1 AS c FROM y AS y) AS q ON x.a = q.b;
+
+# title: Right join with a constant on the null-supplying side
+SELECT q.a, y.c FROM (SELECT x.b, 1 AS a FROM x) AS q RIGHT JOIN y ON q.b = y.b;
+SELECT q.a AS a, y.c AS c FROM (SELECT x.b AS b, 1 AS a FROM x AS x) AS q RIGHT JOIN y AS y ON q.b = y.b;
+
+# title: Full join with non-null-propagating projections on both sides
+SELECT p.a, q.c FROM (SELECT x.b, 1 AS a FROM x) AS p FULL JOIN (SELECT y.b, COALESCE(y.c, 0) AS c FROM y) AS q ON p.b = q.b;
+SELECT p.a AS a, q.c AS c FROM (SELECT x.b AS b, 1 AS a FROM x AS x) AS p FULL JOIN (SELECT y.b AS b, COALESCE(y.c, 0) AS c FROM y AS y) AS q ON p.b = q.b;
+
+# title: Joined subquery on the null-supplying side of a later right join
+SELECT q.c FROM x JOIN (SELECT y.b, 1 AS c FROM y) AS q ON x.a = q.b RIGHT JOIN y AS r ON x.a = r.b;
+SELECT q.c AS c FROM x AS x JOIN (SELECT y.b AS b, 1 AS c FROM y AS y) AS q ON x.a = q.b RIGHT JOIN y AS r ON x.a = r.b;
+
+# title: Joined subquery on the null-supplying side of a later full join
+SELECT q.c FROM x JOIN (SELECT y.b, 1 AS c FROM y) AS q ON x.a = q.b FULL JOIN y AS r ON x.a = r.b;
+SELECT q.c AS c FROM x AS x JOIN (SELECT y.b AS b, 1 AS c FROM y AS y) AS q ON x.a = q.b FULL JOIN y AS r ON x.a = r.b;
+
+# title: Left join with a constant referenced only in WHERE
+SELECT x.a FROM x LEFT JOIN (SELECT y.b, 1 AS c FROM y) AS q ON x.a = q.b WHERE q.c IS NULL;
+SELECT x.a AS a FROM x AS x LEFT JOIN (SELECT y.b AS b, 1 AS c FROM y AS y) AS q ON x.a = q.b WHERE q.c IS NULL;
+
+# title: Left join with a constant in a CTE
+WITH cte AS (SELECT y.b, 1 AS c FROM y) SELECT x.a, q.c FROM x LEFT JOIN cte AS q ON x.a = q.b;
+WITH cte AS (SELECT y.b AS b, 1 AS c FROM y AS y) SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN cte AS q ON x.a = q.b;
+
+# title: Constant projection inside a parenthesized left join
+WITH cte AS (SELECT y.b, 1 AS c FROM y) SELECT x.a, q.c FROM (x LEFT JOIN cte AS q ON x.a = q.b);
+WITH cte AS (SELECT y.b AS b, 1 AS c FROM y AS y) SELECT x.a AS a, q.c AS c FROM (x AS x LEFT JOIN cte AS q ON x.a = q.b);
+
+# title: Constant projection inside the null-supplying side of an enclosing join
+WITH cte AS (SELECT y.b, 1 AS c FROM y) SELECT x.a, q.c FROM x LEFT JOIN (y AS r JOIN cte AS q ON r.b = q.b) ON x.a = r.b;
+WITH cte AS (SELECT y.b AS b, 1 AS c FROM y AS y) SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN (y AS r JOIN cte AS q ON r.b = q.b) ON x.a = r.b;
+
+# title: Constant projection in the first source of a parenthesized right join
+WITH cte AS (SELECT y.b, 1 AS c FROM y) SELECT q.c FROM (cte AS q RIGHT JOIN x ON x.a = q.b);
+WITH cte AS (SELECT y.b AS b, 1 AS c FROM y AS y) SELECT q.c AS c FROM (cte AS q RIGHT JOIN x AS x ON x.a = q.b);
+
+# title: First source of a parenthesized join is null-supplied by a later right join
+WITH cte AS (SELECT y.b, 1 AS c FROM y) SELECT q.c FROM (cte AS q JOIN x ON x.a = q.b) RIGHT JOIN y AS r ON x.a = r.b;
+WITH cte AS (SELECT y.b AS b, 1 AS c FROM y AS y) SELECT q.c AS c FROM (cte AS q JOIN x AS x ON x.a = q.b) RIGHT JOIN y AS r ON x.a = r.b;
+
+# title: Left join with an unused constant projection can merge
+SELECT x.a, q.b FROM x LEFT JOIN (SELECT y.b, 1 AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, y.b AS b FROM x AS x LEFT JOIN y AS y ON x.a = y.b;
+
+# title: Left join with null-propagating arithmetic can merge
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, y.c + 1 AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, y.c + 1 AS c FROM x AS x LEFT JOIN y AS y ON x.a = y.b;
+
+# title: Left join with null-propagating bitwise arithmetic can merge
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, y.c & 1 AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, y.c & 1 AS c FROM x AS x LEFT JOIN y AS y ON x.a = y.b;
+
+# title: Left join with nested null-propagating expressions can merge
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, CAST(-(y.c + 1) AS BIGINT) AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, CAST(-(y.c + 1) AS BIGINT) AS c FROM x AS x LEFT JOIN y AS y ON x.a = y.b;
+
+# title: Left join with null-propagating comparisons can merge
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, NOT y.c = 1 AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, NOT y.c = 1 AS c FROM x AS x LEFT JOIN y AS y ON x.a = y.b;
+
+# title: Left join with a struct field can merge
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT t.b, t.s.a AS c FROM (VALUES (2, STRUCT(3 AS a)), (3, NULL)) AS t(b, s)) AS q ON x.a = q.b;
+SELECT x.a AS a, t.s.a AS c FROM x AS x LEFT JOIN (VALUES (2, STRUCT(3 AS a)), (3, NULL)) AS t(b, s) ON x.a = t.b;
+
+# title: Left join with a nested struct field can merge
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT t.b, t.s.n.a AS c FROM (VALUES (2, STRUCT(STRUCT(3 AS a) AS n)), (3, NULL)) AS t(b, s)) AS q ON x.a = q.b;
+SELECT x.a AS a, t.s.n.a AS c FROM x AS x LEFT JOIN (VALUES (2, STRUCT(STRUCT(3 AS a) AS n)), (3, NULL)) AS t(b, s) ON x.a = t.b;
+
+# title: Left join with a field of a constructed struct stays isolated
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, (STRUCT(1 AS a, y.c AS b)).a AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, q.c AS c FROM x AS x LEFT JOIN (SELECT y.b AS b, (STRUCT(1 AS a, y.c AS b)).a AS c FROM y AS y) AS q ON x.a = q.b;
+
+# title: Left join with arithmetic propagating NULL from the right operand can merge
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, 1 - y.c AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, 1 - y.c AS c FROM x AS x LEFT JOIN y AS y ON x.a = y.b;
+
+# title: Left join with a NULL projection can merge
+SELECT x.a, q.c FROM x LEFT JOIN (SELECT y.b, NULL AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, NULL AS c FROM x AS x LEFT JOIN y AS y ON x.a = y.b;
+
+# title: Constant on the preserved side of a left join can merge
+SELECT q.a, y.c FROM (SELECT x.b, 1 AS a FROM x) AS q LEFT JOIN y ON q.b = y.b;
+SELECT 1 AS a, y.c AS c FROM x AS x LEFT JOIN y AS y ON x.b = y.b;
+
+# title: Constant on the preserved side of a right join can merge
+SELECT x.a, q.c FROM x RIGHT JOIN (SELECT y.b, 1 AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, 1 AS c FROM x AS x RIGHT JOIN y AS y ON x.a = y.b;
+
+# title: A preceding right join does not prevent merging a later constant projection
+SELECT q.c FROM x RIGHT JOIN y AS r ON x.a = r.b JOIN (SELECT y.b, 1 AS c FROM y) AS q ON r.b = q.b;
+SELECT 1 AS c FROM x AS x RIGHT JOIN y AS r ON x.a = r.b JOIN y AS y ON r.b = y.b;
+
+# title: Inner join with COALESCE can merge
+SELECT x.a, q.c FROM x JOIN (SELECT y.b, COALESCE(y.c, 0) AS c FROM y) AS q ON x.a = q.b;
+SELECT x.a AS a, COALESCE(y.c, 0) AS c FROM x AS x JOIN y AS y ON x.a = y.b;
 
 # title: Inner join
 SELECT x.b AS b, y.b AS b2 FROM (SELECT x.b AS b FROM x AS x WHERE x.b = 1) AS x INNER JOIN (SELECT y.b AS b FROM y AS y WHERE y.b = 2) AS y ON x.b = y.b;
@@ -258,6 +448,12 @@ SELECT
 FROM
   t1;
 WITH t1 AS (SELECT x.a AS a, x.b AS b, ROW_NUMBER() OVER (PARTITION BY x.a ORDER BY x.a) AS row_num FROM x AS x) SELECT SUM(t1.row_num) AS total_rows FROM t1 AS t1;
+
+# title: GROUP BY AUTO uses the projected window result as a grouping key
+# dialect: trino
+# execute: false
+SELECT q.rn, COUNT(*) AS n FROM (SELECT ROW_NUMBER() OVER (ORDER BY a) AS rn FROM x) AS q GROUP BY AUTO;
+SELECT q.rn AS rn, COUNT(*) AS n FROM (SELECT ROW_NUMBER() OVER (ORDER BY x.a) AS rn FROM x AS x) AS q GROUP BY AUTO;
 
 # title: Test prevent merging of window if in group by
 with t1 as (
@@ -540,6 +736,183 @@ INNER JOIN (
   ON t0.id = t3.id;
 WITH t0 AS (SELECT 5 AS id), t1 AS (SELECT 1 AS id, 'US' AS cid), t2 AS (SELECT 1 AS id, 'US' AS cid) SELECT t0.id AS id, t3.cid AS cid FROM t0 AS t0 INNER JOIN (SELECT t1.id AS id, t2.cid AS cid FROM t1 AS t1 RIGHT JOIN t2 AS t2 ON t1.cid = t2.cid) AS t3 ON t0.id = t3.id;
 
-# title: Dont replace GROUP and ORDER BY if expression is literal
+# title: Numeric-literal GROUP BY becomes a positional ordinal (matching qualify) while ORDER BY keeps the alias
 WITH t1 AS (SELECT 1 AS col) SELECT a, SUM(b) AS b FROM (SELECT 6 AS a, col AS b FROM t1) AS t GROUP BY a ORDER BY a;
-WITH t1 AS (SELECT 1 AS col) SELECT 6 AS a, SUM(t1.col) AS b FROM t1 AS t1 GROUP BY a ORDER BY a;
+WITH t1 AS (SELECT 1 AS col) SELECT 6 AS a, SUM(t1.col) AS b FROM t1 AS t1 GROUP BY 1 ORDER BY a;
+
+# title: Literal GROUP BY reference not projected in the outer SELECT blocks the merge
+SELECT MAX(x.b) AS lit FROM x CROSS JOIN (SELECT 6 AS lit FROM z) AS t GROUP BY t.lit;
+SELECT MAX(x.b) AS lit FROM x AS x CROSS JOIN (SELECT 6 AS lit FROM z AS z) AS t GROUP BY t.lit;
+
+# title: Literal projection whose alias collides with a base-table column merges via ordinal
+SELECT s.a, SUM(s.b) AS b FROM (SELECT 6 AS a, b FROM x) AS s GROUP BY s.a ORDER BY s.a;
+SELECT 6 AS a, SUM(x.b) AS b FROM x AS x GROUP BY 1 ORDER BY a;
+
+# title: Literal projection colliding with an unmergeable-CTE column merges via ordinal
+WITH c AS (SELECT DISTINCT a, b FROM x) SELECT s.a, SUM(s.b) AS b FROM (SELECT 6 AS a, b FROM c) AS s GROUP BY s.a ORDER BY s.a;
+WITH c AS (SELECT DISTINCT x.a AS a, x.b AS b FROM x AS x) SELECT 6 AS a, SUM(c.b) AS b FROM c AS c GROUP BY 1 ORDER BY a;
+
+# title: Literal projection colliding with an outer joined table column merges via ordinal
+WITH c AS (SELECT DISTINCT x.b AS b FROM x) SELECT s.a, SUM(s.b) AS b FROM (SELECT 6 AS a, b FROM c) AS s CROSS JOIN x GROUP BY s.a ORDER BY s.a;
+WITH c AS (SELECT DISTINCT x.b AS b FROM x AS x) SELECT 6 AS a, SUM(c.b) AS b FROM c AS c CROSS JOIN x AS x GROUP BY 1 ORDER BY a;
+
+# title: Literal projection merges via ordinal even when a joined table's schema is unknown
+# execute: false
+SELECT s.a, SUM(s.b) AS b FROM (SELECT 6 AS a, y.b AS b FROM y) AS s CROSS JOIN unknown_tbl GROUP BY s.a ORDER BY s.a;
+SELECT 6 AS a, SUM(y.b) AS b FROM y AS y CROSS JOIN unknown_tbl AS unknown_tbl GROUP BY 1 ORDER BY a;
+
+# title: Literal projection referenced in ROLLUP blocks the merge (ordinals are not portable there)
+SELECT s.a, SUM(s.b) AS b FROM (SELECT 6 AS a, b FROM x) AS s GROUP BY ROLLUP(s.a) ORDER BY s.a;
+SELECT s.a AS a, SUM(s.b) AS b FROM (SELECT 6 AS a, x.b AS b FROM x AS x) AS s GROUP BY ROLLUP (s.a) ORDER BY a;
+
+# title: Literal projection referenced inside a GROUPING SETS tuple blocks the merge
+SELECT s.a, s.b, COUNT(*) AS c FROM (SELECT 6 AS a, b FROM x) AS s GROUP BY GROUPING SETS ((s.a, s.b)) ORDER BY s.b;
+SELECT s.a AS a, s.b AS b, COUNT(*) AS c FROM (SELECT 6 AS a, x.b AS b FROM x AS x) AS s GROUP BY GROUPING SETS ((s.a, s.b)) ORDER BY b;
+
+# title: Literal projection referenced inside a tuple GROUP BY item blocks the merge
+SELECT s.a, s.b, COUNT(*) AS c FROM (SELECT 6 AS a, b FROM x) AS s GROUP BY (s.a, s.b) ORDER BY s.b;
+SELECT s.a AS a, s.b AS b, COUNT(*) AS c FROM (SELECT 6 AS a, x.b AS b FROM x AS x) AS s GROUP BY (s.a, s.b) ORDER BY b;
+
+# title: Paren-wrapped literal GROUP BY reference merges via the projection ordinal
+SELECT s.a, SUM(s.b) AS b FROM (SELECT 6 AS a, b FROM x) AS s GROUP BY (s.a) ORDER BY s.a;
+SELECT 6 AS a, SUM(x.b) AS b FROM x AS x GROUP BY 1 ORDER BY a;
+
+# title: Paren-wrapped literal inside a tuple GROUP BY item blocks the merge
+SELECT s.a, s.b, COUNT(*) AS c FROM (SELECT 6 AS a, b FROM x) AS s GROUP BY ((s.a), s.b) ORDER BY s.b;
+SELECT s.a AS a, s.b AS b, COUNT(*) AS c FROM (SELECT 6 AS a, x.b AS b FROM x AS x) AS s GROUP BY ((s.a), s.b) ORDER BY b;
+
+# title: Literal inside a paren-wrapped tuple GROUP BY item blocks the merge
+SELECT s.a, s.b, COUNT(*) AS c FROM (SELECT 6 AS a, b FROM x) AS s GROUP BY ((s.a, s.b)) ORDER BY s.b;
+SELECT s.a AS a, s.b AS b, COUNT(*) AS c FROM (SELECT 6 AS a, x.b AS b FROM x AS x) AS s GROUP BY ((s.a, s.b)) ORDER BY b;
+
+# title: Paren-wrapped literal ORDER BY reference blocks the merge
+SELECT s.a FROM (SELECT 6 AS a, b FROM x) AS s ORDER BY (s.a);
+SELECT s.a AS a FROM (SELECT 6 AS a, x.b AS b FROM x AS x) AS s ORDER BY (s.a);
+
+# title: Window function is not merged when the outer query filters its input rows
+SELECT s.w FROM (SELECT a, ROW_NUMBER() OVER (ORDER BY a) AS w FROM x) AS s WHERE s.a > 5;
+SELECT s.w AS w FROM (SELECT x.a AS a, ROW_NUMBER() OVER (ORDER BY x.a) AS w FROM x AS x) AS s WHERE s.a > 5;
+
+# title: Window function is not merged when the outer query joins, changing its input rows
+SELECT s.w FROM (SELECT b, ROW_NUMBER() OVER (ORDER BY b) AS w FROM x) AS s JOIN y ON s.b = y.b;
+SELECT s.w AS w FROM (SELECT x.b AS b, ROW_NUMBER() OVER (ORDER BY x.b) AS w FROM x AS x) AS s JOIN y AS y ON s.b = y.b;
+
+# title: Numeric-literal projection referenced in ORDER BY is not merged into a positional ORDER BY
+# execute: false
+SELECT s.b FROM (SELECT 6 AS a, b FROM x) AS s ORDER BY s.a;
+SELECT s.b AS b FROM (SELECT 6 AS a, x.b AS b FROM x AS x) AS s ORDER BY s.a;
+
+# title: Numeric-literal ORDER BY key is not merged when a join is present
+# execute: false
+WITH c AS (SELECT DISTINCT b FROM x) SELECT s.b FROM (SELECT 6 AS a, b FROM c) AS s CROSS JOIN x ORDER BY s.a;
+WITH c AS (SELECT DISTINCT x.b AS b FROM x AS x) SELECT s.b AS b FROM (SELECT 6 AS a, c.b AS b FROM c AS c) AS s CROSS JOIN x AS x ORDER BY s.a;
+
+# title: A single-use CTE merge must not leave a stale scope for the later derived-table pass
+WITH c AS (SELECT a FROM (SELECT a, b FROM x) AS q WHERE q.b > 1) SELECT c.a FROM c JOIN y ON c.a = y.b;
+SELECT x.a AS a FROM x AS x JOIN y AS y ON x.a = y.b WHERE x.b > 1;
+
+# title: Window function nested inside a merged CTE is still blocked from merging into a join
+WITH c AS (SELECT rn FROM (SELECT ROW_NUMBER() OVER (ORDER BY a) AS rn FROM x) AS q) SELECT c.rn FROM c JOIN y ON c.rn = y.b;
+SELECT q.rn AS rn FROM (SELECT ROW_NUMBER() OVER (ORDER BY x.a) AS rn FROM x AS x) AS q JOIN y AS y ON q.rn = y.b;
+
+# title: A CTE merge that reintroduces a name colliding with the outer join still renames correctly
+WITH c AS (SELECT q.a FROM (SELECT x.a FROM x AS x) AS q) SELECT c.a FROM c JOIN x ON c.a = x.a;
+SELECT x_2.a AS a FROM x AS x_2 JOIN x AS x ON x_2.a = x.a;
+
+# title: Each reference that needs wrapping gets a single pair of parentheses
+WITH q AS (SELECT a + b AS c FROM x) SELECT q.c * 1 AS c1, q.c * 2 AS c2, q.c * 3 AS c3 FROM q;
+SELECT (x.a + x.b) * 1 AS c1, (x.a + x.b) * 2 AS c2, (x.a + x.b) * 3 AS c3 FROM x AS x;
+
+# title: Derived-table merge preserves a correlated JOIN ON reference after source renaming
+SELECT d.b FROM (SELECT z.b FROM x AS y1 JOIN (SELECT b FROM z) AS z ON EXISTS (SELECT 1 FROM x AS x3 WHERE x3.a < z.b)) AS d CROSS JOIN z AS z;
+SELECT z_2.b AS b FROM x AS y1 JOIN z AS z_2 ON EXISTS(SELECT 1 AS "1" FROM x AS x3 WHERE x3.a < z_2.b) CROSS JOIN z AS z;
+
+# title: Derived-table merge preserves a correlated JOIN ON reference with a distinct outer alias
+SELECT d.b FROM (SELECT z.b FROM x AS y1 JOIN (SELECT b FROM z) AS z ON EXISTS (SELECT 1 FROM x AS x3 WHERE x3.a < z.b)) AS d CROSS JOIN z AS outer_z;
+SELECT z.b AS b FROM x AS y1 JOIN z AS z ON EXISTS(SELECT 1 AS "1" FROM x AS x3 WHERE x3.a < z.b) CROSS JOIN z AS outer_z;
+
+# title: Derived-table merge renames correlated references through nested JOIN ON subqueries
+SELECT d.b FROM (SELECT z.b FROM x AS y1 JOIN (SELECT b FROM z) AS z ON EXISTS (SELECT 1 FROM x AS x3 WHERE x3.a < z.b AND EXISTS (SELECT 1 FROM x AS x4 WHERE x4.a < z.b))) AS d CROSS JOIN z AS z;
+SELECT z_2.b AS b FROM x AS y1 JOIN z AS z_2 ON EXISTS(SELECT 1 AS "1" FROM x AS x3 WHERE x3.a < z_2.b AND EXISTS(SELECT 1 AS "1" FROM x AS x4 WHERE x4.a < z_2.b)) CROSS JOIN z AS z;
+
+# title: Derived-table merge renames correlated references in a JOIN ON UNION ALL subquery
+SELECT d.b FROM (SELECT z.b FROM x AS y1 JOIN (SELECT b FROM z) AS z ON EXISTS (SELECT 1 FROM x AS x3 WHERE x3.a < z.b UNION ALL SELECT 1 FROM x AS x4 WHERE x4.a < z.b)) AS d CROSS JOIN z AS z;
+SELECT z_2.b AS b FROM x AS y1 JOIN z AS z_2 ON EXISTS(SELECT 1 AS "1" FROM x AS x3 WHERE x3.a < z_2.b UNION ALL SELECT 1 AS "1" FROM x AS x4 WHERE x4.a < z_2.b) CROSS JOIN z AS z;
+
+# title: Derived-table merge renames correlated references without changing a locally shadowed alias
+SELECT d.b FROM (SELECT z.b FROM x AS y1 JOIN (SELECT b FROM z) AS z ON EXISTS (SELECT 1 FROM x AS x3 WHERE x3.a < z.b AND EXISTS (SELECT 1 FROM x AS z WHERE z.a > z.b))) AS d CROSS JOIN z AS z;
+SELECT z_2.b AS b FROM x AS y1 JOIN z AS z_2 ON EXISTS(SELECT 1 AS "1" FROM x AS x3 WHERE x3.a < z_2.b AND EXISTS(SELECT 1 AS "1" FROM x AS z WHERE z.a > z.b)) CROSS JOIN z AS z;
+
+# title: Derived-table merge leaves an uncorrelated locally shadowed alias unchanged
+SELECT d.b FROM (SELECT z.b FROM x AS y1 JOIN (SELECT b FROM z) AS z ON EXISTS (SELECT 1 FROM x AS z WHERE z.a > z.b)) AS d CROSS JOIN z AS z;
+SELECT z_2.b AS b FROM x AS y1 JOIN z AS z_2 ON EXISTS(SELECT 1 AS "1" FROM x AS z WHERE z.a > z.b) CROSS JOIN z AS z;
+
+# title: CTE merge preserves a correlated JOIN ON reference after source renaming
+WITH source_z AS (SELECT b FROM z), d AS (SELECT z.b FROM x AS y1 JOIN source_z AS z ON EXISTS (SELECT 1 FROM x AS x3 WHERE x3.a < z.b)) SELECT d.b FROM d CROSS JOIN z AS z;
+SELECT z_2.b AS b FROM x AS y1 JOIN z AS z_2 ON EXISTS(SELECT 1 AS "1" FROM x AS x3 WHERE x3.a < z_2.b) CROSS JOIN z AS z;
+
+# title: CTE merge preserves a correlated JOIN ON reference with a distinct outer alias
+WITH source_z AS (SELECT b FROM z), d AS (SELECT z.b FROM x AS y1 JOIN source_z AS z ON EXISTS (SELECT 1 FROM x AS x3 WHERE x3.a < z.b)) SELECT d.b FROM d CROSS JOIN z AS outer_z;
+SELECT z.b AS b FROM x AS y1 JOIN z AS z ON EXISTS(SELECT 1 AS "1" FROM x AS x3 WHERE x3.a < z.b) CROSS JOIN z AS outer_z;
+
+# title: CTE merge renames correlated references through nested JOIN ON subqueries
+WITH source_z AS (SELECT b FROM z), d AS (SELECT z.b FROM x AS y1 JOIN source_z AS z ON EXISTS (SELECT 1 FROM x AS x3 WHERE x3.a < z.b AND EXISTS (SELECT 1 FROM x AS x4 WHERE x4.a < z.b))) SELECT d.b FROM d CROSS JOIN z AS z;
+SELECT z_2.b AS b FROM x AS y1 JOIN z AS z_2 ON EXISTS(SELECT 1 AS "1" FROM x AS x3 WHERE x3.a < z_2.b AND EXISTS(SELECT 1 AS "1" FROM x AS x4 WHERE x4.a < z_2.b)) CROSS JOIN z AS z;
+
+# title: CTE merge renames correlated references in a JOIN ON UNION ALL subquery
+WITH source_z AS (SELECT b FROM z), d AS (SELECT z.b FROM x AS y1 JOIN source_z AS z ON EXISTS (SELECT 1 FROM x AS x3 WHERE x3.a < z.b UNION ALL SELECT 1 FROM x AS x4 WHERE x4.a < z.b)) SELECT d.b FROM d CROSS JOIN z AS z;
+SELECT z_2.b AS b FROM x AS y1 JOIN z AS z_2 ON EXISTS(SELECT 1 AS "1" FROM x AS x3 WHERE x3.a < z_2.b UNION ALL SELECT 1 AS "1" FROM x AS x4 WHERE x4.a < z_2.b) CROSS JOIN z AS z;
+
+# title: CTE merge renames correlated references without changing a locally shadowed alias
+WITH source_z AS (SELECT b FROM z), d AS (SELECT z.b FROM x AS y1 JOIN source_z AS z ON EXISTS (SELECT 1 FROM x AS x3 WHERE x3.a < z.b AND EXISTS (SELECT 1 FROM x AS z WHERE z.a > z.b))) SELECT d.b FROM d CROSS JOIN z AS z;
+SELECT z_2.b AS b FROM x AS y1 JOIN z AS z_2 ON EXISTS(SELECT 1 AS "1" FROM x AS x3 WHERE x3.a < z_2.b AND EXISTS(SELECT 1 AS "1" FROM x AS z WHERE z.a > z.b)) CROSS JOIN z AS z;
+
+# title: CTE merge leaves an uncorrelated locally shadowed alias unchanged
+WITH source_z AS (SELECT b FROM z), d AS (SELECT z.b FROM x AS y1 JOIN source_z AS z ON EXISTS (SELECT 1 FROM x AS z WHERE z.a > z.b)) SELECT d.b FROM d CROSS JOIN z AS z;
+SELECT z_2.b AS b FROM x AS y1 JOIN z AS z_2 ON EXISTS(SELECT 1 AS "1" FROM x AS z WHERE z.a > z.b) CROSS JOIN z AS z;
+
+# title: A positional join in a separate CTE does not block ordinary derived-table merging
+# dialect: duckdb
+WITH p AS (SELECT x.a FROM x POSITIONAL JOIN y) SELECT s.a FROM (SELECT x.a FROM x) AS s CROSS JOIN p;
+WITH p AS (SELECT x.a AS a FROM x AS x POSITIONAL JOIN y AS y) SELECT x.a AS a FROM x AS x CROSS JOIN p AS p;
+
+# title: Both references use the same random value, including inside arithmetic
+SELECT s.r - s.r AS delta FROM (SELECT a + RAND() AS r FROM x) AS s;
+SELECT s.r - s.r AS delta FROM (SELECT x.a + RAND() AS r FROM x AS x) AS s;
+
+# title: Both references to a CTE's UUID use the same value
+WITH s AS (SELECT UUID() AS id FROM x) SELECT s.id = s.id AS same FROM s;
+WITH s AS (SELECT UUID() AS id FROM x AS x) SELECT s.id = s.id AS same FROM s AS s;
+
+# title: A volatile projection used once per row can still merge
+SELECT s.a, s.r IS NULL AS missing FROM (SELECT a, RAND() AS r FROM x) AS s WHERE s.a > 1;
+SELECT x.a AS a, RAND() IS NULL AS missing FROM x AS x WHERE x.a > 1;
+
+# title: A join repeats the projected value for each matching row
+# dialect: duckdb
+SELECT COUNT(DISTINCT s.r) AS draws FROM (SELECT RANDOM() AS r FROM RANGE(1)) AS s CROSS JOIN y;
+SELECT COUNT(DISTINCT s.r) AS draws FROM (SELECT RANDOM() AS r FROM RANGE(0, 1) AS _0) AS s CROSS JOIN y AS y;
+
+# title: A parenthesized join repeats a CTE's random value
+# dialect: duckdb
+WITH s AS (SELECT RANDOM() AS r FROM RANGE(1)) SELECT COUNT(DISTINCT s.r) AS draws FROM (s CROSS JOIN y);
+WITH s AS (SELECT RANDOM() AS r FROM RANGE(0, 1) AS _0) SELECT COUNT(DISTINCT s.r) AS draws FROM (s CROSS JOIN y AS y);
+
+# title: A lateral view repeats the random value for each exploded element
+# dialect: spark
+WITH s AS (SELECT RAND() AS r FROM RANGE(1)) SELECT COUNT(DISTINCT s.r) AS draws FROM s LATERAL VIEW EXPLODE(ARRAY(1, 2, 3)) e AS i;
+WITH s AS (SELECT RAND() AS r FROM RANGE(1) AS _0) SELECT COUNT(DISTINCT s.r) AS draws FROM s AS s LATERAL VIEW EXPLODE(ARRAY(1, 2, 3)) e AS i;
+
+# title: A join inside a scalar subquery still allows the outer random projection to merge
+# dialect: duckdb
+SELECT s.r IS NULL AS missing, (SELECT COUNT(*) FROM y AS a CROSS JOIN y AS b) AS n FROM (SELECT RANDOM() AS r FROM RANGE(1)) AS s;
+SELECT RANDOM() IS NULL AS missing, (SELECT COUNT(*) AS _col_0 FROM y AS a CROSS JOIN y AS b) AS n FROM RANGE(0, 1) AS _0;
+
+# title: A set-returning projection repeats the value for each emitted row
+# dialect: duckdb
+SELECT COUNT(DISTINCT t.r) AS draws FROM (SELECT s.r, UNNEST([1, 2]) AS n FROM (SELECT RANDOM() AS r FROM RANGE(1)) AS s) AS t;
+SELECT COUNT(DISTINCT t.r) AS draws FROM (SELECT s.r AS r, UNNEST([1, 2]) AS n FROM (SELECT RANDOM() AS r FROM RANGE(0, 1) AS _0) AS s) AS t;
+
+# title: A correlated subquery reads the value from the outer row
+SELECT (SELECT COUNT(DISTINCT s.r + y.b * 0) FROM y) AS draws FROM (SELECT RAND() AS r FROM x) AS s;
+SELECT (SELECT COUNT(DISTINCT s.r + y.b * 0) AS _col_0 FROM y AS y) AS draws FROM (SELECT RAND() AS r FROM x AS x) AS s;

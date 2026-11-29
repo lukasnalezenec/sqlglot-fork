@@ -102,6 +102,36 @@ SELECT "_t0"."a" + 1 AS "shared" FROM "c"."db"."x" AS "_t0" UNION BY NAME (SELEC
 WITH t AS (SELECT a AS k FROM x UNION BY NAME SELECT b AS k FROM y) SELECT k FROM t;
 WITH "_t2" AS (SELECT "_t0"."a" AS "_c0" FROM "c"."db"."x" AS "_t0" UNION BY NAME SELECT "_t1"."b" AS "_c0" FROM "c"."db"."y" AS "_t1") SELECT "_t2"."_c0" AS "k" FROM "_t2" AS "_t2";
 
+# title: union by name, innermost INTERSECT operand aligns its left branch only, the positional right branch keeps its own name
+# dialect: duckdb
+WITH t AS (SELECT a AS k FROM x UNION BY NAME (SELECT b AS k FROM y UNION BY NAME (SELECT c AS k FROM z INTERSECT SELECT b AS k FROM y))) SELECT k FROM t;
+WITH "_t4" AS (SELECT "_t0"."a" AS "_c0" FROM "c"."db"."x" AS "_t0" UNION BY NAME (SELECT "_t1"."b" AS "_c0" FROM "c"."db"."y" AS "_t1" UNION BY NAME (SELECT "_t2"."c" AS "_c0" FROM "c"."db"."z" AS "_t2" INTERSECT SELECT "_t3"."b" AS "_c3" FROM "c"."db"."y" AS "_t3"))) SELECT "_t4"."_c0" AS "k" FROM "_t4" AS "_t4";
+
+# title: union by name, parenthesized operands on both children of a nested rhs are aligned
+# dialect: duckdb
+WITH t AS (SELECT a AS k FROM x UNION BY NAME ((SELECT b AS k FROM y UNION SELECT c AS k FROM z) UNION BY NAME (SELECT b AS k FROM x))) SELECT k FROM t;
+WITH "_t4" AS (SELECT "_t0"."a" AS "_c0" FROM "c"."db"."x" AS "_t0" UNION BY NAME ((SELECT "_t1"."b" AS "_c0" FROM "c"."db"."y" AS "_t1" UNION SELECT "_t2"."c" AS "_c2" FROM "c"."db"."z" AS "_t2") UNION BY NAME (SELECT "_t3"."b" AS "_c0" FROM "c"."db"."x" AS "_t3"))) SELECT "_t4"."_c0" AS "k" FROM "_t4" AS "_t4";
+
+# title: union by name, ORDER BY key of a nested rhs set operation follows the aligned canonical name
+# dialect: duckdb
+WITH t AS (SELECT a AS k FROM x UNION BY NAME (SELECT b AS k FROM y UNION BY NAME (SELECT c AS k FROM z UNION BY NAME SELECT b AS k FROM x ORDER BY k DESC LIMIT 1))) SELECT k FROM t;
+WITH "_t4" AS (SELECT "_t0"."a" AS "_c0" FROM "c"."db"."x" AS "_t0" UNION BY NAME (SELECT "_t1"."b" AS "_c0" FROM "c"."db"."y" AS "_t1" UNION BY NAME (SELECT "_t2"."c" AS "_c0" FROM "c"."db"."z" AS "_t2" UNION BY NAME SELECT "_t3"."b" AS "_c0" FROM "c"."db"."x" AS "_t3" ORDER BY "_c0" DESC LIMIT 1))) SELECT "_t4"."_c0" AS "k" FROM "_t4" AS "_t4";
+
+# title: union by name, ORDER BY key of a parenthesized nested rhs operand follows the aligned canonical name
+# dialect: duckdb
+WITH t AS (SELECT a AS k FROM x UNION BY NAME (SELECT b AS k FROM y UNION BY NAME ((SELECT c AS k FROM z UNION ALL SELECT b AS k FROM x) ORDER BY k DESC LIMIT 1))) SELECT k FROM t;
+WITH "_t4" AS (SELECT "_t0"."a" AS "_c0" FROM "c"."db"."x" AS "_t0" UNION BY NAME (SELECT "_t1"."b" AS "_c0" FROM "c"."db"."y" AS "_t1" UNION BY NAME ((SELECT "_t2"."c" AS "_c0" FROM "c"."db"."z" AS "_t2" UNION ALL SELECT "_t3"."b" AS "_c3" FROM "c"."db"."x" AS "_t3") ORDER BY "_c0" DESC LIMIT 1))) SELECT "_t4"."_c0" AS "k" FROM "_t4" AS "_t4";
+
+# title: bigquery union all by name, ON list of a nested rhs set operation follows the aligned canonical name
+# dialect: bigquery
+WITH t AS (SELECT a AS k FROM x UNION ALL BY NAME (SELECT b AS k FROM y UNION ALL BY NAME ON (k) (SELECT c AS k FROM z))) SELECT k FROM t;
+WITH `_t3` AS (SELECT `_t0`.`a` AS `_c0` FROM `c`.`db`.`x` AS `_t0` UNION ALL BY NAME (SELECT `_t1`.`b` AS `_c0` FROM `c`.`db`.`y` AS `_t1` UNION ALL BY NAME ON (`_c0`) (SELECT `_t2`.`c` AS `_c0` FROM `c`.`db`.`z` AS `_t2`))) SELECT `_t3`.`_c0` AS `k` FROM `_t3` AS `_t3`;
+
+# title: bigquery full union all by name, nested rhs operand aligns shared names and keeps right-only names distinct
+# dialect: bigquery
+WITH t AS (SELECT a AS k, b AS v FROM x FULL UNION ALL BY NAME (SELECT b AS k, c AS w FROM y FULL UNION ALL BY NAME (SELECT c AS k, b AS u FROM z))) SELECT k, v, w, u FROM t;
+WITH `_t3` AS (SELECT `_t0`.`a` AS `_c0`, `_t0`.`b` AS `_c1` FROM `c`.`db`.`x` AS `_t0` FULL UNION ALL BY NAME (SELECT `_t1`.`b` AS `_c0`, `_t1`.`c` AS `_c3` FROM `c`.`db`.`y` AS `_t1` FULL UNION ALL BY NAME (SELECT `_t2`.`c` AS `_c0`, `_t2`.`b` AS `_c5` FROM `c`.`db`.`z` AS `_t2`))) SELECT `_t3`.`_c0` AS `k`, `_t3`.`_c1` AS `v`, `_t3`.`_c3` AS `w`, `_t3`.`_c5` AS `u` FROM `_t3` AS `_t3`;
+
 # title: case when
 SELECT CASE WHEN a > 0 THEN b ELSE a END FROM x;
 SELECT CASE WHEN "_t0"."a" > 0 THEN "_t0"."b" ELSE "_t0"."a" END AS "_col_0" FROM "c"."db"."x" AS "_t0";
@@ -176,6 +206,14 @@ SELECT `_t0`.`a` AS `a`, `_t0`.`b` AS `b` FROM `c`.`db`.`x` AS `_t0` QUALIFY ROW
 SELECT x.a, (SELECT MAX(y.c) FROM y) AS m FROM x;
 SELECT "_t1"."a" AS "a", (SELECT MAX("_t0"."c") AS "_c0" FROM "c"."db"."y" AS "_t0") AS "m" FROM "c"."db"."x" AS "_t1";
 
+# title: unaliased scalar subquery in a non-first UNION ALL branch is canonicalized like any other internal column, not left as qualify's default _col_N
+SELECT a, (SELECT MAX(y.c) FROM y) FROM x UNION ALL SELECT a, (SELECT MAX(y.c) FROM y) FROM x;
+SELECT "_t1"."a" AS "a", (SELECT MAX("_t0"."c") AS "_c0" FROM "c"."db"."y" AS "_t0") AS "_col_1" FROM "c"."db"."x" AS "_t1" UNION ALL SELECT "_t3"."a" AS "_c2", (SELECT MAX("_t2"."c") AS "_c1" FROM "c"."db"."y" AS "_t2") AS "_c3" FROM "c"."db"."x" AS "_t3";
+
+# title: unaliased scalar subquery column inside a CTE (non-output scope) is canonicalized like any other internal column
+WITH t AS (SELECT a, (SELECT MAX(y.c) FROM y) FROM x) SELECT a FROM t;
+WITH "_t2" AS (SELECT "_t1"."a" AS "_c1", (SELECT MAX("_t0"."c") AS "_c0" FROM "c"."db"."y" AS "_t0") AS "_c2" FROM "c"."db"."x" AS "_t1") SELECT "_t2"."_c1" AS "a" FROM "_t2" AS "_t2";
+
 # title: distinct on
 # dialect: postgres
 SELECT DISTINCT ON (a) a, b FROM x;
@@ -183,7 +221,7 @@ SELECT DISTINCT ON ("a") "_t0"."a" AS "a", "_t0"."b" AS "b" FROM "c"."db"."x" AS
 
 # title: join using is expanded to on with coalesce
 SELECT * FROM x JOIN y USING (b);
-SELECT "_t0"."a" AS "a", COALESCE("_t0"."b", "_t1"."b") AS "b", "_t1"."c" AS "c" FROM "c"."db"."x" AS "_t0" JOIN "c"."db"."y" AS "_t1" ON "_t0"."b" = "_t1"."b";
+SELECT COALESCE("_t0"."b", "_t1"."b") AS "b", "_t0"."a" AS "a", "_t1"."c" AS "c" FROM "c"."db"."x" AS "_t0" JOIN "c"."db"."y" AS "_t1" ON "_t0"."b" = "_t1"."b";
 
 # title: chained union
 SELECT a FROM x UNION SELECT b FROM y UNION SELECT c FROM z;
@@ -213,14 +251,41 @@ WITH RECURSIVE "_t0" AS (SELECT 1 AS "_c0" UNION ALL SELECT "_t0"."_c0" + 1 AS "
 SELECT n, off FROM UNNEST([10, 20, 30]) AS n WITH OFFSET AS off;
 SELECT `_c0` AS `n`, `_c1` AS `off` FROM UNNEST([10, 20, 30]) AS `_c0` WITH OFFSET AS `_c1`;
 
+# title: lateral unnest ordinality is canonicalized after star expansion
+# dialect: postgres
+# execute: true
+SELECT * FROM LATERAL UNNEST(ARRAY[10, 20]) WITH ORDINALITY AS r(v, idx);
+SELECT "_t0"."_c0" AS "v", "_t0"."_c1" AS "idx" FROM LATERAL UNNEST(ARRAY[10, 20]) WITH ORDINALITY AS "_t0"("_c0", "_c1");
 
 # title: bigquery correlated unnest, outer table shared with unnest expression
 # dialect: bigquery
+# schema: {"t": {"id": "INT", "arr": "ARRAY<INT>"}}
 SELECT t.id, u FROM t CROSS JOIN UNNEST(t.arr) AS u;
 SELECT `_t0`.`id` AS `id`, `_c0` AS `u` FROM `c`.`db`.`t` AS `_t0` CROSS JOIN UNNEST(`_t0`.`arr`) AS `_c0`;
 
+# title: bigquery unnest of a struct array literal preserves field names (physical columns, not internal handles)
+# dialect: bigquery
+SELECT x.a, p.sid FROM x JOIN (SELECT sid FROM UNNEST([STRUCT('a' AS sid), STRUCT('b')])) AS p ON x.a = p.sid;
+SELECT `_t1`.`a` AS `a`, `_t2`.`_c0` AS `sid` FROM `c`.`db`.`x` AS `_t1` JOIN (SELECT `sid` AS `_c0` FROM UNNEST([STRUCT('a' AS `sid`), STRUCT('b')])) AS `_t2` ON `_t1`.`a` = `_t2`.`_c0`;
+
+# title: bigquery unnest of an ARRAY<STRUCT> column preserves field names but canonicalizes the element alias
+# dialect: bigquery
+WITH cte AS (SELECT [STRUCT('a' AS sid)] AS arr) SELECT v.sid FROM cte, UNNEST(cte.arr) AS v;
+WITH `_t0` AS (SELECT [STRUCT('a' AS `sid`)] AS `_c0`) SELECT `_c1`.`sid` AS `sid` FROM `_t0` AS `_t0` CROSS JOIN UNNEST(`_t0`.`_c0`) AS `_c1`;
+
+# title: bigquery unnest element alias is an internal handle, so equivalent queries share one canonical form
+# dialect: bigquery
+SELECT s.sid FROM UNNEST([STRUCT('a' AS sid)]) AS s;
+SELECT `_c0`.`sid` AS `sid` FROM UNNEST([STRUCT('a' AS `sid`)]) AS `_c0`;
+
+# title: bigquery unnest element alias doubling as a top-level output column
+# dialect: bigquery
+SELECT s FROM UNNEST([STRUCT('a' AS sid)]) AS s;
+SELECT `_c0` AS `s` FROM UNNEST([STRUCT('a' AS `sid`)]) AS `_c0`;
+
 # title: bigquery whole-row struct selection — TableColumn follows the table's canonical name, output alias preserves the row-struct's contract name
 # dialect: bigquery
+# schema: {"t": {"id": "INT"}}
 SELECT t FROM t;
 SELECT `_t0` AS `t` FROM `c`.`db`.`t` AS `_t0`;
 
@@ -249,3 +314,7 @@ WITH "_t1" AS (SELECT "_t0"."a" + 1 AS "_c0" FROM "c"."db"."x" AS "_t0") SELECT 
 # title: ORDER BY reference to a CTE-level alias follows the alias's _cN canonicalization
 WITH t AS (SELECT a + 1 AS total FROM x ORDER BY total) SELECT total FROM t;
 WITH "_t1" AS (SELECT "_t0"."a" + 1 AS "_c0" FROM "c"."db"."x" AS "_t0" ORDER BY "_c0") SELECT "_t1"."_c0" AS "total" FROM "_t1" AS "_t1";
+
+# title: DML shell references live outside every scope, so the statement is left untouched
+MERGE INTO x USING (SELECT b FROM y) AS s ON x.b = s.b WHEN MATCHED THEN UPDATE SET a = 1;
+MERGE INTO "c"."db"."x" USING (SELECT "y"."b" AS "b" FROM "c"."db"."y" AS "y") AS "s" ON "x"."b" = "s"."b" WHEN MATCHED THEN UPDATE SET "a" = 1;

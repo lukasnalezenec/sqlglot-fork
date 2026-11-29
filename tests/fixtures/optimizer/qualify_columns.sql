@@ -5,13 +5,15 @@ SELECT a FROM x;
 SELECT x.a AS a FROM x AS x;
 
 SELECT "a" FROM x;
-SELECT x."a" AS a FROM x AS x;
+SELECT x."a" AS "a" FROM x AS x;
 
 # execute: false
+# schema: {"zz": {"a": "INT"}}
 SELECT a FROM zz GROUP BY a ORDER BY a;
 SELECT zz.a AS a FROM zz AS zz GROUP BY zz.a ORDER BY a;
 
 # execute: false
+# schema: {"xx": {"x": "INT"}, "yy": {"p": "INT"}}
 SELECT x, p FROM (SELECT x from xx) xx CROSS JOIN yy;
 SELECT xx.x AS x, yy.p AS p FROM (SELECT xx.x AS x FROM xx AS xx) AS xx CROSS JOIN yy AS yy;
 
@@ -61,11 +63,28 @@ SELECT SUM(x.a) AS a FROM x AS x HAVING SUM(x.a) > 3;
 SELECT SUM(a) AS c FROM x HAVING SUM(b) > 3;
 SELECT SUM(x.a) AS c FROM x AS x HAVING SUM(x.b) > 3;
 
+# dialect: duckdb, version=2.0.1
+# execute: false
+SELECT a AS k, SUM(b) AS a FROM x GROUP BY ALL HAVING a = 2;
+SELECT x.a AS k, SUM(x.b) AS a FROM x AS x GROUP BY ALL HAVING x.a = 2;
+
+# dialect: duckdb, version=2.0.0
+# execute: false
+SELECT a AS k, SUM(b) AS a FROM x GROUP BY ALL HAVING a = 2;
+SELECT x.a AS k, SUM(x.b) AS a FROM x AS x GROUP BY ALL HAVING SUM(x.b) = 2;
+
+# dialect: duckdb
+SELECT a + 1 AS k, SUM(b) AS a FROM x GROUP BY ALL HAVING a = 2;
+SELECT x.a + 1 AS k, SUM(x.b) AS a FROM x AS x GROUP BY ALL HAVING SUM(x.b) = 2;
+
 SELECT a AS j, b FROM x ORDER BY j;
 SELECT x.a AS j, x.b AS b FROM x AS x ORDER BY j;
 
 SELECT a AS j, b AS a FROM x ORDER BY 1;
 SELECT x.a AS j, x.b AS a FROM x AS x ORDER BY j;
+
+SELECT a AS j, -b AS j FROM x GROUP BY 1, 2 ORDER BY 1, -b;
+SELECT x.a AS j, -x.b AS j FROM x AS x GROUP BY x.a, -x.b ORDER BY 1, -x.b;
 
 SELECT SUM(a) AS c, SUM(b) AS d FROM x ORDER BY 1, 2;
 SELECT SUM(x.a) AS c, SUM(x.b) AS d FROM x AS x ORDER BY c, d;
@@ -110,7 +129,7 @@ SELECT T."col" AS "col" FROM TBL T;
 # execute: false
 # dialect: oracle
 WITH base AS (SELECT x.dummy AS COL_1 FROM dual x) SELECT b."COL_1" FROM base b;
-WITH BASE AS (SELECT X.DUMMY AS COL_1 FROM DUAL X) SELECT B."COL_1" AS COL_1 FROM BASE B;
+WITH BASE AS (SELECT X.DUMMY AS COL_1 FROM DUAL X) SELECT B."COL_1" AS "COL_1" FROM BASE B;
 
 # execute: false
 -- this query seems to be invalid in postgres and duckdb but valid in bigquery
@@ -128,8 +147,23 @@ SELECT DATE(a), DATE(b) AS c FROM x GROUP BY 1, 2;
 SELECT DATE(x.a) AS _col_0, DATE(x.b) AS c FROM x AS x GROUP BY DATE(x.a), DATE(x.b);
 
 # execute: false
-SELECT (SELECT MIN(a) FROM UNNEST([1, 2])) AS f FROM x GROUP BY 1;
-SELECT (SELECT MIN(_0.a) AS _col_0 FROM UNNEST(ARRAY(1, 2)) AS _0) AS f FROM x AS x GROUP BY 1;
+SELECT (SELECT MIN(a) FROM UNNEST([1, 2]) AS t(a)) AS f FROM x GROUP BY 1;
+SELECT (SELECT MIN(t.a) AS _col_0 FROM UNNEST(ARRAY(1, 2)) AS t(a)) AS f FROM x AS x GROUP BY 1;
+
+# title: Unaliased subquery projection referenced by position in ORDER BY
+# execute: false
+SELECT (SELECT 2), a FROM x ORDER BY 1;
+SELECT (SELECT 2 AS "2") AS _col_0, x.a AS a FROM x AS x ORDER BY _col_0;
+
+# title: Unaliased subquery projection referenced by position in GROUP BY
+# execute: false
+SELECT (SELECT 2), a FROM x GROUP BY 1, 2;
+SELECT (SELECT 2 AS "2") AS _col_0, x.a AS a FROM x AS x GROUP BY (SELECT 2 AS "2"), x.a;
+
+# title: Unaliased correlated subquery projection referenced by position
+# execute: false
+SELECT a, (SELECT MAX(y.c) FROM y WHERE y.b = x.b) FROM x ORDER BY 2, 1;
+SELECT x.a AS a, (SELECT MAX(y.c) AS _col_0 FROM y AS y WHERE y.b = x.b) AS _col_1 FROM x AS x ORDER BY _col_1, a;
 
 # dialect: bigquery
 WITH x AS (select 'a' as a, 1 as b) SELECT x.a AS c, y.a as d, SUM(x.b) AS y, FROM x join x as y on x.a = y.a group by 1, 2;
@@ -140,6 +174,28 @@ SELECT SUM(x.a) AS c FROM x AS x JOIN y AS y ON x.b = y.b GROUP BY y.c;
 
 SELECT COALESCE(x.a) AS d FROM x JOIN y ON x.b = y.b GROUP BY d;
 SELECT COALESCE(x.a) AS d FROM x AS x JOIN y AS y ON x.b = y.b GROUP BY COALESCE(x.a);
+
+# title: Aggregate alias must not be expanded into a GROUP BY (would nest the aggregate)
+# execute: false
+# validate_qualify_columns: false
+SELECT SUM(x.a) AS d FROM x JOIN y ON x.b = y.b GROUP BY UPPER(d);
+SELECT SUM(x.a) AS d FROM x AS x JOIN y AS y ON x.b = y.b GROUP BY UPPER(d);
+
+# title: Standalone aggregate alias reference in GROUP BY must not be expanded
+# execute: false
+# validate_qualify_columns: false
+SELECT SUM(x.a) AS d FROM x JOIN y ON x.b = y.b GROUP BY d;
+SELECT SUM(x.a) AS d FROM x AS x JOIN y AS y ON x.b = y.b GROUP BY d;
+
+# title: Aggregate alias colliding with a base column resolves the GROUP BY ref to the column
+# execute: false
+SELECT SUM(x.a) AS c FROM x JOIN y ON x.b = y.b GROUP BY UPPER(c);
+SELECT SUM(x.a) AS c FROM x AS x JOIN y AS y ON x.b = y.b GROUP BY UPPER(y.c);
+
+# title: Aggregate in a subquery scope does not block expanding an alias into GROUP BY
+# dialect: duckdb
+WITH x AS (SELECT * FROM (VALUES (1, 10), (2, 10), (3, 20)) AS v(a, b)) SELECT (SELECT MAX(t.a) FROM x AS t) + x.b AS f FROM x GROUP BY f ORDER BY f;
+WITH x AS (SELECT v.a AS a, v.b AS b FROM (VALUES (1, 10), (2, 10), (3, 20)) AS v(a, b)) SELECT (SELECT MAX(t.a) AS _col_0 FROM x AS t) + x.b AS f FROM x AS x GROUP BY (SELECT MAX(t.a) AS _col_0 FROM x AS t) + x.b ORDER BY f;
 
 SELECT a + 1 AS d FROM x WHERE d > 1;
 SELECT x.a + 1 AS d FROM x AS x WHERE (x.a + 1) > 1;
@@ -174,9 +230,124 @@ SELECT DATE_TRUNC('WEEK', x.a) AS a FROM x AS x;
 SELECT DATE_TRUNC(a, MONTH) AS a FROM x;
 SELECT DATE_TRUNC(x.a, MONTH) AS a FROM x AS x;
 
+# title: oracle cannot reference select aliases, so z is a source column
+# dialect: oracle
 # execute: false
-SELECT x FROM READ_PARQUET('path.parquet', hive_partition=1);
-SELECT _0.x AS x FROM READ_PARQUET('path.parquet', hive_partition = 1) AS _0;
+# schema: {"t": {"z": "INT"}}
+SELECT 1 AS z, z + 1 AS w FROM (SELECT * FROM t) c;
+SELECT 1 AS Z, C.Z + 1 AS W FROM (SELECT T.Z AS Z FROM T T) C;
+
+# execute: false
+SELECT t.x FROM READ_PARQUET('path.parquet', hive_partition=1) AS t;
+SELECT t.x AS x FROM READ_PARQUET('path.parquet', hive_partition = 1) AS t;
+
+# dialect: duckdb
+SELECT r FROM range(3) AS r(range);
+SELECT r AS r FROM RANGE(0, 3) AS r(range);
+
+# dialect: duckdb
+SELECT r.range AS x FROM range(3) AS r ORDER BY SUM(x) OVER ();
+SELECT r.range AS x FROM RANGE(0, 3) AS r ORDER BY SUM(x) OVER ();
+
+# dialect: duckdb
+SELECT range + 1 AS range FROM range(3) AS r;
+SELECT r.range + 1 AS range FROM RANGE(0, 3) AS r;
+
+# dialect: duckdb
+SELECT range + 1 AS x FROM range(3) AS r(range) WHERE x > 1;
+SELECT r.range + 1 AS x FROM RANGE(0, 3) AS r(range) WHERE (r.range + 1) > 1;
+
+# dialect: duckdb
+# execute: false
+SELECT x, y + 1 FROM READ_PARQUET('data.parquet') AS r WHERE x > 0;
+SELECT r.x AS x, r.y + 1 AS _col_1 FROM READ_PARQUET('data.parquet') AS r WHERE r.x > 0;
+
+# dialect: duckdb
+# execute: false
+SELECT payload.field AS payload FROM READ_PARQUET('data.parquet') AS r;
+SELECT r.payload.field AS payload FROM READ_PARQUET('data.parquet') AS r;
+
+# dialect: duckdb
+# execute: false
+SELECT *, x FROM READ_PARQUET('data.parquet') AS r;
+SELECT *, r.x AS x FROM READ_PARQUET('data.parquet') AS r;
+
+# title: oracle WHERE column sharing a projection alias name is a source column
+# dialect: oracle
+# execute: false
+# schema: {"t": {"z": "INT"}}
+SELECT 1 AS z FROM (SELECT * FROM t) c WHERE z > 0;
+SELECT 1 AS Z FROM (SELECT T.Z AS Z FROM T T) C WHERE C.Z > 0;
+
+# title: Input columns take precedence inside DuckDB ORDER BY expressions
+# dialect: duckdb
+# execute: false
+# schema: {"t": {"id": "INT", "email": "VARCHAR"}}
+SELECT id AS email FROM t ORDER BY email LIKE 'a%' DESC, id;
+SELECT t.id AS email FROM t AS t ORDER BY t.email LIKE 'a%' DESC, t.id;
+
+# title: Input columns take precedence inside Postgres ORDER BY expressions
+# dialect: postgres
+# execute: false
+# schema: {"t": {"id": "INT", "email": "VARCHAR"}}
+SELECT id AS email FROM t ORDER BY email || '';
+SELECT t.id AS email FROM t AS t ORDER BY t.email || '';
+
+# title: Parenthesized DuckDB ORDER BY names still reference aliases
+# dialect: duckdb
+# execute: false
+# schema: {"t": {"id": "INT", "email": "VARCHAR"}}
+SELECT id AS email FROM t ORDER BY email, (email), 1;
+SELECT t.id AS email FROM t AS t ORDER BY email, (email), email;
+
+# title: Parenthesized Postgres ORDER BY names still reference aliases
+# dialect: postgres
+# execute: false
+# schema: {"t": {"id": "INT", "email": "VARCHAR"}}
+SELECT id AS email FROM t ORDER BY email, (email), 1;
+SELECT t.id AS email FROM t AS t ORDER BY email, (email), email;
+
+# title: Input columns take precedence inside DuckDB DISTINCT ON expressions
+# dialect: duckdb
+# execute: false
+# schema: {"t": {"id": "INT", "email": "VARCHAR"}}
+SELECT DISTINCT ON (email || '') id AS email FROM t;
+SELECT DISTINCT ON (t.email || '') t.id AS email FROM t AS t;
+
+# title: Input columns take precedence inside Postgres DISTINCT ON expressions
+# dialect: postgres
+# execute: false
+# schema: {"t": {"id": "INT", "email": "VARCHAR"}}
+SELECT DISTINCT ON (email || '') id AS email FROM t;
+SELECT DISTINCT ON (t.email || '') t.id AS email FROM t AS t;
+
+# title: Standalone DISTINCT ON names still reference aliases
+# dialect: postgres
+# execute: false
+# schema: {"t": {"id": "INT", "email": "VARCHAR"}}
+SELECT DISTINCT ON (email) id AS email FROM t;
+SELECT DISTINCT ON (email) t.id AS email FROM t AS t;
+
+# title: Snowflake ORDER BY alias bindings are preserved
+# dialect: snowflake
+# execute: false
+# schema: {"t": {"id": "INT", "email": "VARCHAR"}}
+SELECT id AS email FROM t ORDER BY email || '';
+SELECT T.ID AS EMAIL FROM T AS T ORDER BY EMAIL || '';
+
+# title: Spark ORDER BY alias bindings are preserved
+# dialect: spark
+# execute: false
+# schema: {"t": {"id": "INT", "email": "VARCHAR"}}
+SELECT id AS email FROM t ORDER BY email || '';
+SELECT t.id AS email FROM t AS t ORDER BY email || '';
+
+# title: ClickHouse aggregate arguments retain alias binding despite USING columns
+# dialect: clickhouse
+# execute: false
+# schema: {"t": {"x": "INT", "k": "VARCHAR"}, "u": {"k": "VARCHAR"}}
+SELECT x AS k FROM t JOIN u USING (k) GROUP BY x ORDER BY MAX(k);
+SELECT t.x AS k FROM t AS t JOIN u AS u ON t.k = u.k GROUP BY t.x ORDER BY MAX(k);
 
 # execute: false
 select * from (values (1, 2));
@@ -187,6 +358,7 @@ select * from (values (1, 2)) x;
 SELECT x._col_0 AS _col_0, x._col_1 AS _col_1 FROM (VALUES (1, 2)) AS x(_col_0, _col_1);
 
 # execute: false
+# schema: {"t": {"data": "INT"}}
 SELECT SOME_UDF(data).* FROM t;
 SELECT SOME_UDF(t.data).* FROM t AS t;
 
@@ -202,6 +374,7 @@ SELECT x.a + 1 AS i, missing_column AS missing_column FROM x AS x;
 
 # execute: false
 # dialect: clickhouse
+# schema: {"arrays_test": {"s": "TEXT", "arr1": "ARRAY<TEXT>", "arr2": "ARRAY<TEXT>"}}
 SELECT s, arr1, arr2 FROM arrays_test LEFT ARRAY JOIN arr1, arrays_test.arr2;
 SELECT arrays_test.s AS s, arrays_test.arr1 AS arr1, arrays_test.arr2 AS arr2 FROM arrays_test AS arrays_test LEFT ARRAY JOIN arrays_test.arr1, arrays_test.arr2;
 
@@ -260,16 +433,23 @@ SELECT * FROM ROWS FROM (GENERATE_SERIES(1, 3), GENERATE_SERIES(10, 12)) AS t(a,
 SELECT t.a AS a, t.b AS b FROM ROWS FROM (GENERATE_SERIES(1, 3), GENERATE_SERIES(10, 12)) AS t(a, b);
 
 # execute: false
+# dialect: postgres
+SELECT r.v, r.idx FROM t, LATERAL UNNEST(t.a) WITH ORDINALITY AS r(v, idx);
+SELECT r.v AS v, r.idx AS idx FROM t AS t, LATERAL UNNEST(t.a) WITH ORDINALITY AS r(v, idx);
+
+# execute: false
 # dialect: clickhouse
 SELECT generate_series FROM generate_series(0, 10) AS g;
 SELECT g.generate_series AS generate_series FROM generate_series(0, 10) AS g(generate_series);
 
 # execute: false
 # dialect: snowflake
-SELECT * FROM quarterly_sales PIVOT(SUM(amount) FOR quarter IN (ANY ORDER BY quarter)) ORDER BY empid;
-SELECT * FROM QUARTERLY_SALES AS QUARTERLY_SALES PIVOT(SUM(QUARTERLY_SALES.AMOUNT) FOR QUARTERLY_SALES.QUARTER IN (ANY ORDER BY QUARTER)) AS _0 ORDER BY _0.EMPID;
+# schema: {"quarterly_sales": {"amount": "DOUBLE", "quarter": "INT", "empid": "INT"}}
+SELECT empid FROM quarterly_sales PIVOT(SUM(amount) FOR quarter IN (ANY ORDER BY quarter));
+SELECT _0.EMPID AS EMPID FROM QUARTERLY_SALES AS QUARTERLY_SALES PIVOT(SUM(QUARTERLY_SALES.AMOUNT) FOR QUARTERLY_SALES.QUARTER IN (ANY ORDER BY QUARTER)) AS _0;
 
 # execute: false
+# schema: {"t": {"x": "DOUBLE"}}
 SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x) AS x FROM t;
 SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.x) AS x FROM t AS t;
 
@@ -280,6 +460,7 @@ WITH t AS (SELECT 1 AS c) SELECT TO_JSON_STRING(t) AS _col_0 FROM t AS t;
 
 # execute: false
 # dialect: bigquery
+# schema: {"t": {"col1": "DATE", "col2": "TEXT"}}
 SELECT DATE_TRUNC(col1, WEEK(MONDAY)), col2 FROM t;
 SELECT DATE_TRUNC(t.col1, WEEK(MONDAY)) AS _col_0, t.col2 AS col2 FROM t AS t;
 
@@ -291,6 +472,139 @@ SELECT tbl.first AS first, tbl.second AS second FROM (SELECT 'val' AS col, STACK
 # dialect: postgres
 WITH t AS (SELECT 1 AS c) SELECT t FROM t;
 WITH t AS (SELECT 1 AS c) SELECT t AS t FROM t AS t;
+
+# title: Postgres resolves outer columns before whole-row references to inner table aliases
+# execute: false
+# dialect: postgres
+SELECT (SELECT x FROM (SELECT 1 AS y) AS x) AS v FROM (SELECT 2 AS x) AS t;
+SELECT (SELECT t.x AS x FROM (SELECT 1 AS y) AS x) AS v FROM (SELECT 2 AS x) AS t;
+
+# execute: false
+# dialect: postgres
+SELECT (SELECT x FROM (SELECT 1 AS y) AS x) AS v FROM (SELECT 2 AS z) AS t;
+SELECT (SELECT x AS x FROM (SELECT 1 AS y) AS x) AS v FROM (SELECT 2 AS z) AS t;
+
+# title: Postgres subqueries in JOIN ON cannot reference later sources
+# execute: false
+# dialect: postgres
+SELECT t.y FROM (SELECT 1 AS y) AS t JOIN (SELECT 2 AS z) AS u ON (SELECT x FROM (SELECT NULL::INT AS y) AS x) IS NOT NULL JOIN (SELECT 3 AS x) AS v ON TRUE;
+SELECT t.y AS y FROM (SELECT 1 AS y) AS t JOIN (SELECT 2 AS z) AS u ON (SELECT x AS x FROM (SELECT CAST(NULL AS INT) AS y) AS x) IS NOT NULL JOIN (SELECT 3 AS x) AS v ON TRUE;
+
+# title: Postgres later sources do not make JOIN ON outer columns ambiguous
+# execute: false
+# dialect: postgres
+SELECT t.y FROM (SELECT 1 AS y) AS t JOIN (SELECT 2 AS x) AS "U" ON (SELECT x FROM (SELECT 4 AS y) AS x) = 2 JOIN (SELECT 3 AS x) AS v ON TRUE;
+SELECT t.y AS y FROM (SELECT 1 AS y) AS t JOIN (SELECT 2 AS x) AS "U" ON (SELECT "U".x AS x FROM (SELECT 4 AS y) AS x) = 2 JOIN (SELECT 3 AS x) AS v ON TRUE;
+
+# title: Postgres nested JOIN ON subqueries skip invisible sources when resolving outer columns
+# execute: false
+# dialect: postgres
+SELECT (SELECT t.y FROM (SELECT 1 AS y) AS t JOIN (SELECT 2 AS z) AS u ON (SELECT (SELECT x FROM (SELECT 4 AS y) AS x)) = 5 JOIN (SELECT 3 AS x) AS v ON TRUE) AS r FROM (SELECT 5 AS x) AS w;
+SELECT (SELECT t.y AS y FROM (SELECT 1 AS y) AS t JOIN (SELECT 2 AS z) AS u ON (SELECT (SELECT w.x AS x FROM (SELECT 4 AS y) AS x) AS _col_0) = 5 JOIN (SELECT 3 AS x) AS v ON TRUE) AS r FROM (SELECT 5 AS x) AS w;
+
+# title: Postgres JOIN ON subqueries cannot reference preceding comma-separated join groups
+# execute: false
+# dialect: postgres
+SELECT a.y FROM (SELECT NULL::INT AS x, 1 AS y) AS a, (SELECT 2 AS z) AS t JOIN (SELECT 3 AS z) AS u ON (SELECT x FROM (SELECT 1 AS y) AS x) IS NOT NULL;
+SELECT a.y AS y FROM (SELECT CAST(NULL AS INT) AS x, 1 AS y) AS a, (SELECT 2 AS z) AS t JOIN (SELECT 3 AS z) AS u ON (SELECT x AS x FROM (SELECT 1 AS y) AS x) IS NOT NULL;
+
+# title: Postgres EXISTS in JOIN ON cannot reference preceding comma-separated sources
+# execute: false
+# dialect: postgres
+SELECT 1 AS v FROM (SELECT 2 AS x) AS t, (SELECT 3 AS z) AS u JOIN (SELECT 4 AS w) AS w ON EXISTS (SELECT x FROM (SELECT 1 AS y) AS x);
+SELECT 1 AS v FROM (SELECT 2 AS x) AS t, (SELECT 3 AS z) AS u JOIN (SELECT 4 AS w) AS w ON EXISTS(SELECT x AS x FROM (SELECT 1 AS y) AS x);
+
+# title: Postgres EXISTS in a nested join cannot reference sources outside its join group
+# execute: false
+# dialect: postgres
+SELECT 1 AS v FROM (SELECT 2 AS x) AS t JOIN ((SELECT 3 AS z) AS u JOIN (SELECT 4 AS w) AS w ON EXISTS (SELECT x FROM (SELECT 1 AS y) AS x)) ON TRUE;
+SELECT 1 AS v FROM (SELECT 2 AS x) AS t JOIN ((SELECT 3 AS z) AS u JOIN (SELECT 4 AS w) AS w ON EXISTS(SELECT x AS x FROM (SELECT 1 AS y) AS x)) ON TRUE;
+
+# title: Postgres nested joins resolve visible columns despite matching columns outside the group
+# execute: false
+# dialect: postgres
+SELECT 1 AS v FROM (SELECT 2 AS x) AS t JOIN ((SELECT 3 AS z) AS u JOIN (SELECT 4 AS x) AS w ON (SELECT x FROM (SELECT 1 AS y) AS x) = 4) ON TRUE;
+SELECT 1 AS v FROM (SELECT 2 AS x) AS t JOIN ((SELECT 3 AS z) AS u JOIN (SELECT 4 AS x) AS w ON (SELECT w.x AS x FROM (SELECT 1 AS y) AS x) = 4) ON TRUE;
+
+# title: Postgres outer columns can come from a nested right join operand
+# execute: false
+# dialect: postgres
+SELECT 1 AS v FROM (SELECT 2 AS x) AS t, (SELECT 3 AS z) AS u JOIN ((SELECT 4 AS w) AS w JOIN (SELECT 5 AS x) AS q ON TRUE) ON (SELECT x FROM (SELECT 1 AS y) AS x) = 5;
+SELECT 1 AS v FROM (SELECT 2 AS x) AS t, (SELECT 3 AS z) AS u JOIN ((SELECT 4 AS w) AS w JOIN (SELECT 5 AS x) AS q ON TRUE) ON (SELECT q.x AS x FROM (SELECT 1 AS y) AS x) = 5;
+
+# title: Postgres outer columns can come from a nested left join operand
+# execute: false
+# dialect: postgres
+SELECT 1 AS v FROM (SELECT 2 AS x) AS t, ((SELECT 3 AS z) AS u JOIN (SELECT 5 AS x) AS q ON TRUE) JOIN (SELECT 4 AS w) AS w ON (SELECT x FROM (SELECT 1 AS y) AS x) = 5;
+SELECT 1 AS v FROM (SELECT 2 AS x) AS t, ((SELECT 3 AS z) AS u JOIN (SELECT 5 AS x) AS q ON TRUE) JOIN (SELECT 4 AS w) AS w ON (SELECT q.x AS x FROM (SELECT 1 AS y) AS x) = 5;
+
+# title: Postgres nested joins can resolve columns in an enclosing query
+# execute: false
+# dialect: postgres
+SELECT (SELECT 1 FROM (SELECT 2 AS x) AS t JOIN ((SELECT 3 AS z) AS u JOIN (SELECT 4 AS w) AS w ON (SELECT x FROM (SELECT 1 AS y) AS x) = 5) ON TRUE) AS v FROM (SELECT 5 AS x) AS o;
+SELECT (SELECT 1 AS "1" FROM (SELECT 2 AS x) AS t JOIN ((SELECT 3 AS z) AS u JOIN (SELECT 4 AS w) AS w ON (SELECT o.x AS x FROM (SELECT 1 AS y) AS x) = 5) ON TRUE) AS v FROM (SELECT 5 AS x) AS o;
+
+# title: Postgres LATERAL subqueries see columns of preceding sources, but not their own or later ones
+# execute: false
+# dialect: postgres
+SELECT s.x AS x FROM (SELECT 2 AS x) AS t, LATERAL (SELECT x FROM (SELECT 1 AS y) AS x) AS s;
+SELECT s.x AS x FROM (SELECT 2 AS x) AS t, LATERAL (SELECT t.x AS x FROM (SELECT 1 AS y) AS x) AS s;
+
+# execute: false
+# dialect: postgres
+SELECT l.x AS x FROM LATERAL (SELECT x FROM (SELECT 1 AS y) AS x) AS l;
+SELECT l.x AS x FROM LATERAL (SELECT x AS x FROM (SELECT 1 AS y) AS x) AS l;
+
+# execute: false
+# dialect: postgres
+SELECT l.x AS a, t.x AS b FROM LATERAL (SELECT x FROM (SELECT 1 AS y) AS x) AS l, (SELECT 2 AS x) AS t;
+SELECT l.x AS a, t.x AS b FROM LATERAL (SELECT x AS x FROM (SELECT 1 AS y) AS x) AS l, (SELECT 2 AS x) AS t;
+
+# execute: false
+# dialect: postgres
+SELECT (SELECT l.x AS x FROM LATERAL (SELECT x FROM (SELECT 1 AS y) AS x) AS l) AS v FROM (SELECT 2 AS x) AS t;
+SELECT (SELECT l.x AS x FROM LATERAL (SELECT t.x AS x FROM (SELECT 1 AS y) AS x) AS l) AS v FROM (SELECT 2 AS x) AS t;
+
+# execute: false
+# dialect: postgres
+SELECT (SELECT l.v AS v FROM LATERAL (SELECT x AS v FROM (SELECT 1 AS y) AS x) AS l, (SELECT 3 AS x) AS u) AS v FROM (SELECT 2 AS x) AS t;
+SELECT (SELECT l.v AS v FROM LATERAL (SELECT t.x AS v FROM (SELECT 1 AS y) AS x) AS l, (SELECT 3 AS x) AS u) AS v FROM (SELECT 2 AS x) AS t;
+
+# title: Postgres derived tables don't see the columns of their sibling sources
+# execute: false
+# dialect: postgres
+SELECT (SELECT l.v AS r FROM (SELECT 3 AS x) AS u, (SELECT x AS v FROM (SELECT 1 AS y) AS x) AS l) AS r FROM (SELECT 2 AS x) AS t;
+SELECT (SELECT l.v AS r FROM (SELECT 3 AS x) AS u, (SELECT t.x AS v FROM (SELECT 1 AS y) AS x) AS l) AS r FROM (SELECT 2 AS x) AS t;
+
+# title: Postgres outer column is left as is when qualifying it would bind to an inner source
+# execute: false
+# dialect: postgres
+SELECT (SELECT x FROM (SELECT 1 AS y) AS x) AS v FROM (SELECT 2 AS x) AS x;
+SELECT (SELECT x AS x FROM (SELECT 1 AS y) AS x) AS v FROM (SELECT 2 AS x) AS x;
+
+# title: Postgres propagated outer columns respect descendant table aliases
+# execute: false
+# dialect: postgres
+SELECT (SELECT (SELECT x FROM (SELECT 1 AS y) AS t) FROM (SELECT 3 AS z) AS x) FROM (SELECT 2 AS x) AS t;
+SELECT (SELECT (SELECT x AS x FROM (SELECT 1 AS y) AS t) AS _col_0 FROM (SELECT 3 AS z) AS x) AS _col_0 FROM (SELECT 2 AS x) AS t;
+
+# title: Postgres propagated outer columns respect aliases between their owning and resolving scopes
+# execute: false
+# dialect: postgres
+SELECT (SELECT (SELECT (SELECT x) FROM (SELECT 1 AS y) AS t) FROM (SELECT 3 AS z) AS x) FROM (SELECT 2 AS x) AS t;
+SELECT (SELECT (SELECT (SELECT x AS x) AS _col_0 FROM (SELECT 1 AS y) AS t) AS _col_0 FROM (SELECT 3 AS z) AS x) AS _col_0 FROM (SELECT 2 AS x) AS t;
+
+# title: Postgres propagated outer columns ignore aliases in sibling subqueries
+# execute: false
+# dialect: postgres
+SELECT (SELECT (SELECT x) + (SELECT t.y FROM (SELECT 1 AS y) AS t) FROM (SELECT 3 AS z) AS x) FROM (SELECT 2 AS x) AS t;
+SELECT (SELECT (SELECT t.x AS x) + (SELECT t.y AS y FROM (SELECT 1 AS y) AS t) AS _col_0 FROM (SELECT 3 AS z) AS x) AS _col_0 FROM (SELECT 2 AS x) AS t;
+
+# title: DuckDB resolves whole-row references to inner table aliases before outer columns
+# execute: false
+# dialect: duckdb
+SELECT (SELECT x FROM (SELECT 1 AS y) AS x) AS v FROM (SELECT 2 AS x) AS t;
+SELECT (SELECT x AS x FROM (SELECT 1 AS y) AS x) AS v FROM (SELECT 2 AS x) AS t;
 
 --------------------------------------
 -- Derived tables
@@ -383,6 +697,14 @@ SELECT * FROM (SELECT 1 AS foo, 2 AS bar FULL UNION ALL CORRESPONDING BY (foo, b
 SELECT _0.foo AS foo, _0.bar AS bar FROM (SELECT 1 AS foo, 2 AS bar FULL UNION ALL BY NAME ON (foo, bar) SELECT 3 AS bar, 4 AS baz) AS _0;
 
 
+# dialect: duckdb
+SELECT * FROM (SELECT 1 AS foo, 2 AS bar UNION ALL BY NAME SELECT 3 AS bar, 4 AS baz) ORDER BY bar;
+SELECT _0.foo AS foo, _0.bar AS bar, _0.baz AS baz FROM (SELECT 1 AS foo, 2 AS bar UNION ALL BY NAME SELECT 3 AS bar, 4 AS baz) AS _0 ORDER BY _0.bar;
+
+# dialect: duckdb
+SELECT baz FROM (SELECT 1 AS foo, 2 AS bar UNION BY NAME SELECT 3 AS bar, 4 AS baz) AS t ORDER BY baz;
+SELECT t.baz AS baz FROM (SELECT 1 AS foo, 2 AS bar UNION BY NAME SELECT 3 AS bar, 4 AS baz) AS t ORDER BY baz;
+
 # dialect: bigquery
 # execute: false
 SELECT * FROM (SELECT 1 AS foo, 2 AS bar FULL UNION ALL BY NAME ON (foo, bar) SELECT 3 AS bar, 4 AS baz);
@@ -397,6 +719,12 @@ SELECT _0.bar AS bar FROM ((SELECT 1 AS foo, 2 AS bar LEFT UNION ALL BY NAME SEL
 # execute: false
 SELECT * FROM ((SELECT 1 AS foo, 2 AS bar LEFT UNION ALL BY NAME SELECT 3 AS bar, 4 AS baz) FULL UNION ALL BY NAME ON (foo, qux) SELECT 3 AS qux, 4 AS bar);
 SELECT _0.foo AS foo, _0.qux AS qux FROM ((SELECT 1 AS foo, 2 AS bar LEFT UNION ALL BY NAME SELECT 3 AS bar, 4 AS baz) FULL UNION ALL BY NAME ON (foo, qux) SELECT 3 AS qux, 4 AS bar) AS _0;
+
+# title: parenthesized set operation operands with side & kind
+# dialect: bigquery
+# execute: false
+SELECT * FROM ((SELECT 1 AS foo, 2 AS bar) FULL OUTER UNION ALL BY NAME (SELECT 3 AS bar, 4 AS baz));
+SELECT _0.foo AS foo, _0.bar AS bar, _0.baz AS baz FROM ((SELECT 1 AS foo, 2 AS bar) FULL OUTER UNION ALL BY NAME (SELECT 3 AS bar, 4 AS baz)) AS _0;
 
 # dialect: bigquery
 # execute: false
@@ -470,6 +798,24 @@ SELECT i.a AS a FROM x AS i WHERE i.b IN (SELECT j.b AS b FROM y AS j WHERE j.b 
 # execute: false
 SELECT (SELECT n.a FROM n WHERE n.id = m.id) FROM m AS m;
 SELECT (SELECT n.a AS a FROM n AS n WHERE n.id = m.id) AS _col_0 FROM m AS m;
+
+# title: correlated aggregate resolves to local source without schema
+# execute: false
+# schema: {"t": {"id": "INT", "name": "TEXT"}, "u": {"id": "INT", "name": "TEXT"}}
+SELECT id FROM t WHERE id > (SELECT AVG(id) FROM u WHERE u.name = t.name);
+SELECT t.id AS id FROM t AS t WHERE t.id > (SELECT AVG(u.id) AS _col_0 FROM u AS u WHERE u.name = t.name);
+
+# title: correlated aggregate with self-correlation via alias
+# execute: false
+# schema: {"t": {"id": "INT", "k": "INT"}}
+SELECT id FROM t WHERE id > (SELECT AVG(id) FROM t AS t2 WHERE t2.k = t.k);
+SELECT t.id AS id FROM t AS t WHERE t.id > (SELECT AVG(t2.id) AS _col_0 FROM t AS t2 WHERE t2.k = t.k);
+
+# title: correlated aggregate where inner column name matches outer table
+# execute: false
+# schema: {"t": {"id": "INT", "k": "INT"}, "u": {"u": "INT", "k": "INT"}}
+SELECT id FROM t WHERE id > (SELECT AVG(u) FROM u WHERE u.k = t.k);
+SELECT t.id AS id FROM t AS t WHERE t.id > (SELECT AVG(u.u) AS _col_0 FROM u AS u WHERE u.k = t.k);
 
 --------------------------------------
 -- Expand *
@@ -645,10 +991,12 @@ WITH RECURSIVE cte(x) AS (SELECT 1), cte2(y) AS (SELECT 2) SELECT * FROM cte, ct
 WITH RECURSIVE cte(x) AS (SELECT 1 AS x), cte2(y) AS (SELECT 2 AS y) SELECT cte.x AS x, cte2.y AS y FROM cte AS cte, cte2 AS cte2;
 
 # execute: false
+# schema: {"players": {"player": "STRUCT<name TEXT, asset STRUCT<info TEXT>>"}}
 WITH player AS (SELECT player.name, player.asset.info FROM players) SELECT * FROM player;
 WITH player AS (SELECT players.player.name AS name, players.player.asset.info AS info FROM players AS players) SELECT player.name AS name, player.info AS info FROM player AS player;
 
 # execute: false
+# schema: {"t1": {"c1": "INT"}}
 WITH tesT AS (SELECT c1 FROM t1) SELECT c1 FROM test;
 WITH test AS (SELECT t1.c1 AS c1 FROM t1 AS t1) SELECT test.c1 AS c1 FROM test AS test;
 
@@ -672,6 +1020,14 @@ SELECT x.b AS b FROM x AS x;
 # execute: false
 SELECT * EXCEPT(x.a) FROM x AS x;
 SELECT x.b AS b FROM x AS x;
+
+# execute: false
+SELECT * EXCEPT (y.b) FROM x AS x JOIN y AS y ON x.b = y.b;
+SELECT x.a AS a, x.b AS b, y.c AS c FROM x AS x JOIN y AS y ON x.b = y.b;
+
+# execute: false
+SELECT * EXCEPT (b, y.c) FROM x AS x JOIN y AS y ON x.b = y.b;
+SELECT x.a AS a FROM x AS x JOIN y AS y ON x.b = y.b;
 
 # execute: false
 # note: this query would fail in the engine level because there are 0 selected columns
@@ -708,6 +1064,45 @@ SELECT COALESCE(x.a, x.b) AS new_b FROM x AS x;
 SELECT * REPLACE(1 AS a, a AS b) RENAME(b AS new_b) FROM x;
 SELECT 1 AS a, x.a AS new_b FROM x AS x;
 
+# title: REPLACE of a USING column
+# dialect: duckdb
+# execute_min_python: 3.10
+# note: DuckDB 1.4.5 returns duplicate USING columns with REPLACE.
+SELECT * REPLACE(b * 2 AS b) FROM x JOIN y USING (b);
+SELECT x.a AS a, COALESCE(x.b, y.b) * 2 AS b, y.c AS c FROM x AS x JOIN y AS y ON x.b = y.b;
+
+# title: RENAME of a USING column
+# dialect: duckdb
+SELECT * RENAME(b AS new_b) FROM x FULL JOIN y USING (b);
+SELECT x.a AS a, COALESCE(x.b, y.b) AS new_b, y.c AS c FROM x AS x FULL JOIN y AS y ON x.b = y.b;
+
+# title: REPLACE and RENAME of a USING column
+# dialect: snowflake
+# execute: false
+SELECT * REPLACE(b * 2 AS b) RENAME(b AS new_b) FROM x FULL JOIN y USING (b);
+SELECT COALESCE(X.B, Y.B) * 2 AS NEW_B, X.A AS A, Y.C AS C FROM X AS X FULL JOIN Y AS Y ON X.B = Y.B;
+
+# title: REPLACE only affects its own star
+# dialect: duckdb
+# execute_min_python: 3.10
+SELECT * REPLACE(b * 2 AS b), * FROM x JOIN y USING (b);
+SELECT x.a AS a, COALESCE(x.b, y.b) * 2 AS b, y.c AS c, x.a AS a, COALESCE(x.b, y.b) AS b, y.c AS c FROM x AS x JOIN y AS y ON x.b = y.b;
+
+# title: RENAME only affects its own star
+# dialect: duckdb
+SELECT * RENAME(b AS new_b), * FROM x FULL JOIN y USING (b);
+SELECT x.a AS a, COALESCE(x.b, y.b) AS new_b, y.c AS c, x.a AS a, COALESCE(x.b, y.b) AS b, y.c AS c FROM x AS x FULL JOIN y AS y ON x.b = y.b;
+
+# title: REPLACE only affects its own qualified star
+# dialect: duckdb
+SELECT x.* REPLACE(b * 2 AS b), x.* FROM x;
+SELECT x.a AS a, x.b * 2 AS b, x.a AS a, x.b AS b FROM x AS x;
+
+# title: EXCLUDE only affects its own star
+# dialect: duckdb
+SELECT * EXCLUDE(b), * FROM x;
+SELECT x.a AS a, x.a AS a, x.b AS b FROM x AS x;
+
 --------------------------------------
 -- Using
 --------------------------------------
@@ -715,11 +1110,12 @@ SELECT x.b FROM x JOIN y USING (b);
 SELECT x.b AS b FROM x AS x JOIN y AS y ON x.b = y.b;
 
 # execute: false
+# schema: {"tbl1": {"a": "STRUCT<b STRUCT<c STRUCT<d STRUCT<f STRUCT<g INT>>>>>"}, "tbl2": {"g": "INT"}}
 WITH cte AS (SELECT a.b.c.d.f.g FROM tbl1) SELECT g FROM (SELECT g FROM tbl2) tbl2 JOIN cte USING(g);
 WITH cte AS (SELECT tbl1.a.b.c.d.f.g AS g FROM tbl1 AS tbl1) SELECT COALESCE(tbl2.g, cte.g) AS g FROM (SELECT tbl2.g AS g FROM tbl2 AS tbl2) AS tbl2 JOIN cte AS cte ON tbl2.g = cte.g;
 
 SELECT x.b FROM x JOIN y USING (b) JOIN z USING (b);
-SELECT x.b AS b FROM x AS x JOIN y AS y ON x.b = y.b JOIN z AS z ON x.b = z.b;
+SELECT x.b AS b FROM x AS x JOIN y AS y ON x.b = y.b JOIN z AS z ON COALESCE(x.b, y.b) = z.b;
 
 SELECT b FROM x AS x2 JOIN y AS y2 USING (b);
 SELECT COALESCE(x2.b, y2.b) AS b FROM x AS x2 JOIN y AS y2 ON x2.b = y2.b;
@@ -728,14 +1124,26 @@ SELECT b FROM x JOIN y USING (b) WHERE b = 1 and y.b = 2;
 SELECT COALESCE(x.b, y.b) AS b FROM x AS x JOIN y AS y ON x.b = y.b WHERE COALESCE(x.b, y.b) = 1 AND y.b = 2;
 
 SELECT b FROM x JOIN y USING (b) JOIN z USING (b);
-SELECT COALESCE(x.b, y.b, z.b) AS b FROM x AS x JOIN y AS y ON x.b = y.b JOIN z AS z ON x.b = z.b;
+SELECT COALESCE(x.b, y.b, z.b) AS b FROM x AS x JOIN y AS y ON x.b = y.b JOIN z AS z ON COALESCE(x.b, y.b) = z.b;
 
+# dialect: duckdb
 SELECT * FROM x JOIN y USING(b);
 SELECT x.a AS a, COALESCE(x.b, y.b) AS b, y.c AS c FROM x AS x JOIN y AS y ON x.b = y.b;
 
-SELECT x.* FROM x JOIN y USING(b);
-SELECT x.a AS a, COALESCE(x.b, y.b) AS b FROM x AS x JOIN y AS y ON x.b = y.b;
+# title: USING columns after a comma join keep their position
+SELECT * FROM w, x JOIN y USING (b);
+SELECT w.d AS d, w.e AS e, x.a AS a, COALESCE(x.b, y.b) AS b, y.c AS c FROM w AS w, x AS x JOIN y AS y ON x.b = y.b;
 
+SELECT x.* FROM x JOIN y USING(b);
+SELECT x.a AS a, x.b AS b FROM x AS x JOIN y AS y ON x.b = y.b;
+
+SELECT x.*, y.* FROM x JOIN y USING(b);
+SELECT x.a AS a, x.b AS b, y.b AS b, y.c AS c FROM x AS x JOIN y AS y ON x.b = y.b;
+
+SELECT y.* FROM x LEFT JOIN y USING(b);
+SELECT y.b AS b, y.c AS c FROM x AS x LEFT JOIN y AS y ON x.b = y.b;
+
+# dialect: duckdb
 SELECT * FROM x LEFT JOIN y USING(b);
 SELECT x.a AS a, COALESCE(x.b, y.b) AS b, y.c AS c FROM x AS x LEFT JOIN y AS y ON x.b = y.b;
 
@@ -769,6 +1177,11 @@ SELECT x.b AS b FROM t AS t JOIN x AS x ON t.a = x.a;
 SELECT a FROM t1 JOIN t2 USING(a);
 SELECT COALESCE(t1.a, t2.a) AS a FROM t1 AS t1 JOIN t2 AS t2 ON t1.a = t2.a;
 
+# title: Reuse the merged USING column without a known schema
+# execute: false
+SELECT a FROM t1 FULL JOIN t2 USING (a) JOIN t3 USING (a);
+SELECT COALESCE(t1.a, t2.a, t3.a) AS a FROM t1 AS t1 FULL JOIN t2 AS t2 ON t1.a = t2.a JOIN t3 AS t3 ON COALESCE(t1.a, t2.a) = t3.a;
+
 WITH m(a) AS (SELECT 1), n(b) AS (SELECT 1) SELECT * FROM m JOIN n AS foo(a) USING (a);
 WITH m AS (SELECT 1 AS a), n AS (SELECT 1 AS b) SELECT COALESCE(m.a, foo.a) AS a FROM m AS m JOIN n AS foo(a) ON m.a = foo.a;
 
@@ -793,6 +1206,42 @@ WITH t1 AS (SELECT 1 AS id), t2 AS (SELECT 2 AS id) SELECT STRUCT(id AS col) AS 
 WITH t1 AS (SELECT 1 AS id), t2 AS (SELECT 2 AS id) SELECT STRUCT(COALESCE(t1.id, t2.id) AS col) AS my_field FROM t1 AS t1 JOIN t2 AS t2 ON t1.id = t2.id;
 
 --------------------------------------
+-- Natural join
+--------------------------------------
+-- A NATURAL JOIN is expanded to a USING join over the common columns.
+SELECT b FROM x NATURAL JOIN y;
+SELECT COALESCE(x.b, y.b) AS b FROM x AS x JOIN y AS y ON x.b = y.b;
+
+# dialect: duckdb
+SELECT * FROM x NATURAL JOIN y;
+SELECT x.a AS a, COALESCE(x.b, y.b) AS b, y.c AS c FROM x AS x JOIN y AS y ON x.b = y.b;
+
+SELECT a FROM x NATURAL JOIN z;
+SELECT x.a AS a FROM x AS x JOIN z AS z ON x.b = z.b;
+
+-- Chained NATURAL JOINs intersect against all columns accumulated so far, so the
+-- second join's common columns include those contributed by y.
+SELECT b FROM x NATURAL JOIN y NATURAL JOIN z;
+SELECT COALESCE(x.b, y.b, z.b) AS b FROM x AS x JOIN y AS y ON x.b = y.b JOIN z AS z ON COALESCE(x.b, y.b) = z.b AND y.c = z.c;
+
+-- No common columns: there is no USING list to expand into, so NATURAL is left
+-- in place for the engine to reject or cross join as it sees fit.
+# execute: false
+SELECT a, d FROM x NATURAL LEFT JOIN w;
+SELECT x.a AS a, w.d AS d FROM x AS x NATURAL LEFT JOIN w AS w;
+
+-- An unknown schema on either side makes the common columns unknowable.
+# execute: false
+# validate_qualify_columns: false
+SELECT * FROM x NATURAL JOIN unknown_table;
+SELECT * FROM x AS x NATURAL JOIN unknown_table AS unknown_table;
+
+# execute: false
+# validate_qualify_columns: false
+SELECT * FROM unknown_table NATURAL JOIN x;
+SELECT * FROM unknown_table AS unknown_table NATURAL JOIN x AS x;
+
+--------------------------------------
 -- Hint with table reference
 --------------------------------------
 # dialect: spark
@@ -807,6 +1256,7 @@ SELECT c FROM x LATERAL VIEW EXPLODE (a) AS c;
 SELECT _0.c AS c FROM x AS x LATERAL VIEW EXPLODE(x.a) _0 AS c;
 
 # execute: false
+# schema: {"xx": {"a": "ARRAY<INT>"}}
 SELECT c FROM xx LATERAL VIEW EXPLODE (a) AS c;
 SELECT _0.c AS c FROM xx AS xx LATERAL VIEW EXPLODE(xx.a) _0 AS c;
 
@@ -822,6 +1272,48 @@ SELECT t.aa AS aa FROM x AS x, UNNEST(x.a) AS t(aa);
 # execute: false
 SELECT aa FROM x, UNNEST(a) AS aa;
 SELECT aa AS aa FROM x AS x CROSS JOIN UNNEST(x.a) AS aa;
+
+# dialect: bigquery
+# execute: false
+# schema: {"t": {"rel": "STRUCT<arr ARRAY<INT>>"}}
+SELECT h FROM t, UNNEST(rel.arr) AS h;
+SELECT h AS h FROM t AS t CROSS JOIN UNNEST(t.rel.arr) AS h;
+
+# dialect: bigquery
+# execute: false
+# schema: {"t": {"rel": "STRUCT<deep STRUCT<arr ARRAY<INT>>>"}}
+SELECT EXISTS(SELECT 1 FROM UNNEST(rel.deep.arr) AS h) FROM t;
+SELECT EXISTS(SELECT 1 AS `1` FROM UNNEST(t.rel.deep.arr) AS h) AS _col_0 FROM t AS t;
+
+# dialect: duckdb
+# execute: false
+# schema: {"t": {"rel": "STRUCT(a INT)"}}
+SELECT v FROM t, LATERAL (SELECT rel.a AS v) AS l;
+SELECT l.v AS v FROM t AS t, LATERAL (SELECT t.rel.a AS v) AS l;
+
+# dialect: duckdb
+# execute: false
+# schema: {"t": {"rel": "STRUCT(arr INT[])"}}
+SELECT v FROM t, UNNEST(rel.arr) AS l(v);
+SELECT l.v AS v FROM t AS t JOIN UNNEST(t.rel.arr) AS l(v) ON TRUE;
+
+# dialect: spark
+# execute: false
+# schema: {"t": {"rel": "STRUCT<arr: ARRAY<INT>>"}}
+SELECT c FROM t LATERAL VIEW EXPLODE(rel.arr) l AS c;
+SELECT l.c AS c FROM t AS t LATERAL VIEW EXPLODE(t.rel.arr) l AS c;
+
+# dialect: bigquery
+# execute: false
+# schema: {"t": {"d": "DATE"}}
+SELECT day FROM UNNEST(GENERATE_DATE_ARRAY((SELECT MIN(d) FROM t), CURRENT_DATE)) AS day;
+SELECT day AS day FROM UNNEST(GENERATE_DATE_ARRAY((SELECT MIN(t.d) AS _col_0 FROM t AS t), CURRENT_DATE, INTERVAL '1' DAY)) AS day;
+
+# dialect: bigquery
+# execute: false
+# schema: {"t": {"doc": "STRUCT<arr ARRAY<STRUCT<a INT64, b STRING>>>"}}
+SELECT r.* FROM t, UNNEST(doc.arr) AS r;
+SELECT r.a AS a, r.b AS b FROM t AS t CROSS JOIN UNNEST(t.doc.arr) AS r;
 
 # dialect: bigquery
 # execute: false
@@ -865,8 +1357,8 @@ SELECT c.f::VARCHAR(MAX) AS f, e AS e FROM a.b AS c, c.d AS e;
 SELECT CAST(c.f AS VARCHAR(MAX)) AS f, e AS e FROM a.b AS c, c.d AS e;
 
 # dialect: bigquery
-WITH cte AS (SELECT 1 AS col) SELECT * FROM cte LEFT JOIN UNNEST((SELECT ARRAY_AGG(DISTINCT x) AS agg FROM UNNEST([1]) AS x WHERE col = 1));
-WITH cte AS (SELECT 1 AS col) SELECT * FROM cte AS cte LEFT JOIN UNNEST((SELECT ARRAY_AGG(DISTINCT x) AS agg FROM UNNEST([1]) AS x WHERE cte.col = 1));
+WITH cte AS (SELECT 1 AS col) SELECT * FROM cte LEFT JOIN UNNEST((SELECT ARRAY_AGG(DISTINCT x) AS agg FROM UNNEST([1]) AS x WHERE col = 1)) AS unnested;
+WITH cte AS (SELECT 1 AS col) SELECT cte.col AS col, unnested AS unnested FROM cte AS cte LEFT JOIN UNNEST((SELECT ARRAY_AGG(DISTINCT x) AS agg FROM UNNEST([1]) AS x WHERE cte.col = 1)) AS unnested;
 
 # dialect: bigquery
 SELECT * FROM UNNEST(ARRAY<STRUCT<percentile STRING, value INT64, score FLOAT64>>[("p10", 1, 0.0)]);
@@ -922,11 +1414,78 @@ SELECT
 FROM x;
 SELECT x.a + 1 AS i, x.a + 1 + 1 AS j, x.a + 1 + 1 + 1 AS k FROM x AS x;
 
+# title: ClickHouse resolves dotted alias references before source columns
+# dialect: clickhouse
+# execute: false
+# schema: {"src": {"ambig": "UNKNOWN"}}
+SELECT '{"x":1}'::JSON AS ambig, getSubcolumn(ambig, 'x') AS via_func, ambig.x AS via_dot, src.ambig.x AS via_source FROM src;
+SELECT CAST('{"x":1}' AS JSON) AS ambig, getSubcolumn(CAST('{"x":1}' AS JSON), 'x') AS via_func, CAST('{"x":1}' AS JSON).x AS via_dot, src.ambig.x AS via_source FROM src AS src;
+
+# title: ClickHouse reads a field of a tuple alias even when the source has a dotted field name
+# dialect: clickhouse
+# execute: false
+# schema: {"t": {"s": "Tuple(n Tuple(x Int64), `n.x` Int64)"}}
+SELECT t.s.n AS v, v.x AS result FROM t;
+SELECT t.s.n AS v, (t.s.n).x AS result FROM t AS t;
+
+# title: ClickHouse reads a nested JSON subcolumn from a computed alias as one path
+# dialect: clickhouse
+# execute: false
+SELECT '{"a":{"b":{"c":{"X":1}}}}'::JSON AS obj, obj.a.b.c."X";
+SELECT CAST('{"a":{"b":{"c":{"X":1}}}}' AS JSON) AS obj, getSubcolumn(CAST('{"a":{"b":{"c":{"X":1}}}}' AS JSON), 'a.b.c.X') AS "X";
+
+# title: ClickHouse expands nested fields of a projection alias in a filter
+# dialect: clickhouse
+# execute: false
+# schema: {"src": {"payload": "JSON"}}
+SELECT src.payload AS obj FROM src WHERE obj.nested."Field Name" = 1;
+SELECT src.payload AS obj FROM src AS src WHERE src.payload.nested."Field Name" = 1;
+
+# title: ClickHouse preserves a correlated table qualifier that matches a projection alias
+# dialect: clickhouse
+# execute: false
+# schema: {"src": {"x": "INT"}}
+SELECT (SELECT 1 AS src WHERE src.x = 2) AS correlated FROM src;
+SELECT (SELECT 1 AS src WHERE src.x = 2) AS correlated FROM src AS src;
+
+# title: ClickHouse resolves the same dotted name independently in a scalar subquery
+# dialect: clickhouse
+# execute: false
+# schema: {"src": {"obj": "JSON"}}
+SELECT '{"x":1}'::JSON AS obj, obj.x AS outer_x, (SELECT obj.x FROM src) AS inner_x;
+SELECT CAST('{"x":1}' AS JSON) AS obj, CAST('{"x":1}' AS JSON).x AS outer_x, (SELECT src.obj.x AS x FROM src AS src) AS inner_x;
+
 # title: noop - reference comes before alias
 # execute: false
 # validate_qualify_columns: false
 SELECT i + 1 AS j, x.a + 1 AS i FROM x;
 SELECT i + 1 AS j, x.a + 1 AS i FROM x AS x;
+
+# title: ClickHouse expands a later projection alias with a qualified source
+# dialect: clickhouse
+# execute: false
+SELECT src * 2 AS derived, abs(t.col) AS src FROM t;
+SELECT abs(t.col) * 2 AS derived, abs(t.col) AS src FROM t AS t;
+
+# title: ClickHouse follows alias chains while preserving qualified and self references
+# dialect: clickhouse
+# execute: false
+# schema: {"t": {"x": "INT"}}
+SELECT b * 2 AS c, x + 3 AS b, x + 1 AS x, t.x AS original FROM t;
+SELECT (t.x + 1 + 3) * 2 AS c, t.x + 1 + 3 AS b, t.x + 1 AS x, t.x AS original FROM t AS t;
+
+# title: ClickHouse keeps output names and GROUP BY ordinals when expanding forward references
+# dialect: clickhouse
+# execute: false
+SELECT b, b AS a, 7 AS b GROUP BY a;
+SELECT 7 AS b, 7 AS a, 7 AS b GROUP BY 2;
+
+# title: ClickHouse preserves the output name of a parenthesized forward alias reference
+# dialect: clickhouse
+# execute: false
+# schema: {"t": {"col": "INT"}}
+SELECT (src), ((src)), t.col AS src FROM t;
+SELECT t.col AS src, t.col AS src, t.col AS src FROM t AS t;
 
 # title: subquery
 SELECT
@@ -967,6 +1526,31 @@ WITH RECURSIVE t AS (SELECT 1 AS c UNION ALL SELECT t.c + 1 AS c FROM t AS t WHE
 SELECT DISTINCT ON (new_col, b + 1, 1) t1.a AS new_col FROM x AS t1 ORDER BY new_col;
 SELECT DISTINCT ON (new_col, t1.b + 1, new_col) t1.a AS new_col FROM x AS t1 ORDER BY new_col;
 
+# title: ORDER BY matches original JSON keys
+# dialect: duckdb
+# execute: false
+# schema: {"t": {"k": "INT", "j": "JSON"}}
+SELECT k, ANY_VALUE(j.Foo) AS v FROM t GROUP BY k ORDER BY ANY_VALUE(j.Foo), ANY_VALUE(j.foo);
+SELECT t.k AS k, ANY_VALUE(t.j.foo) AS v FROM t AS t GROUP BY t.k ORDER BY v, ANY_VALUE(t.j.foo);
+
+# title: ORDER BY preserves BigQuery JSON key case
+# dialect: bigquery
+# execute: false
+# schema: {"t": {"k": "INT", "j": "JSON"}}
+SELECT k, ANY_VALUE(j.Foo) AS v FROM t GROUP BY k ORDER BY ANY_VALUE(j.Foo), ANY_VALUE(j.foo);
+SELECT t.k AS k, ANY_VALUE(t.j.`Foo`) AS v FROM t AS t GROUP BY k ORDER BY v, ANY_VALUE(t.j.`foo`);
+
+# title: DISTINCT ON distinguishes swapped JSON keys
+# dialect: duckdb
+# execute: false
+# schema: {"t": {"k": "INT", "j": "JSON"}}
+SELECT DISTINCT ON (ANY_VALUE(j.Foo || j.foo), ANY_VALUE(j.foo || j.Foo)) k, ANY_VALUE(j.Foo || j.foo) AS v FROM t GROUP BY k;
+SELECT DISTINCT ON (v, ANY_VALUE(t.j.foo || t.j.foo)) t.k AS k, ANY_VALUE(t.j.foo || t.j.foo) AS v FROM t AS t GROUP BY t.k;
+
+# title: ORDER BY aggregate argument shares the projection alias
+SELECT a, SUM(b) AS b FROM x GROUP BY a ORDER BY SUM(b);
+SELECT x.a AS a, SUM(x.b) AS b FROM x AS x GROUP BY x.a ORDER BY b;
+
 # title: qualify columns for Aggregate Functions and DISTINCT
 SELECT COALESCE(COUNT(DISTINCT a)) AS a FROM x;
 SELECT COALESCE(COUNT(DISTINCT x.a)) AS a FROM x AS x;
@@ -974,6 +1558,7 @@ SELECT COALESCE(COUNT(DISTINCT x.a)) AS a FROM x AS x;
 # title: Oracle does not support lateral alias expansion
 # dialect: oracle
 # execute: false
+# schema: {"c": {"a": "INT", "b": "INT"}}
 SELECT a AS b, b AS a FROM c;
 SELECT C.A AS B, C.B AS A FROM C C;
 
@@ -1006,18 +1591,61 @@ SELECT * FROM ((SELECT * FROM tbl));
 SELECT * FROM ((SELECT * FROM tbl AS tbl) AS _0);
 
 # execute: false
+# schema: {"t1": {"c": "INT"}}
 SELECT * FROM ((SELECT c FROM t1) CROSS JOIN t2);
 SELECT * FROM ((SELECT t1.c AS c FROM t1 AS t1) AS _0 CROSS JOIN t2 AS t2);
 
 # execute: false
 SELECT * FROM ((SELECT * FROM x) INNER JOIN y ON a = c);
-SELECT y.b AS b, y.c AS c, _0.a AS a, _0.b AS b FROM ((SELECT x.a AS a, x.b AS b FROM x AS x) AS _0 INNER JOIN y AS y ON _0.a = y.c);
+SELECT _0.a AS a, _0.b AS b, y.b AS b, y.c AS c FROM ((SELECT x.a AS a, x.b AS b FROM x AS x) AS _0 INNER JOIN y AS y ON _0.a = y.c);
+
+SELECT * FROM (SELECT a FROM x) AS s CROSS JOIN w;
+SELECT s.a AS a, w.d AS d, w.e AS e FROM (SELECT x.a AS a FROM x AS x) AS s CROSS JOIN w AS w;
+
+SELECT * FROM UNNEST(ARRAY(1, 2)) AS u(v) CROSS JOIN x;
+SELECT u.v AS v, x.a AS a, x.b AS b FROM UNNEST(ARRAY(1, 2)) AS u(v) CROSS JOIN x AS x;
+
+SELECT * FROM ((SELECT a FROM x) CROSS JOIN y) AS j;
+SELECT j.a AS a, j.b AS b, j.c AS c FROM (SELECT _0.a AS a, y.b AS b, y.c AS c FROM (SELECT x.a AS a FROM x AS x) AS _0 CROSS JOIN y AS y) AS j;
+
+SELECT * FROM ((x CROSS JOIN w) CROSS JOIN (SELECT c FROM y) AS s) AS j;
+SELECT j.a AS a, j.b AS b, j.d AS d, j.e AS e, j.c AS c FROM (SELECT x.a AS a, x.b AS b, w.d AS d, w.e AS e, s.c AS c FROM x AS x CROSS JOIN w AS w CROSS JOIN (SELECT y.c AS c FROM y AS y) AS s) AS j;
+
+SELECT * FROM ((x CROSS JOIN w) AS i CROSS JOIN (SELECT c FROM y) AS s) AS j;
+SELECT j.a AS a, j.b AS b, j.d AS d, j.e AS e, j.c AS c FROM (SELECT i.a AS a, i.b AS b, i.d AS d, i.e AS e, s.c AS c FROM (SELECT x.a AS a, x.b AS b, w.d AS d, w.e AS e FROM x AS x CROSS JOIN w AS w) AS i CROSS JOIN (SELECT y.c AS c FROM y AS y) AS s) AS j;
+
+SELECT * FROM ((SELECT a FROM x) CROSS JOIN (w CROSS JOIN (SELECT c FROM y) AS s) AS k) AS j;
+SELECT j.a AS a, j.d AS d, j.e AS e, j.c AS c FROM (SELECT _0.a AS a, k.d AS d, k.e AS e, k.c AS c FROM (SELECT x.a AS a FROM x AS x) AS _0 CROSS JOIN (SELECT w.d AS d, w.e AS e, s.c AS c FROM w AS w CROSS JOIN (SELECT y.c AS c FROM y AS y) AS s) AS k) AS j;
 
 SELECT x.a, y.b, z.c FROM x LEFT JOIN (y INNER JOIN z ON y.c = z.c) ON x.b = y.b;
 SELECT x.a AS a, y.b AS b, z.c AS c FROM x AS x LEFT JOIN (y AS y INNER JOIN z AS z ON y.c = z.c) ON x.b = y.b;
 
 SELECT * FROM ((SELECT * FROM x) INNER JOIN (SELECT * FROM y) ON a = c);
 SELECT _0.a AS a, _0.b AS b, _1.b AS b, _1.c AS c FROM ((SELECT x.a AS a, x.b AS b FROM x AS x) AS _0 INNER JOIN (SELECT y.b AS b, y.c AS c FROM y AS y) AS _1 ON _0.a = _1.c);
+
+# title: outer star over derived table with duplicate output names is left unexpanded
+SELECT * FROM (SELECT * FROM x CROSS JOIN y) AS s;
+SELECT * FROM (SELECT x.a AS a, x.b AS b, y.b AS b, y.c AS c FROM x AS x CROSS JOIN y AS y) AS s;
+
+# title: qualified outer star over derived table with duplicate output names is left unexpanded
+SELECT s.* FROM (SELECT * FROM x CROSS JOIN y) AS s;
+SELECT s.* FROM (SELECT x.a AS a, x.b AS b, y.b AS b, y.c AS c FROM x AS x CROSS JOIN y AS y) AS s;
+
+# title: outer star over derived table with distinct output names is expanded normally
+SELECT * FROM (SELECT a, c FROM x CROSS JOIN y) AS s;
+SELECT s.a AS a, s.c AS c FROM (SELECT x.a AS a, y.c AS c FROM x AS x CROSS JOIN y AS y) AS s;
+
+# title: nested outer stars over duplicate output names are left unexpanded at each level
+SELECT * FROM (SELECT * FROM (SELECT * FROM x CROSS JOIN y) AS s) AS t;
+SELECT * FROM (SELECT * FROM (SELECT x.a AS a, x.b AS b, y.b AS b, y.c AS c FROM x AS x CROSS JOIN y AS y) AS s) AS t;
+
+# title: user-authored duplicate aliases in a derived table are preserved, not clobbered
+SELECT * FROM (SELECT a AS k, a AS k FROM x) AS s;
+SELECT * FROM (SELECT x.a AS k, x.a AS k FROM x AS x) AS s;
+
+# title: mixed star and explicit projection in a derived table with duplicate output names is preserved
+SELECT * FROM (SELECT *, a AS extra FROM x CROSS JOIN y) AS s;
+SELECT * FROM (SELECT x.a AS a, x.b AS b, y.b AS b, y.c AS c, x.a AS extra FROM x AS x CROSS JOIN y AS y) AS s;
 
 SELECT b FROM ((SELECT a FROM x) INNER JOIN y ON a = b);
 SELECT y.b AS b FROM ((SELECT x.a AS a FROM x AS x) AS _0 INNER JOIN y AS y ON _0.a = y.b);
@@ -1061,17 +1689,273 @@ SELECT X.A AS FOO FROM X AS X WHERE X.A = 1;
 --------------------------------------
 
 # title: SEMI JOIN table is excluded from the scope
+# dialect: duckdb
 SELECT * FROM x SEMI JOIN y USING (b);
 SELECT x.a AS a, x.b AS b FROM x AS x SEMI JOIN y AS y ON x.b = y.b;
 
 # title: ANTI JOIN table is excluded from the scope
+# dialect: duckdb
 SELECT * FROM x ANTI JOIN y USING (b);
 SELECT x.a AS a, x.b AS b FROM x AS x ANTI JOIN y AS y ON x.b = y.b;
 
+# title: SEMI JOIN alias shadows a struct column only in its own ON clause
+# dialect: duckdb
+SELECT s.k FROM (VALUES (1, 10, {'k': 10}), (2, 20, {'k': 99})) AS t(id, k, s) SEMI JOIN (VALUES (20)) AS s(k) ON t.k = s.k WHERE s.k > 0;
+SELECT t.s.k AS k FROM (VALUES (1, 10, {'k': 10}), (2, 20, {'k': 99})) AS t(id, k, s) SEMI JOIN (VALUES (20)) AS s(k) ON t.k = s.k WHERE t.s.k > 0;
+
+# title: ANTI JOIN alias does not shadow a struct column in a later join
+# dialect: duckdb
+SELECT s.k FROM (VALUES (1, 10, {'k': 10}), (2, 20, {'k': 99})) AS t(id, k, s) ANTI JOIN (VALUES (20)) AS s(k) ON t.k = s.k JOIN (VALUES (10)) AS u(k) ON s.k = u.k;
+SELECT t.s.k AS k FROM (VALUES (1, 10, {'k': 10}), (2, 20, {'k': 99})) AS t(id, k, s) ANTI JOIN (VALUES (20)) AS s(k) ON t.k = s.k JOIN (VALUES (10)) AS u(k) ON t.s.k = u.k;
+
+# title: SEMI JOIN alias does not shadow a struct column in an earlier join
+# dialect: duckdb
+SELECT s.k FROM (VALUES (1, 10, {'k': 10}), (2, 20, {'k': 99})) AS t(id, k, s) JOIN (VALUES (99)) AS u(k) ON s.k = u.k SEMI JOIN (VALUES (20)) AS s(k) ON t.k = s.k;
+SELECT t.s.k AS k FROM (VALUES (1, 10, {'k': 10}), (2, 20, {'k': 99})) AS t(id, k, s) JOIN (VALUES (99)) AS u(k) ON t.s.k = u.k SEMI JOIN (VALUES (20)) AS s(k) ON t.k = s.k;
+
+# title: SEMI JOIN struct field matches another source alias
+# dialect: duckdb
+SELECT t.k FROM (VALUES (20, {'k': 99})) AS t(k, s) SEMI JOIN (VALUES ({'k': 20})) AS s(payload) ON t.k = s.payload.k CROSS JOIN (VALUES (1)) AS payload(v);
+SELECT t.k AS k FROM (VALUES (20, {'k': 99})) AS t(k, s) SEMI JOIN (VALUES ({'k': 20})) AS s(payload) ON t.k = s.payload.k CROSS JOIN (VALUES (1)) AS payload(v);
+
+# title: Consecutive SEMI and ANTI JOIN aliases are visible only in their own ON clauses
+# dialect: duckdb
+SELECT s.k, u.k FROM (VALUES (20, {'k': 99}, {'k': 88})) AS t(k, s, u) SEMI JOIN (VALUES (20)) AS s(k) ON t.k = s.k AND s.k = 20 ANTI JOIN (VALUES (20)) AS u(k) ON t.k = u.k AND s.k = 20;
+SELECT t.s.k AS k, t.u.k AS k FROM (VALUES (20, {'k': 99}, {'k': 88})) AS t(k, s, u) SEMI JOIN (VALUES (20)) AS s(k) ON t.k = s.k AND s.k = 20 ANTI JOIN (VALUES (20)) AS u(k) ON t.k = u.k AND t.s.k = 20;
+
+# title: SEMI JOIN alias without a matching column preserves struct fallback
+# dialect: duckdb
+SELECT t.id FROM (VALUES (1, 10, {'k': 10}), (2, 20, {'k': 99})) AS t(id, k, s) SEMI JOIN (VALUES (1)) AS s(v) ON t.k = s.k;
+SELECT t.id AS id FROM (VALUES (1, 10, {'k': 10}), (2, 20, {'k': 99})) AS t(id, k, s) SEMI JOIN (VALUES (1)) AS s(v) ON t.k = t.s.k;
+
+# title: ANTI JOIN alias without a matching column preserves nested struct fallback
+# dialect: duckdb
+SELECT t.id FROM (VALUES (1, 10, {'payload': {'k': 10}}), (2, 20, {'payload': {'k': 99}})) AS t(id, k, s) ANTI JOIN (VALUES (1)) AS s(v) ON t.k = s.payload.k;
+SELECT t.id AS id FROM (VALUES (1, 10, {'payload': {'k': 10}}), (2, 20, {'payload': {'k': 99}})) AS t(id, k, s) ANTI JOIN (VALUES (1)) AS s(v) ON t.k = t.s.payload.k;
+
+# title: bare USING column after SEMI JOIN resolves to the left table
+# dialect: duckdb
+SELECT b FROM x SEMI JOIN y USING (b);
+SELECT x.b AS b FROM x AS x SEMI JOIN y AS y ON x.b = y.b;
+
+# title: bare USING column in WHERE after ANTI JOIN resolves to the left table
+# dialect: duckdb
+SELECT a FROM x ANTI JOIN y USING (b) WHERE b > 0;
+SELECT x.a AS a FROM x AS x ANTI JOIN y AS y ON x.b = y.b WHERE x.b > 0;
+
+# title: SEMI join USING columns come first
+# dialect: spark
+# execute: false
+SELECT * FROM x LEFT SEMI JOIN y USING (b);
+SELECT x.b AS b, x.a AS a FROM x AS x LEFT SEMI JOIN y AS y ON x.b = y.b;
+
+# title: SEMI join USING columns precede those of earlier joins
+# dialect: spark
+# execute: false
+SELECT * FROM x JOIN y USING (b) LEFT SEMI JOIN z USING (c);
+SELECT y.c AS c, COALESCE(x.b, y.b) AS b, x.a AS a FROM x AS x JOIN y AS y ON x.b = y.b LEFT SEMI JOIN z AS z ON y.c = z.c;
+
 # title: SEMI + normal joins reinclude the table on scope
+# dialect: duckdb
 SELECT * FROM x SEMI JOIN y USING (b) JOIN y USING (b);
 SELECT x.a AS a, COALESCE(x.b, y_2.b) AS b, y_2.c AS c FROM x AS x SEMI JOIN y AS y ON x.b = y.b JOIN y AS y_2 ON x.b = y_2.b;
 
 # title: ANTI + normal joins reinclude the table on scope
+# dialect: duckdb
 SELECT * FROM x ANTI JOIN y USING (b) JOIN y USING (b);
 SELECT x.a AS a, COALESCE(x.b, y_2.b) AS b, y_2.c AS c FROM x AS x ANTI JOIN y AS y ON x.b = y.b JOIN y AS y_2 ON x.b = y_2.b;
+
+# title: unqualified column in ANTI JOIN's ON clause resolves to that join's own table, not a later join sharing the same column name
+SELECT w.d FROM w ANTI JOIN y ON b > 0 JOIN z ON TRUE;
+SELECT w.d AS d FROM w AS w ANTI JOIN y AS y ON y.b > 0 JOIN z AS z ON TRUE;
+
+# title: unqualified column in SEMI JOIN's ON clause resolves to that join's own table, not a later join sharing the same column name
+SELECT w.d FROM w SEMI JOIN y ON b > 0 JOIN z ON TRUE;
+SELECT w.d AS d FROM w AS w SEMI JOIN y AS y ON y.b > 0 JOIN z AS z ON TRUE;
+
+# title: self-join -- ANTI JOIN's own alias wins over a later normal join of the same table
+SELECT w.d FROM w ANTI JOIN x AS x1 ON a > 0 JOIN x AS x2 ON TRUE;
+SELECT w.d AS d FROM w AS w ANTI JOIN x AS x1 ON x1.a > 0 JOIN x AS x2 ON TRUE;
+
+# title: derived table (subquery) as the ANTI JOIN's own source -- unqualified column resolves into the derived table, not a later derived source sharing the same column name
+SELECT w.d FROM w ANTI JOIN (SELECT a FROM x) AS m ON a > 0 JOIN (SELECT a FROM x) AS n ON TRUE;
+SELECT w.d AS d FROM w AS w ANTI JOIN (SELECT x.a AS a FROM x AS x) AS m ON m.a > 0 JOIN (SELECT x.a AS a FROM x AS x) AS n ON TRUE;
+
+# title: unqualified column in a normal JOIN's ON clause that comes after a SEMI JOIN still sees that later join's own table, not the earlier SEMI JOIN's now out-of-scope table
+SELECT x.a FROM x SEMI JOIN y ON x.b = y.b JOIN z ON c > 0;
+SELECT x.a AS a FROM x AS x SEMI JOIN y AS y ON x.b = y.b JOIN z AS z ON z.c > 0;
+
+# title: chained UNPIVOT, source is a CTE
+# dialect: duckdb
+WITH t AS (SELECT 1 AS id, 100 AS jan, 200 AS feb, 7 AS north, 8 AS south) SELECT * FROM t UNPIVOT(revenue FOR month IN (jan, feb)) UNPIVOT(headcount FOR region IN (north, south));
+WITH t AS (SELECT 1 AS id, 100 AS jan, 200 AS feb, 7 AS north, 8 AS south) SELECT t.id AS id, t.month AS month, t.revenue AS revenue, t.region AS region, t.headcount AS headcount FROM t AS t UNPIVOT(revenue FOR month IN (jan, feb)) UNPIVOT(headcount FOR region IN (north, south)) AS t;
+
+# title: chained UNPIVOT, source columns come from the schema
+# dialect: duckdb
+SELECT * FROM unpivotable UNPIVOT(revenue FOR month IN (jan, feb)) UNPIVOT(headcount FOR region IN (north, south));
+SELECT unpivotable.id AS id, unpivotable.month AS month, unpivotable.revenue AS revenue, unpivotable.region AS region, unpivotable.headcount AS headcount FROM unpivotable AS unpivotable UNPIVOT(revenue FOR month IN (jan, feb)) UNPIVOT(headcount FOR region IN (north, south)) AS unpivotable;
+
+# title: chained UNPIVOT, explicit columns under the chain's alias
+# dialect: duckdb
+WITH t AS (SELECT 1 AS id, 100 AS jan, 200 AS feb, 7 AS north, 8 AS south) SELECT u.month, u.headcount FROM t UNPIVOT(revenue FOR month IN (jan, feb)) UNPIVOT(headcount FOR region IN (north, south)) AS u;
+WITH t AS (SELECT 1 AS id, 100 AS jan, 200 AS feb, 7 AS north, 8 AS south) SELECT u.month AS month, u.headcount AS headcount FROM t AS t UNPIVOT(revenue FOR month IN (jan, feb)) UNPIVOT(headcount FOR region IN (north, south)) AS u;
+
+# title: chained PIVOT, the second groups by what the first produced
+# dialect: duckdb
+SELECT * FROM pivotable PIVOT(SUM(val) FOR cat IN ('a' AS a, 'b' AS b)) PIVOT(SUM(amt) FOR kind IN ('x' AS x, 'y' AS y));
+SELECT _0.id AS id, _0.a AS a, _0.b AS b, _0.x AS x, _0.y AS y FROM pivotable AS pivotable PIVOT(SUM(val) FOR cat IN ('a' AS a, 'b' AS b)) PIVOT(SUM(amt) FOR kind IN ('x' AS x, 'y' AS y)) AS _0;
+
+# title: PIVOT then UNPIVOT of the columns it produced
+# dialect: duckdb
+SELECT * FROM pivotable PIVOT(SUM(val) FOR cat IN ('a' AS a, 'b' AS b)) UNPIVOT(v FOR c IN (a, b));
+SELECT pivotable.id AS id, pivotable.kind AS kind, pivotable.amt AS amt, pivotable.c AS c, pivotable.v AS v FROM pivotable AS pivotable PIVOT(SUM(val) FOR cat IN ('a' AS a, 'b' AS b)) UNPIVOT(v FOR c IN (a, b)) AS pivotable;
+
+# title: a source joined next to a pivoted one is not expanded through its operators
+# dialect: duckdb
+SELECT * FROM x JOIN unpivotable UNPIVOT(revenue FOR month IN (jan, feb)) AS u ON x.a = u.id;
+SELECT x.a AS a, x.b AS b, u.id AS id, u.north AS north, u.south AS south, u.month AS month, u.revenue AS revenue FROM x AS x JOIN unpivotable AS unpivotable UNPIVOT(revenue FOR month IN (jan, feb)) AS u ON x.a = u.id;
+
+# title: chained UNPIVOT keeps quoted identifiers case-sensitive, unlike the names it produces
+# execute: false
+# dialect: snowflake
+WITH t AS (SELECT 1 AS "Id", 2 AS "Jan", 3 AS "Feb", 4 AS "Nor", 5 AS "Sou") SELECT * FROM t UNPIVOT(v1 FOR n1 IN ("Jan", "Feb")) UNPIVOT(v2 FOR n2 IN ("Nor", "Sou"));
+WITH T AS (SELECT 1 AS "Id", 2 AS "Jan", 3 AS "Feb", 4 AS "Nor", 5 AS "Sou") SELECT T."Id" AS "Id", T.N1 AS N1, T.V1 AS V1, T.N2 AS N2, T.V2 AS V2 FROM T AS T UNPIVOT(V1 FOR N1 IN ("Jan", "Feb")) UNPIVOT(V2 FOR N2 IN ("Nor", "Sou")) AS T;
+
+# title: qualified star over the pivot alias of a pivoted table
+# dialect: duckdb
+SELECT u.* FROM unpivotable UNPIVOT(revenue FOR month IN (jan, feb)) AS u;
+SELECT u.id AS id, u.north AS north, u.south AS south, u.month AS month, u.revenue AS revenue FROM unpivotable AS unpivotable UNPIVOT(revenue FOR month IN (jan, feb)) AS u;
+
+# title: qualified star over the pivot alias, next to a joined plain source
+# dialect: duckdb
+SELECT x.b, u.* FROM x JOIN unpivotable UNPIVOT(revenue FOR month IN (jan, feb)) AS u ON x.a = u.id;
+SELECT x.b AS b, u.id AS id, u.north AS north, u.south AS south, u.month AS month, u.revenue AS revenue FROM x AS x JOIN unpivotable AS unpivotable UNPIVOT(revenue FOR month IN (jan, feb)) AS u ON x.a = u.id;
+
+# title: qualified star over the pivot alias of a pivoted CTE
+# dialect: duckdb
+WITH c AS (SELECT id, jan, feb FROM unpivotable) SELECT piv.* FROM c UNPIVOT(revenue FOR month IN (jan, feb)) AS piv;
+WITH c AS (SELECT unpivotable.id AS id, unpivotable.jan AS jan, unpivotable.feb AS feb FROM unpivotable AS unpivotable) SELECT piv.id AS id, piv.month AS month, piv.revenue AS revenue FROM c AS c UNPIVOT(revenue FOR month IN (jan, feb)) AS piv;
+
+# title: qualified star over the pivot alias of an aliased pivoted CTE
+# dialect: duckdb
+WITH c AS (SELECT id, jan, feb FROM unpivotable) SELECT piv.* FROM c AS m UNPIVOT(revenue FOR month IN (jan, feb)) AS piv;
+WITH c AS (SELECT unpivotable.id AS id, unpivotable.jan AS jan, unpivotable.feb AS feb FROM unpivotable AS unpivotable) SELECT piv.id AS id, piv.month AS month, piv.revenue AS revenue FROM c AS m UNPIVOT(revenue FOR month IN (jan, feb)) AS piv;
+
+# title: UNPIVOT over an aliased CTE that also has an UNPIVOT alias
+# execute: false
+# dialect: snowflake
+WITH base AS (SELECT id, jan, feb FROM unpivotable) SELECT p.amount FROM base AS m UNPIVOT(amount FOR metric IN (jan, feb)) AS p;
+WITH BASE AS (SELECT UNPIVOTABLE.ID AS ID, UNPIVOTABLE.JAN AS JAN, UNPIVOTABLE.FEB AS FEB FROM UNPIVOTABLE AS UNPIVOTABLE) SELECT P.AMOUNT AS AMOUNT FROM BASE AS M UNPIVOT(AMOUNT FOR METRIC IN (JAN, FEB)) AS P;
+
+# title: qualified star over the pivot alias of a pivoted subquery
+# dialect: duckdb
+SELECT piv.* FROM (SELECT id, jan, feb FROM unpivotable) UNPIVOT(revenue FOR month IN (jan, feb)) AS piv;
+SELECT piv.id AS id, piv.month AS month, piv.revenue AS revenue FROM (SELECT unpivotable.id AS id, unpivotable.jan AS jan, unpivotable.feb AS feb FROM unpivotable AS unpivotable) AS _0 UNPIVOT(revenue FOR month IN (jan, feb)) AS piv;
+
+# title: qualified star over the alias of a chain of operators
+# dialect: duckdb
+SELECT u.* FROM unpivotable UNPIVOT(revenue FOR month IN (jan, feb)) UNPIVOT(headcount FOR region IN (north, south)) AS u;
+SELECT u.id AS id, u.month AS month, u.revenue AS revenue, u.region AS region, u.headcount AS headcount FROM unpivotable AS unpivotable UNPIVOT(revenue FOR month IN (jan, feb)) UNPIVOT(headcount FOR region IN (north, south)) AS u;
+
+# title: resolve Snowflake positional references inside composed expressions
+# execute: false
+# dialect: snowflake
+WITH t AS (SELECT PARSE_JSON('{"id": 1}') AS data, 'file' AS filepath) SELECT t.$1:"id"::INT AS id, t.$2 AS filename FROM t;
+WITH T AS (SELECT PARSE_JSON('{"id": 1}') AS DATA, 'file' AS FILEPATH) SELECT CAST(GET_PATH(T.DATA, 'id') AS INT) AS ID, T.FILEPATH AS FILENAME FROM T AS T;
+
+# title: resolve Snowflake positional reference to a quoted column
+# execute: false
+# dialect: snowflake
+WITH t AS (SELECT 1 AS "lower") SELECT t.$1 FROM t;
+WITH T AS (SELECT 1 AS "lower") SELECT T."lower" AS "lower" FROM T AS T;
+
+# title: preserve explicit quotes when resolving Snowflake positional references
+# execute: false
+# dialect: snowflake
+WITH t AS (SELECT 1 AS "SELECT") SELECT t.$1 FROM t;
+WITH T AS (SELECT 1 AS "SELECT") SELECT T."SELECT" AS "SELECT" FROM T AS T;
+
+# title: preserve ambiguous Snowflake positional reference and resolve unique one
+# execute: false
+# dialect: snowflake
+WITH t AS (SELECT 1 AS x, 2 AS x, 3 AS y) SELECT t.$2, t.$3 FROM t;
+WITH T AS (SELECT 1 AS X, 2 AS X, 3 AS Y) SELECT T.$2 AS _COL_0, T.Y AS Y FROM T AS T;
+
+# title: resolve Snowflake positional reference with CTE column aliases
+# execute: false
+# dialect: snowflake
+WITH t("lower") AS (SELECT 1) SELECT t.$1 FROM t;
+WITH T AS (SELECT 1 AS "lower") SELECT T."lower" AS "lower" FROM T AS T;
+
+# title: preserve Snowflake positional reference through UNPIVOT
+# execute: false
+# dialect: snowflake
+WITH t AS (SELECT 1 AS "SELECT", 2 AS a, 3 AS b) SELECT t.$1 FROM t UNPIVOT(v FOR k IN (a, b));
+WITH T AS (SELECT 1 AS "SELECT", 2 AS A, 3 AS B) SELECT T.$1 AS _COL_0 FROM T AS T UNPIVOT(V FOR K IN (A, B)) AS T;
+
+# title: preserve Snowflake positional reference through aliased PIVOT
+# execute: false
+# dialect: snowflake
+WITH t AS (SELECT 1 AS id, 2 AS v, 'a' AS k) SELECT p.$2 FROM t PIVOT(SUM(v) FOR k IN ('a' AS "SELECT")) AS p;
+WITH T AS (SELECT 1 AS ID, 2 AS V, 'a' AS K) SELECT P.$2 AS _COL_0 FROM T AS T PIVOT(SUM(T.V) FOR T.K IN ('a' AS "SELECT")) AS P;
+
+# title: retarget Snowflake positional reference to generated PIVOT alias
+# execute: false
+# dialect: snowflake
+WITH t AS (SELECT 1 AS id, 2 AS v, 'a' AS k) SELECT t.$2 FROM t PIVOT(SUM(v) FOR k IN ('a' AS a));
+WITH T AS (SELECT 1 AS ID, 2 AS V, 'a' AS K) SELECT _0.$2 AS _COL_0 FROM T AS T PIVOT(SUM(T.V) FOR T.K IN ('a' AS A)) AS _0;
+
+# title: retarget Snowflake positional reference to final chained operator
+# execute: false
+# dialect: snowflake
+WITH t AS (SELECT 1 AS id, 2 AS v, 'a' AS k) SELECT t.$1 FROM t PIVOT(SUM(v) FOR k IN ('a' AS a)) UNPIVOT(v2 FOR k2 IN (a));
+WITH T AS (SELECT 1 AS ID, 2 AS V, 'a' AS K) SELECT T.$1 AS _COL_0 FROM T AS T PIVOT(SUM(T.V) FOR T.K IN ('a' AS A)) UNPIVOT(V2 FOR K2 IN (A)) AS T;
+
+# title: resolve Snowflake positional reference beside unrelated PIVOT
+# execute: false
+# dialect: snowflake
+WITH t AS (SELECT 1 AS x), s AS (SELECT 1 AS id, 2 AS v, 'a' AS k) SELECT t.$1, p.$2 FROM t CROSS JOIN s PIVOT(SUM(v) FOR k IN ('a' AS a)) AS p;
+WITH T AS (SELECT 1 AS X), S AS (SELECT 1 AS ID, 2 AS V, 'a' AS K) SELECT T.X AS X, P.$2 AS _COL_1 FROM T AS T CROSS JOIN S AS S PIVOT(SUM(S.V) FOR S.K IN ('a' AS A)) AS P;
+
+# title: resolve Snowflake positional reference with table alias column list
+# execute: false
+# dialect: snowflake
+SELECT x.$1, x.$2 FROM x AS x(alias_name);
+SELECT X.ALIAS_NAME AS ALIAS_NAME, X.B AS B FROM X AS X(ALIAS_NAME);
+
+# title: preserve Snowflake positional reference from unknown source
+# execute: false
+# dialect: snowflake
+SELECT t.$1 FROM source AS t;
+SELECT T.$1 AS _COL_0 FROM SOURCE AS T;
+
+# title: preserve Snowflake positional reference from star source
+# execute: false
+# dialect: snowflake
+WITH t AS (SELECT * FROM source) SELECT t.$1 FROM t;
+WITH T AS (SELECT * FROM SOURCE AS SOURCE) SELECT T.$1 AS _COL_0 FROM T AS T;
+
+# title: preserve Snowflake positional reference beyond partial table alias list
+# execute: false
+# dialect: snowflake
+SELECT x.$2 FROM unknown AS x(alias_name);
+SELECT X.$2 AS _COL_0 FROM UNKNOWN AS X(ALIAS_NAME);
+
+
+# title: MySQL lists multiple USING columns first in the left table's order
+# dialect: mysql
+# execute: false
+SELECT * FROM y JOIN z USING (c, b);
+SELECT COALESCE(y.b, z.b) AS b, COALESCE(y.c, z.c) AS c FROM y AS y JOIN z AS z ON y.c = z.c AND y.b = z.b;
+
+# title: BigQuery unpivot row alias takes precedence over a same-named input column
+# dialect: bigquery
+# execute: false
+SELECT unp FROM (SELECT 7 AS unp, 1 AS a, 2 AS b) UNPIVOT(v FOR k IN (a, b)) AS unp;
+SELECT unp AS unp FROM (SELECT 7 AS unp, 1 AS a, 2 AS b) AS _0 UNPIVOT(v FOR k IN (_0.a, _0.b)) AS unp;
+
+# title: BigQuery pivot row alias resolves without a source schema
+# dialect: bigquery
+# execute: false
+SELECT ARRAY_AGG(piv) AS arr FROM unknown_table AS u PIVOT(SUM(u.v) FOR u.k IN (82 AS a)) AS piv;
+SELECT ARRAY_AGG(piv) AS arr FROM unknown_table AS u PIVOT(SUM(u.v) FOR u.k IN (82 AS a)) AS piv;

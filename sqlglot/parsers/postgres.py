@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import typing as t
 
 from sqlglot import exp, parser
@@ -11,22 +12,45 @@ from sqlglot.dialects.dialect import (
     build_timestamp_trunc,
 )
 from sqlglot.helper import is_int, seq_get
-from sqlglot.parser import binary_range_parser
+from sqlglot.parser import IsPredicatePrecedence, binary_range_parser
 from sqlglot.tokens import TokenType
 
 if t.TYPE_CHECKING:
     from sqlglot.dialects.dialect import Dialect
 
 
+SIMPLE_INTERVAL_RE = re.compile(r"\s*(?:[+-]?\s*[0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*[a-zA-Z]+\s*")
+
+
+MAKE_INTERVAL_KWARGS = {
+    "years": "year",
+    "months": "month",
+    "weeks": "week",
+    "days": "day",
+    "hours": "hour",
+    "mins": "minute",
+    "secs": "second",
+}
+
+
+def _build_make_interval(args: list) -> exp.MakeInterval:
+    return exp.MakeInterval(
+        **{
+            MAKE_INTERVAL_KWARGS.get(value.this.name.lower(), key)
+            if isinstance(value, exp.Kwarg)
+            else key: value
+            for key, value in zip(exp.MakeInterval.arg_types, args)
+        }
+    )
+
+
 def _build_generate_series(args: list) -> exp.ExplodingGenerateSeries:
-    # The goal is to convert step values like '1 day' or INTERVAL '1 day' into INTERVAL '1' day
-    # Note: postgres allows calls with just two arguments -- the "step" argument defaults to 1
+    # Normalize simple interval strings for transpilation, preserving other step expressions.
     step = seq_get(args, 2)
-    if step is not None:
-        if step.is_string:
-            args[2] = exp.to_interval(step.this)
-        elif isinstance(step, exp.Interval) and not step.args.get("unit"):
-            args[2] = exp.to_interval(step.this.this)
+    if step is not None and step.is_string and SIMPLE_INTERVAL_RE.fullmatch(step.this):
+        interval = exp.to_interval(step.this)
+        interval.set("fraction_in_string", "." in interval.this.name or None)
+        args[2] = interval
 
     return exp.ExplodingGenerateSeries.from_arg_list(args)
 
@@ -84,11 +108,25 @@ def _build_levenshtein_less_equal(args: list) -> exp.Levenshtein:
 
 
 class PostgresParser(parser.Parser):
+    SUPPORTS_TABLE_QUERY = True
+
+    IS_PREDICATE_PRECEDENCE = IsPredicatePrecedence.LOW
+
+    ALTER_DROP_REQUIRES_COLUMN = False
+    ALTER_TABLE_MIXED_ACTIONS = True
+    ALTER_COLUMN_TYPE_REQUIRES_KEYWORD = True
     SUPPORTS_OMITTED_INTERVAL_SPAN_UNIT = True
+
+    # The one-byte "char" type is distinct from CHAR, and it can only be referenced by
+    # quoting it: https://www.postgresql.org/docs/current/datatype-character.html
+    QUOTED_TYPES_TO_PRESERVE: t.ClassVar = {"char"}
 
     PROPERTY_PARSERS = {
         **{k: v for k, v in parser.Parser.PROPERTY_PARSERS.items() if k != "INPUT"},
         "SET": lambda self: self.expression(exp.SetConfigProperty(this=self._parse_set())),
+        "TABLESPACE": lambda self: self.expression(
+            exp.TableSpaceProperty(this=self._parse_id_var())
+        ),
     }
 
     PLACEHOLDER_PARSERS = {
@@ -99,15 +137,19 @@ class PostgresParser(parser.Parser):
 
     FUNCTIONS = {
         **parser.Parser.FUNCTIONS,
+        "ARRAY_AGG": lambda args: exp.ArrayAgg(this=seq_get(args, 0), null_on_empty=True),
         "ARRAY_PREPEND": lambda args: exp.ArrayPrepend(
             this=seq_get(args, 1), expression=seq_get(args, 0)
         ),
         "BIT_AND": exp.BitwiseAndAgg.from_arg_list,
         "BIT_OR": exp.BitwiseOrAgg.from_arg_list,
         "BIT_XOR": exp.BitwiseXorAgg.from_arg_list,
+        "BTRIM": exp.Trim.from_arg_list,
+        "CARDINALITY": exp.ArraySize.from_arg_list,
         "VERSION": exp.CurrentVersion.from_arg_list,
         "DATE_TRUNC": build_timestamp_trunc,
         "DIV": lambda args: exp.cast(binary_from_function(exp.IntDiv)(args), exp.DType.DECIMAL),
+        "EVERY": exp.LogicalAnd.from_arg_list,
         "GENERATE_SERIES": _build_generate_series,
         "GET_BIT": lambda args: exp.Getbit(
             this=seq_get(args, 0), expression=seq_get(args, 1), zero_is_msb=True
@@ -115,6 +157,8 @@ class PostgresParser(parser.Parser):
         "JSON_EXTRACT_PATH": build_json_extract_path(exp.JSONExtract),
         "JSON_EXTRACT_PATH_TEXT": build_json_extract_path(exp.JSONExtractScalar),
         "LENGTH": lambda args: exp.Length(this=seq_get(args, 0), encoding=seq_get(args, 1)),
+        "MAKE_DATE": exp.DateFromParts.from_arg_list,
+        "MAKE_INTERVAL": _build_make_interval,
         "MAKE_TIME": exp.TimeFromParts.from_arg_list,
         "MAKE_TIMESTAMP": exp.TimestampFromParts.from_arg_list,
         "NOW": exp.CurrentTimestamp.from_arg_list,
@@ -123,9 +167,15 @@ class PostgresParser(parser.Parser):
         "TO_DATE": build_formatted_time(exp.StrToDate),
         "TO_TIMESTAMP": _build_to_timestamp,
         "UNNEST": exp.Explode.from_arg_list,
-        "SHA256": lambda args: exp.SHA2(this=seq_get(args, 0), length=exp.Literal.number(256)),
-        "SHA384": lambda args: exp.SHA2(this=seq_get(args, 0), length=exp.Literal.number(384)),
-        "SHA512": lambda args: exp.SHA2(this=seq_get(args, 0), length=exp.Literal.number(512)),
+        "SHA256": lambda args: exp.SHA2Digest(
+            this=seq_get(args, 0), length=exp.Literal.number(256)
+        ),
+        "SHA384": lambda args: exp.SHA2Digest(
+            this=seq_get(args, 0), length=exp.Literal.number(384)
+        ),
+        "SHA512": lambda args: exp.SHA2Digest(
+            this=seq_get(args, 0), length=exp.Literal.number(512)
+        ),
         "LEVENSHTEIN_LESS_EQUAL": _build_levenshtein_less_equal,
         "JSON_OBJECT_AGG": lambda args: exp.JSONObjectAgg(expressions=args),
         "JSONB_OBJECT_AGG": exp.JSONBObjectAgg.from_arg_list,
@@ -153,11 +203,15 @@ class PostgresParser(parser.Parser):
 
     FUNCTION_PARSERS = {
         **parser.Parser.FUNCTION_PARSERS,
-        "DATE_PART": lambda self: self._parse_date_part(),
+        "DATE_PART": lambda self: self._parse_date_part(self._parse_assignment()),
         "JSON_AGG": lambda self: self.expression(
             exp.JSONArrayAgg(this=self._parse_lambda(), order=self._parse_order())
         ),
         "JSONB_EXISTS": lambda self: self._parse_jsonb_exists(),
+        "JSON_VALUE": lambda self: self._parse_json_value(json_path=False),
+        "STRING_AGG": lambda self: self._parse_string_agg().set_kwargs(
+            {"null_separator_is_empty": True}
+        ),
     }
 
     BITWISE = {
@@ -184,6 +238,8 @@ class PostgresParser(parser.Parser):
 
     UNARY_PARSERS = {
         **parser.Parser.UNARY_PARSERS,
+        TokenType.PLUS: lambda self: self.expression(exp.Pos(this=self._parse_unary())),
+        TokenType.AT_SIGN: lambda self: self.expression(exp.Abs(this=self._parse_term())),
         # The `~` token is remapped from TILDE to RLIKE in Postgres due to the binary REGEXP LIKE operator
         TokenType.RLIKE: lambda self: self.expression(exp.BitwiseNot(this=self._parse_unary())),
     }
@@ -191,7 +247,19 @@ class PostgresParser(parser.Parser):
     JSON_ARROWS_REQUIRE_JSON_TYPE = True
 
     COLUMN_OPERATORS = {
-        **parser.Parser.COLUMN_OPERATORS,
+        k: v
+        for k, v in parser.Parser.COLUMN_OPERATORS.items()
+        if k
+        not in (
+            TokenType.ARROW,
+            TokenType.DARROW,
+            TokenType.HASH_ARROW,
+            TokenType.DHASH_ARROW,
+            TokenType.PLACEHOLDER,
+        )
+    }
+
+    JSON_OPERATORS = {
         TokenType.ARROW: lambda self, this, path: self.validate_expression(
             build_json_extract_path(
                 exp.JSONExtract, arrow_req_json_type=self.JSON_ARROWS_REQUIRE_JSON_TYPE
@@ -202,6 +270,9 @@ class PostgresParser(parser.Parser):
                 exp.JSONExtractScalar, arrow_req_json_type=self.JSON_ARROWS_REQUIRE_JSON_TYPE
             )([this, path])
         ),
+        TokenType.HASH_ARROW: parser.build_jsonb_extract,
+        TokenType.DHASH_ARROW: parser.build_jsonb_extract_scalar,
+        TokenType.PLACEHOLDER: parser.build_jsonb_contains_top_key,
     }
 
     ARG_MODE_TOKENS: t.ClassVar = {TokenType.IN, TokenType.OUT, TokenType.INOUT, TokenType.VARIADIC}
@@ -285,9 +356,7 @@ class PostgresParser(parser.Parser):
         # Attach mode as constraint
         if param_mode and column_def:
             constraint = self._create_mode_constraint(param_mode)
-            if not column_def.args.get("constraints"):
-                column_def.set("constraints", [])
-            column_def.args["constraints"].insert(0, constraint)
+            column_def.set("constraints", [constraint] + column_def.args.get("constraints", []))
 
         return column_def
 
@@ -300,18 +369,53 @@ class PostgresParser(parser.Parser):
         self._match_text_seq("S")
         return self.expression(exp.Placeholder(this=this))
 
-    def _parse_date_part(self) -> exp.Expr:
-        part = self._parse_type()
+    def _parse_date_part(self, part: exp.Expr | None) -> exp.Extract:
         self._match(TokenType.COMMA)
-        value = self._parse_bitwise()
+        if part and part.is_string and exp.SAFE_IDENTIFIER_RE.fullmatch(part.name):
+            part = exp.var(part.name.upper())
 
-        if part and isinstance(part, (exp.Column, exp.Literal)):
-            part = exp.var(part.name)
+        extract = self._build_extract(part, self._parse_assignment())
+        extract.set("date_part", True)
+        return extract
 
-        return self.expression(exp.Extract(this=part, expression=value))
+    def _build_extract(self, part: exp.Expr | None, value: exp.Expr | None) -> exp.Extract:
+        extract = super()._build_extract(part, value)
+        if isinstance(part, (exp.Var, exp.Literal)) and part.name.upper() in ("DOW", "DOY"):
+            extract.set("uses_session_timezone", True)
+            if part.name.upper() == "DOW":
+                extract.set("zero_based_dow", True)
+        return extract
 
-    def _parse_unique_key(self) -> exp.Expr | None:
-        return None
+    def _parse_convert(self, strict: bool, safe: bool | None = None) -> exp.Expr | None:
+        args = self._parse_csv(self._parse_assignment)
+        return self.validate_expression(
+            exp.ConvertToCharset(
+                this=seq_get(args, 0), source=seq_get(args, 1), dest=seq_get(args, 2)
+            ),
+            args,
+        )
+
+    def _parse_unique(self) -> exp.UniqueColumnConstraint:
+        return self.expression(
+            exp.UniqueColumnConstraint(
+                nulls=self._match_text_seq("NULLS", "NOT", "DISTINCT"),
+                this=self._parse_schema(),
+                include=self._parse_index_params(),
+                options=self._parse_key_constraint_options(),
+            )
+        )
+
+    def _parse_primary_key(
+        self,
+        wrapped_optional: bool = False,
+        in_props: bool = False,
+        named_primary_key: bool = False,
+    ) -> exp.PrimaryKeyColumnConstraint | exp.PrimaryKey:
+        this = super()._parse_primary_key(wrapped_optional, in_props, named_primary_key)
+        if isinstance(this, exp.PrimaryKeyColumnConstraint):
+            this.set("include", self._parse_index_params())
+            this.set("options", this.args["options"] + self._parse_key_constraint_options())
+        return this
 
     def _parse_jsonb_exists(self) -> exp.JSONBExists:
         return self.expression(

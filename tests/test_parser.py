@@ -1,5 +1,6 @@
 import time
 import unittest
+from decimal import MAX_EMAX
 from unittest.mock import patch
 
 from sqlglot import Parser, exp, parse, parse_one
@@ -9,6 +10,76 @@ from tests.helpers import assert_logger_contains
 
 
 class TestParser(unittest.TestCase):
+    def test_conditionless_join(self):
+        self.assertEqual(parse_one("JOIN b", into=exp.Join).sql(), "CROSS JOIN b")
+        self.assertEqual(
+            parse_one("FROM a |> JOIN b", dialect="bigquery").sql(),
+            "SELECT * FROM a CROSS JOIN b",
+        )
+
+    def test_ref_type(self) -> None:
+        for dialect, target_sql in (
+            ("", "customer"),
+            ("", "catalog.schema.customer"),
+            ("snowflake", '"Sales"."Customer Accounts"'),
+            ("snowflake", '"Sales"."Customer\'s ""Account"""'),
+            ("bigquery", "`my-project.sales.customer`"),
+            ("tsql", "[Sales].[Customer Accounts]"),
+            ("duckdb", '"Sales"."Customer Accounts"'),
+            ("trino", '"Sales"."Customer Accounts"'),
+        ):
+            with self.subTest(dialect=dialect, target=target_sql):
+                datatype = parse_one(f"ref ( {target_sql} )", dialect=dialect, into=exp.DataType)
+                target = parse_one(target_sql, dialect=dialect, into=exp.Table)
+                self.assertEqual(datatype.this, exp.DType.REF)
+                self.assertEqual(datatype.expressions, [target])
+                self.assertEqual(datatype.sql(dialect), f"REF({target.sql(dialect)})")
+                self.assertEqual(
+                    parse_one(datatype.sql(dialect), dialect=dialect, into=exp.DataType),
+                    datatype,
+                )
+
+        for sql in (
+            "ARRAY<REF(public.customer)>",
+            "STRUCT<manager REF(public.employee)>",
+            "MAP<INT, REF(public.customer)>",
+            "REF(public.customer)[]",
+        ):
+            with self.subTest(sql=sql):
+                expression = parse_one(sql, into=exp.DataType)
+                self.assertTrue(
+                    any(t.is_type(exp.DType.REF) for t in expression.find_all(exp.DataType))
+                )
+                self.assertEqual(parse_one(expression.sql(), into=exp.DataType), expression)
+
+        for sql in (
+            "CREATE TABLE orders (customer REF(public.customer))",
+            "CAST(customer AS REF(public.customer))",
+        ):
+            with self.subTest(sql=sql):
+                expression = parse_one(sql)
+                self.assertEqual(expression.find(exp.DataType).this, exp.DType.REF)
+                self.assertEqual(expression.sql(), sql)
+
+        for sql in ("REF()", "REF(1)", "REF(a, b)", "REF(a + b)", "REF(a", "REF(a.)"):
+            with self.subTest(sql=sql), self.assertRaises(ParseError):
+                parse_one(sql, into=exp.DataType)
+
+    def test_ref_identifiers_and_functions(self) -> None:
+        for sql in (
+            "SELECT ref FROM ref",
+            "SELECT ref.customer FROM orders AS ref",
+            "SELECT REF(t) FROM customers AS t",
+            "SELECT REF(1)",
+            "SELECT REF(a + 1)",
+            "SELECT REF(a, b)",
+            "SELECT REF()",
+        ):
+            with self.subTest(sql=sql):
+                expression = parse_one(sql)
+                self.assertEqual(expression.sql(), sql)
+                self.assertIsNone(expression.find(exp.DataType))
+
     def test_parse_empty(self):
         with self.assertRaises(ParseError):
             parse_one("")
@@ -17,6 +88,7 @@ class TestParser(unittest.TestCase):
         self.assertIsInstance(parse_one("(1)", into=exp.Tuple), exp.Tuple)
         self.assertIsInstance(parse_one("(1,)", into=exp.Tuple), exp.Tuple)
         self.assertIsInstance(parse_one("(x=1)", into=exp.Tuple), exp.Tuple)
+        self.assertIsInstance(parse_one("((SELECT 42), 1)", into=exp.Tuple), exp.Tuple)
 
         self.assertIsInstance(parse_one("select * from t", into=exp.Select), exp.Select)
         self.assertIsInstance(parse_one("select * from t limit 5", into=exp.Select), exp.Select)
@@ -108,6 +180,109 @@ class TestParser(unittest.TestCase):
         self.assertIsInstance(cast.this, exp.Column)
         self.assertEqual(cast.this.name, "current_user")
 
+    def test_text_match_excludes_delimited_tokens(self):
+        # Tokens whose delimiters are stripped during tokenization (quoted identifiers,
+        # heredoc/national strings, etc.) must not be matched as keywords by text.
+        # Base-dialect roundtrip cases live in identity.sql; these are the dialect-specific
+        # and non-roundtripping ones
+        for dialect, sql, expected in [
+            ("postgres", "SELECT TRIM($$leading$$)", "SELECT TRIM('leading')"),
+            ("tsql", "SELECT TRIM(N'both')", "SELECT TRIM(N'both')"),
+            ("oracle", "SELECT TRIM(nq'[both]')", "SELECT TRIM(N'both')"),
+            ("postgres", 'SELECT TRIM("leading" FROM x)', 'SELECT TRIM("leading" FROM x)'),
+            ("mysql", "INSERT `local` (a) VALUES (1)", "INSERT INTO `local` (a) VALUES (1)"),
+            (
+                "mysql",
+                "INSERT `directory` (a) VALUES (1)",
+                "INSERT INTO `directory` (a) VALUES (1)",
+            ),
+            ("mysql", "SELECT `high_priority` FROM t", "SELECT `high_priority` FROM t"),
+            ("postgres", 'SELECT * INTO "unlogged" FROM t', 'SELECT * INTO "unlogged" FROM t'),
+            (
+                "oracle",
+                'SELECT XMLELEMENT("name", x) FROM t',
+                'SELECT XMLELEMENT(NAME "name", x) FROM t',
+            ),
+            (
+                "postgres",
+                'SELECT c::INT "unsigned" FROM t',
+                'SELECT CAST(c AS INT) AS "unsigned" FROM t',
+            ),
+            (
+                "oracle",
+                "SELECT INTERVAL '1' DAY \"to\" FROM t",
+                "SELECT INTERVAL '1' DAY AS \"to\" FROM t",
+            ),
+            (
+                "clickhouse",
+                "CREATE TABLE t (j JSON(`skip` String))",
+                'CREATE TABLE t (j JSON("skip" String))',
+            ),
+            (
+                "clickhouse",
+                'ALTER TABLE t DROP PARTITION "id"',
+                'ALTER TABLE t DROP PARTITION "id"',
+            ),
+            ("databricks", "DECLARE `var` INT", "DECLARE `var` INT"),
+            (
+                "redshift",
+                'ALTER TABLE t ALTER "sortkey" TYPE INT',
+                'ALTER TABLE t ALTER COLUMN "sortkey" TYPE INTEGER',
+            ),
+            (
+                "duckdb",
+                'ALTER TABLE t ADD "columns" INT',
+                'ALTER TABLE t ADD COLUMN "columns" INT',
+            ),
+            (
+                "postgres",
+                'ALTER TABLE "only" ADD COLUMN x INT',
+                'ALTER TABLE "only" ADD COLUMN x INT',
+            ),
+            ("duckdb", 'SELECT MAX("lambda") FROM t', 'SELECT MAX("lambda") FROM t'),
+            ("duckdb", 'CREATE MACRO m() AS "return"', 'CREATE MACRO m() AS "return"'),
+            ("mysql", "ALTER TABLE t RENAME `index`", "ALTER TABLE t RENAME `index`"),
+            (
+                "mysql",
+                "CREATE TABLE t (x TEXT, FULLTEXT `index` (x))",
+                "CREATE TABLE t (x TEXT, FULLTEXT INDEX `index` (x))",
+            ),
+            ("mysql", "SHOW CREATE TABLE `json`", "SHOW CREATE TABLE `json`"),
+            (
+                "snowflake",
+                'WITH "identifier" (c) AS (SELECT 1) SELECT c FROM "identifier"',
+                'WITH "identifier"(c) AS (SELECT 1) SELECT c FROM "identifier"',
+            ),
+            (
+                "snowflake",
+                'SELECT * FROM t AS "identifier"(a, b)',
+                'SELECT * FROM t AS "identifier"(a, b)',
+            ),
+            (
+                "bigquery",
+                "SELECT ML.PREDICT(MODEL m, `table`)",
+                "SELECT ML.PREDICT(MODEL m, TABLE `table`)",
+            ),
+            (
+                "spark",
+                "ALTER TABLE t CHANGE COLUMN a `type` INT",
+                "ALTER TABLE t RENAME COLUMN a TO `type`",
+            ),
+            (
+                "exasol",
+                "SELECT JSON_EXTRACT(x, '$.a') \"emits\" FROM t",
+                "SELECT JSON_EXTRACT(x, '$.a') AS \"emits\" FROM t",
+            ),
+            ("trino", "SELECT U&'abc' \"uescape\"", "SELECT U&'abc' AS \"uescape\""),
+            (
+                "snowflake",
+                'SELECT * FROM t MATCH_RECOGNIZE(MEASURES "final" AS f PATTERN (a) DEFINE a AS TRUE)',
+                'SELECT * FROM t MATCH_RECOGNIZE ( MEASURES "final" AS f PATTERN (a) DEFINE a AS TRUE)',
+            ),
+        ]:
+            with self.subTest(f"{dialect}: {sql}"):
+                self.assertEqual(parse_one(sql, dialect=dialect).sql(dialect), expected)
+
     def test_tuple(self):
         parse_one("(a,)").assert_is(exp.Tuple)
 
@@ -129,6 +304,8 @@ class TestParser(unittest.TestCase):
         self.assertIsInstance(expr, exp.Unnest)
         self.assertIsInstance(expr.expressions, list)
         self.assertEqual(expr.sql(), unnest_sql)
+
+        self.assertEqual(len(parse_one("UNNEST(foo, bar)").expressions), 2)
 
     def test_unnest_projection(self):
         expr = parse_one("SELECT foo IN UNNEST(bla) AS bar")
@@ -168,6 +345,143 @@ class TestParser(unittest.TestCase):
         self.assertIsNone(expr.args.get("limit"))
         self.assertEqual(expr.sql(dialect="clickhouse"), single_union)
 
+    def test_mod_precedence(self):
+        expression = parse_one("SELECT 10 % 3 / 2").expressions[0]
+
+        self.assertIsInstance(expression, exp.Div)
+        self.assertIsInstance(expression.this, exp.Mod)
+        self.assertEqual(expression.this.this.sql(), "10")
+        self.assertEqual(expression.this.expression.sql(), "3")
+        self.assertEqual(expression.expression.sql(), "2")
+
+    def test_is_precedence(self):
+        for dialect in (
+            "postgres",
+            "duckdb",
+            "sqlite",
+            "mysql",
+            "clickhouse",
+            "spark",
+            "spark2",
+            "databricks",
+            "hive",
+            "starrocks",
+            "oracle",
+            "dremio",
+            "doris",
+            "drill",
+            "materialize",
+            "risingwave",
+            "snowflake",
+            "redshift",
+        ):
+            for operator in ("=", "<>", "!=", "<", ">", "<=", ">="):
+                with self.subTest(dialect=dialect, operator=operator):
+                    expression = parse_one(f"a {operator} b IS NULL", read=dialect)
+                    if dialect in ("snowflake", "redshift"):
+                        self.assertIsInstance(expression.expression, exp.Paren)
+                        self.assertIsInstance(expression.expression.this, exp.Is)
+                        self.assertEqual(expression.this, exp.column("a"))
+                        self.assertEqual(expression.expression.this.this, exp.column("b"))
+                    else:
+                        self.assertIsInstance(expression, exp.Is)
+                        self.assertIsInstance(expression.this, exp.Paren)
+                        self.assertEqual(expression.this.this.this, exp.column("a"))
+                        self.assertEqual(expression.this.this.expression, exp.column("b"))
+
+        for predicate in (
+            "IS NULL",
+            "IS NOT NULL",
+            "ISNULL",
+            "NOTNULL",
+            "IS TRUE",
+            "IS FALSE",
+            "IS UNKNOWN",
+            "IS NOT TRUE",
+            "IS NOT FALSE",
+            "IS NOT UNKNOWN",
+        ):
+            with self.subTest(predicate=predicate):
+                expression = parse_one(f"a = b {predicate}", read="postgres")
+                if isinstance(expression, exp.Not):
+                    expression = expression.this
+                self.assertIsInstance(expression, exp.Is)
+                self.assertIsInstance(expression.this, exp.Paren)
+                self.assertIsInstance(expression.this.this, exp.EQ)
+
+        for dialect in ("postgres", "duckdb", "mysql", "sqlite", "clickhouse", "dremio", "drill"):
+            for operator in ("=", "<"):
+                expression = parse_one(f"a IS NULL {operator} b", read=dialect)
+                if dialect == "sqlite" and operator == "<":
+                    self.assertIsInstance(expression, exp.NullSafeEQ)
+                    self.assertIsInstance(expression.expression, exp.Paren)
+                    self.assertIsInstance(expression.expression.this, exp.LT)
+                else:
+                    self.assertIsInstance(expression.this, exp.Paren)
+                    self.assertIsInstance(expression.this.this, exp.Is)
+
+        for dialect in (
+            "postgres",
+            "duckdb",
+            "clickhouse",
+            "spark",
+            "hive",
+            "sqlite",
+            "dremio",
+            "drill",
+        ):
+            for operator in ("=", "<"):
+                expression = parse_one(f"a IS DISTINCT FROM b {operator} c", read=dialect)
+                if dialect in ("dremio", "drill") or (
+                    dialect in ("sqlite", "hive") and operator == "="
+                ):
+                    self.assertIsInstance(expression.this, exp.Paren)
+                    self.assertIsInstance(expression.this.this, exp.NullSafeNEQ)
+                else:
+                    self.assertIsInstance(expression, exp.NullSafeNEQ)
+                    self.assertIsInstance(expression.expression, exp.Paren)
+                    self.assertIsInstance(expression.expression.this, exp.Predicate)
+
+        for dialect in ("postgres", "snowflake"):
+            expression = parse_one("FALSE IS DISTINCT FROM NULL::BOOLEAN", read=dialect)
+            self.assertIsInstance(expression, exp.NullSafeNEQ)
+            self.assertIsInstance(expression.expression, exp.Cast)
+
+        for predicate in (" IS NULL", " IS NULL IS NOT NULL", " IS NOT NULL IS NULL"):
+            sql = "SELECT a" + predicate * 1000
+            self.assertEqual(parse_one(sql, read="postgres").sql("postgres"), sql)
+
+        expression = parse_one("NOT a = b IS NULL AND c IS NULL OR d IS NULL", read="postgres")
+        self.assertIsInstance(expression, exp.Or)
+        self.assertIsInstance(expression.this, exp.And)
+        self.assertIsInstance(expression.this.this, exp.Not)
+        self.assertIsInstance(expression.this.this.this, exp.Is)
+        self.assertIsInstance(expression.this.this.this.this, exp.Paren)
+        self.assertIsInstance(expression.this.this.this.this.this, exp.EQ)
+
+    def test_top_with_comma(self):
+        for dialect in ("redshift", "teradata", "tsql"):
+            for sql in ("SELECT top, x FROM t", "SELECT TOP 1, x FROM t"):
+                with self.subTest(dialect=dialect, sql=sql), self.assertRaises(ParseError):
+                    parse_one(sql, read=dialect)
+
+    def test_limit_percent_parses_without_modulo(self):
+        expression = parse_one("SELECT * FROM range(1000) LIMIT 1 / 10% OFFSET 5")
+        limit = expression.args["limit"]
+
+        self.assertIsNotNone(limit)
+        self.assertEqual(limit.expression.sql(), "1 / 10")
+        self.assertEqual(expression.args["offset"].expression.sql(), "5")
+        self.assertTrue(limit.args["limit_options"].args["percent"])
+
+    def test_tablesample_percent_parses_without_modulo(self):
+        table = parse_one("SELECT * FROM tbl TABLESAMPLE RESERVOIR (20%)").find(exp.Table)
+        sample = table.args["sample"]
+
+        self.assertIsNotNone(sample)
+        self.assertEqual(sample.args["percent"].sql(), "20")
+        self.assertIsNone(sample.args["size"])
+
     def test_select(self):
         self.assertIsNotNone(parse_one("select 1 natural"))
         self.assertIsNotNone(parse_one("select * from (select 1) x order by x.y").args["order"])
@@ -192,6 +506,29 @@ class TestParser(unittest.TestCase):
             self.assertEqual(expressions[2].sql(), "SELECT 1")
 
         assert "'ADD JAR s3://a'" in cm.output[0]
+
+    def test_copy_command_fallback(self):
+        for dialect in (None, "postgres"):
+            for error_level in ErrorLevel:
+                for sql in ("COPY t FROM :'f'", "COPY t FROM -", "COPY t FROM STDIN CSV -"):
+                    with (
+                        self.subTest(dialect=dialect, error_level=error_level, sql=sql),
+                        self.assertLogs(parser_logger),
+                    ):
+                        expression = parse_one(sql, read=dialect, error_level=error_level)
+                        self.assertIsInstance(expression, exp.Command)
+                        self.assertEqual(expression.sql(dialect=dialect), sql)
+
+    def test_grant_revoke_without_privileges(self):
+        for sql in (
+            "GRANT ON TABLE tbl TO bob",
+            "REVOKE ON TABLE tbl FROM bob",
+            "GRANT , SELECT ON TABLE tbl TO bob",
+            "GRANT SELECT, ON TABLE tbl TO bob",
+            "GRANT SELECT,,UPDATE ON TABLE tbl TO bob",
+        ):
+            with self.subTest(sql=sql), self.assertRaisesRegex(ParseError, "Expected privilege"):
+                parse_one(sql)
 
     def test_lambda_struct(self):
         expression = parse_one("FILTER(a.b, x -> x.id = id)")
@@ -230,6 +567,11 @@ class TestParser(unittest.TestCase):
         self.assertNotIsInstance(expression, exp.Transaction)
         self.assertIsNone(expression.expression)
         self.assertEqual(expression.sql(), "BEGIN")
+
+    def test_set_transaction(self):
+        for level in ("READ UNCOMMITTED", "READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"):
+            sql = f"SET TRANSACTION ISOLATION LEVEL {level}"
+            self.assertEqual(parse_one(sql).sql(), sql)
 
     def test_identify(self):
         expression = parse_one(
@@ -309,6 +651,13 @@ class TestParser(unittest.TestCase):
         with self.assertRaises(ParseError):
             parse_one("SELECT A[:")
 
+        # Truncated input must produce a ParseError, not an AttributeError
+        with self.assertRaises(ParseError):
+            parse_one("SELECT * FROM t MATCH_RECOGNIZE(AFTER MATCH SKIP TO FIRST", read="snowflake")
+
+        with self.assertRaises(ParseError):
+            parse_one("SELECT * FROM t MATCH_RECOGNIZE(AFTER MATCH SKIP TO LAST", read="snowflake")
+
         self.assertEqual(parse_one("as as", error_level=ErrorLevel.IGNORE).sql(), "AS as")
 
     def test_space(self):
@@ -374,6 +723,36 @@ class TestParser(unittest.TestCase):
         self.assertEqual(expression.expressions[1].comments, ["# Comment 2"])
         self.assertEqual(expression.expressions[2].comments, ["# Comment 3"])
 
+    def test_comments_table_parts(self):
+        for prefix, suffix in (("SELECT * FROM", ""), ("CREATE TABLE", " (x INT)")):
+            for target, comments in (
+                ("db. /* comment */ t", ["comment"]),
+                ("db. -- comment\nt", ["comment"]),
+                (
+                    "cat /* first */ . /* second */ db. /* third */ t /* fourth */",
+                    ["first", "second", "third", "fourth"],
+                ),
+            ):
+                sql = f"{prefix} {target}{suffix}"
+                with self.subTest(sql=sql):
+                    expression = parse_one(sql)
+                    table = expression.find(exp.Table)
+                    self.assertEqual([comment.strip() for comment in table.comments], comments)
+                    self.assertTrue(all(not part.comments for part in table.parts))
+                    self.assertEqual(
+                        [
+                            comment.strip()
+                            for comment in parse_one(expression.sql()).find(exp.Table).comments
+                        ],
+                        comments,
+                    )
+
+            expression = parse_one(
+                f"{prefix} CaT. /* sqlglot.meta case_sensitive=true */ "
+                f"Db /* sqlglot.meta case_sensitive=false */{suffix}"
+            )
+            self.assertFalse(expression.find(exp.Table).meta["case_sensitive"])
+
     def test_comments_select_cte(self):
         expression = parse_one(
             """
@@ -421,6 +800,21 @@ class TestParser(unittest.TestCase):
         self.assertEqual(expression.comments, ["comment2"])
         self.assertEqual(expression.this.comments, ["comment3"])
         self.assertEqual(expression.args.get("with_").comments, ["comment1.1", "comment1.2"])
+
+    def test_update_assignment(self):
+        for sql in (
+            "UPDATE t SET a = t.b = t.c OR t.d AND t.e",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = t.b = t.c OR t.d AND t.e",
+            "INSERT INTO t (id) VALUES (1) ON CONFLICT(id) DO UPDATE SET a = t.b = t.c OR t.d AND t.e",
+            "INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE a = t.b = t.c OR t.d AND t.e",
+        ):
+            with self.subTest(sql=sql):
+                update = parse_one(sql).find(exp.Update, exp.OnConflict)
+                self.assertIsNotNone(update)
+                assignment = update.expressions[0]
+                self.assertIsInstance(assignment, exp.EQ)
+                self.assertEqual(assignment.this, exp.column("a"))
+                self.assertEqual(assignment.expression, parse_one("t.b = t.c OR t.d AND t.e"))
 
     def test_comments_update(self):
         expression = parse_one(
@@ -487,6 +881,12 @@ class TestParser(unittest.TestCase):
         self.assertEqual(expression.comments, ["comment2"])
         self.assertEqual(expression.this.comments, ["comment3"])
         self.assertEqual(expression.args["with_"].comments, ["comment1.1", "comment1.2"])
+
+    def test_large_exponent_array_index(self):
+        sql = f"SELECT arr[1E{MAX_EMAX + 1}]"
+        for dialect in ("postgres", "duckdb"):
+            with self.subTest(dialect=dialect):
+                self.assertEqual(parse_one(sql, read=dialect).sql(dialect), sql)
 
     def test_type_literals(self):
         self.assertEqual(parse_one("int 1"), parse_one("CAST(1 AS INT)"))
@@ -617,37 +1017,37 @@ class TestParser(unittest.TestCase):
         nothing_aliased = """
             SELECT * FROM (
                 SELECT partname, price FROM part
-            ) PIVOT (AVG(price) FOR partname IN ('prop', 'rudder'))
+            ) AS t PIVOT (AVG(price) FOR partname IN ('prop', 'rudder'))
         """
 
         everything_aliased = """
             SELECT * FROM (
                 SELECT partname, price FROM part
-            ) PIVOT (AVG(price) AS avg_price FOR partname IN ('prop' AS prop1, 'rudder' AS rudder1))
+            ) AS t PIVOT (AVG(price) AS avg_price FOR partname IN ('prop' AS prop1, 'rudder' AS rudder1))
         """
 
         only_pivot_columns_aliased = """
             SELECT * FROM (
                 SELECT partname, price FROM part
-            ) PIVOT (AVG(price) FOR partname IN ('prop' AS prop1, 'rudder' AS rudder1))
+            ) AS t PIVOT (AVG(price) FOR partname IN ('prop' AS prop1, 'rudder' AS rudder1))
         """
 
         columns_partially_aliased = """
             SELECT * FROM (
                 SELECT partname, price FROM part
-            ) PIVOT (AVG(price) FOR partname IN ('prop' AS prop1, 'rudder'))
+            ) AS t PIVOT (AVG(price) FOR partname IN ('prop' AS prop1, 'rudder'))
         """
 
         multiple_aggregates_aliased = """
             SELECT * FROM (
                 SELECT partname, price, quality FROM part
-            ) PIVOT (AVG(price) AS p, MAX(quality) AS q FOR partname IN ('prop' AS prop1, 'rudder'))
+            ) AS t PIVOT (AVG(price) AS p, MAX(quality) AS q FOR partname IN ('prop' AS prop1, 'rudder'))
         """
 
         multiple_aggregates_not_aliased = """
             SELECT * FROM (
                 SELECT partname, price, quality FROM part
-            ) PIVOT (AVG(price), MAX(quality) FOR partname IN ('prop' AS prop1, 'rudder'))
+            ) AS t PIVOT (AVG(price), MAX(quality) FOR partname IN ('prop' AS prop1, 'rudder'))
         """
 
         multiple_aggregates_not_aliased_with_quoted_identifier_spark = """
@@ -690,29 +1090,34 @@ class TestParser(unittest.TestCase):
                 "redshift": ["prop", "rudder"],
                 "snowflake": ['''"'prop'"''', '''"'rudder'"'''],
                 "spark": ["prop", "rudder"],
+                "starrocks": ["`'prop'`", "`'rudder'`"],
             },
             everything_aliased: {
                 "bigquery": ["avg_price_prop1", "avg_price_rudder1"],
                 "duckdb": ["prop1_avg_price", "rudder1_avg_price"],
                 "redshift": ["prop1_avg_price", "rudder1_avg_price"],
                 "spark": ["prop1", "rudder1"],
+                "starrocks": ["prop1", "rudder1"],
             },
             only_pivot_columns_aliased: {
                 "bigquery": ["prop1", "rudder1"],
                 "duckdb": ["prop1", "rudder1"],
                 "redshift": ["prop1", "rudder1"],
                 "spark": ["prop1", "rudder1"],
+                "starrocks": ["prop1", "rudder1"],
             },
             columns_partially_aliased: {
                 "bigquery": ["prop1", "rudder"],
                 "duckdb": ["prop1", "rudder"],
                 "redshift": ["prop1", "rudder"],
                 "spark": ["prop1", "rudder"],
+                "starrocks": ["prop1", "`'rudder'`"],
             },
             multiple_aggregates_aliased: {
                 "bigquery": ["p_prop1", "q_prop1", "p_rudder", "q_rudder"],
                 "duckdb": ["prop1_p", "prop1_q", "rudder_p", "rudder_q"],
                 "spark": ["prop1_p", "prop1_q", "rudder_p", "rudder_q"],
+                "starrocks": ["prop1_p", "prop1_q", "`'rudder'_p`", "`'rudder'_q`"],
             },
             multiple_aggregates_not_aliased: {
                 "duckdb": [
@@ -727,6 +1132,7 @@ class TestParser(unittest.TestCase):
                     "`rudder_avg(price)`",
                     "`rudder_max(quality)`",
                 ],
+                "starrocks": [],
             },
             multiple_aggregates_not_aliased_with_quoted_identifier_spark: {
                 "spark": [
@@ -743,6 +1149,18 @@ class TestParser(unittest.TestCase):
                     '"rudder_avg(PrIcE)"',
                     '"rudder_max(quality)"',
                 ],
+            },
+            "SELECT * FROM part PIVOT (AVG(price) AS p FOR partname IN ('prop', 'rudder'))": {
+                "starrocks": ["`'prop'`", "`'rudder'`"],
+            },
+            "SELECT * FROM part PIVOT (AVG(price) AS p, MAX(quality) FOR partname IN ('prop' AS prop1, 'rudder'))": {
+                "starrocks": [],
+            },
+            "SELECT * FROM part PIVOT (AVG(price) FOR (partname, quality) IN (('prop', 1), ('rudder', 2)))": {
+                "starrocks": ["`{'prop',1}`", "`{'rudder',2}`"],
+            },
+            "SELECT * FROM part PIVOT (AVG(price) AS p, MAX(price) AS q FOR (partname, quality) IN (('prop', 1) AS prop1, ('rudder', 2)))": {
+                "starrocks": ["prop1_p", "prop1_q", "`{'rudder',2}_p`", "`{'rudder',2}_q`"],
             },
             two_in_clauses_duckdb: {
                 "duckdb": [
@@ -831,6 +1249,18 @@ class TestParser(unittest.TestCase):
         self.assertEqual(ast.find(exp.Interval).this.sql(), "'71'")
         self.assertEqual(ast.find(exp.Interval).unit.assert_is(exp.Var).sql(), "DAYS")
 
+        add_ast = parse_one("SELECT INTERVAL '1 day' + '2024-01-01'::date", read="postgres")
+        add_expr = add_ast.expressions[0].assert_is(exp.Add)
+        add_expr.this.assert_is(exp.Interval)
+        add_expr.expression.assert_is(exp.Cast)
+
+        alias_ast = parse_one("SELECT INTERVAL '1 day' + '2' days", read="postgres")
+        alias_expr = alias_ast.expressions[0].assert_is(exp.Alias)
+        self.assertEqual(alias_expr.alias, "days")
+        alias_add = alias_expr.this.assert_is(exp.Add)
+        alias_add.this.assert_is(exp.Interval)
+        alias_add.expression.assert_is(exp.Literal)
+
     def test_parse_concat_ws(self):
         ast = parse_one("CONCAT_WS(' ', 'John', 'Doe')")
 
@@ -853,11 +1283,13 @@ class TestParser(unittest.TestCase):
                 self.assertEqual(
                     ast,
                     exp.Drop(
-                        this=exp.Table(
-                            this=None,
-                            db=exp.Identifier(this="schema", quoted=False),
-                            catalog=exp.Identifier(this="catalog", quoted=False),
-                        ),
+                        tables=[
+                            exp.Table(
+                                this=None,
+                                db=exp.Identifier(this="schema", quoted=False),
+                                catalog=exp.Identifier(this="catalog", quoted=False),
+                            )
+                        ],
                         kind="SCHEMA",
                     ),
                 )
@@ -870,11 +1302,13 @@ class TestParser(unittest.TestCase):
                 self.assertEqual(
                     ast,
                     exp.Drop(
-                        this=exp.Table(
-                            this=None,
-                            db=exp.Identifier(this="schema", quoted=False),
-                            catalog=exp.Identifier(this="catalog", quoted=False),
-                        ),
+                        tables=[
+                            exp.Table(
+                                this=None,
+                                db=exp.Identifier(this="schema", quoted=False),
+                                catalog=exp.Identifier(this="catalog", quoted=False),
+                            )
+                        ],
                         kind="SCHEMA",
                         exists=True,
                     ),
@@ -888,10 +1322,12 @@ class TestParser(unittest.TestCase):
                 self.assertEqual(
                     ast,
                     exp.Drop(
-                        this=exp.Table(
-                            this=None,
-                            db=exp.Identifier(this="myschema", quoted=False),
-                        ),
+                        tables=[
+                            exp.Table(
+                                this=None,
+                                db=exp.Identifier(this="myschema", quoted=False),
+                            )
+                        ],
                         kind="SCHEMA",
                         exists=True,
                     ),
@@ -947,6 +1383,12 @@ class TestParser(unittest.TestCase):
             for sql in sqls:
                 with self.subTest(f"Testing query '{sql}' for dialect {dialect}"):
                     self.assertEqual(parse_one(sql, dialect=dialect).sql(dialect=dialect), sql)
+
+    def test_alter_mixed_actions(self):
+        with self.assertLogs(parser_logger):
+            alter = parse_one("ALTER TABLE t ADD COLUMN a INT, DROP COLUMN b")
+
+        self.assertIsInstance(alter, exp.Command)
 
     def test_distinct_from(self):
         self.assertIsInstance(parse_one("a IS DISTINCT FROM b OR c IS DISTINCT FROM d"), exp.Or)
@@ -1075,6 +1517,25 @@ class TestParser(unittest.TestCase):
             "SELECT * FROM a WHERE c = 'false'",
         )
 
+        with self.assertRaises(ParseError) as ctx:
+            parse_one(
+                "SELECT id FROM t START WITH a = 1 CONNECT BY PRIOR id = pid START WITH b = 2 CONNECT BY PRIOR id = pid"
+            )
+
+        self.assertIn("Found multiple 'START WITH' clauses. Line 1, Col: 65.", str(ctx.exception))
+
+        sql = "SELECT a FROM x OFFSET 1 LIMIT 2, 3"
+
+        with self.assertRaises(ParseError) as ctx:
+            parse_one(sql)
+
+        self.assertIn("Found multiple 'OFFSET' clauses. Line 1, Col: 30.", str(ctx.exception))
+
+        self.assertEqual(
+            parse_one(sql, error_level=ErrorLevel.IGNORE).sql(),
+            "SELECT a FROM x LIMIT 3 OFFSET 2",
+        )
+
     def test_window_clause_without_from(self):
         # https://github.com/tobymao/sqlglot/issues/7438
         for dialect in (None, "sqlite", "postgres", "mysql", "duckdb", "bigquery"):
@@ -1139,3 +1600,17 @@ class TestParser(unittest.TestCase):
         with self.assertRaises(ParseError):
             parse_one("SELECT " + ",".join(f"x={i}" for i in range(100)), max_nodes=5)
         self.assertIsInstance(parse_one("SELECT 1, 2, 3"), exp.Select)
+
+    def test_describe_followed_by_dot(self):
+        # https://github.com/tobymao/sqlglot/issues/8870
+        for dialect in (None, "spark", "mysql", "snowflake"):
+            for sql in ("DESC.", "DESCRIBE.", "DESC. ;", "DESC ."):
+                with self.subTest(dialect=dialect, sql=sql):
+                    with self.assertRaises(ParseError):
+                        parse_one(sql, read=dialect)
+
+        # A style/kind keyword used as a db name must still work
+        self.assertEqual(
+            parse_one("DESCRIBE history.tbl", read="spark").sql("spark"),
+            "DESCRIBE history.tbl",
+        )

@@ -12,12 +12,14 @@ from sqlglot.expressions.core import (
     Condition,
     Distinct,
     Dot,
+    DynamicIdentifier,
     Expr,
     Expression,
     Func,
     Hint,
     Identifier,
     In,
+    Var,
     _apply_builder,
     _apply_child_list_builder,
     _apply_list_builder,
@@ -440,11 +442,24 @@ class QueryBand(Expression):
 
 
 class RecursiveWithSearch(Expression):
-    arg_types = {"kind": True, "this": True, "expression": True, "using": False}
+    arg_types = {
+        "kind": True,
+        "this": True,
+        "expression": True,
+        "to": False,
+        "default": False,
+        "using": False,
+    }
 
 
 class With(Expression):
-    arg_types = {"expressions": True, "recursive": False, "search": False}
+    arg_types = {
+        "expressions": False,
+        "recursive": False,
+        "search": False,
+        "cycle": False,
+        "udfs": False,
+    }
 
     @property
     def recursive(self) -> bool:
@@ -478,21 +493,26 @@ class BitString(Expression, Condition):
 
 
 class HexString(Expression, Condition):
-    arg_types = {"this": True, "is_integer": False}
+    """Encoded hexadecimal data, binary by default or integer/character when flagged."""
+
+    arg_types = {"this": True, "is_integer": False, "is_character": False}
     is_primitive = True
 
 
 class ByteString(Expression, Condition):
     arg_types = {"this": True, "is_bytes": False}
     is_primitive = True
+    _hash_raw_args = True
 
 
 class RawString(Expression, Condition):
     is_primitive = True
+    _hash_raw_args = True
 
 
 class UnicodeString(Expression, Condition):
     arg_types = {"this": True, "escape": False}
+    _hash_raw_args = True
 
 
 class ColumnPosition(Expression):
@@ -571,7 +591,7 @@ class ConditionalInsert(Expression):
 
 
 class MultitableInserts(Expression):
-    arg_types = {"expressions": True, "kind": True, "source": True}
+    arg_types = {"with_": False, "expressions": True, "kind": False, "source": True}
 
 
 class OnCondition(Expression):
@@ -584,6 +604,7 @@ class Introducer(Expression):
 
 class National(Expression):
     is_primitive = True
+    _hash_raw_args = True
 
 
 class Partition(Expression):
@@ -644,7 +665,7 @@ class GroupingSets(Expression):
 
 
 class Lambda(Expression):
-    arg_types = {"this": True, "expressions": True, "colon": False}
+    arg_types = {"this": True, "expressions": True}
 
 
 class Limit(Expression):
@@ -655,6 +676,11 @@ class Limit(Expression):
         "limit_options": False,
         "expressions": False,
     }
+
+    @property
+    def is_limit_all(self) -> bool:
+        limit_expression = self.args.get("expression")
+        return isinstance(limit_expression, Var) and limit_expression.name.upper() == "ALL"
 
 
 class LimitOptions(Expression):
@@ -675,11 +701,14 @@ class Join(Expression):
         "method": False,
         "global_": False,
         "hint": False,
-        "match_condition": False,  # Snowflake
-        "directed": False,  # Snowflake
+        "match_condition": False,
+        "nearest": False,
+        "directed": False,
         "expressions": False,
         "pivots": False,
     }
+
+    QUALIFIERS: t.ClassVar[tuple[str, ...]] = ("on", "using", "side", "kind", "method", "nearest")
 
     @property
     def method(self) -> str:
@@ -793,6 +822,10 @@ class Join(Expression):
         return join
 
 
+class Nearest(Expression):
+    arg_types = {"this": True, "count": True, "approximate": False, "similarity": False}
+
+
 class Lateral(Expression, UDTF):
     arg_types = {
         "this": True,
@@ -802,6 +835,23 @@ class Lateral(Expression, UDTF):
         "cross_apply": False,  # True -> CROSS APPLY, False -> OUTER APPLY
         "ordinality": False,
     }
+
+    @property
+    def selects(self) -> list[Expr]:
+        from sqlglot.expressions.array import Unnest
+
+        columns = super().selects
+
+        # UNNEST ... WITH ORDINALITY stores the ordinality column's name in Unnest.offset
+        offset = self.this.args.get("offset") if isinstance(self.this, Unnest) else None
+        if isinstance(offset, Identifier):
+            columns = columns + [offset]
+
+        return columns
+
+
+class TableArgument(Expression):
+    """A relation passed to a table function with the TABLE keyword."""
 
 
 class TableFromRows(Expression, UDTF):
@@ -940,6 +990,12 @@ class Get(Expression):
     arg_types = {"this": True, "target": True, "properties": False}
 
 
+class ListStage(Expression):
+    """Lists files in a Snowflake stage or Git repository clone."""
+
+    arg_types = {"this": True, "pattern": False}
+
+
 class Table(Expression, Selectable):
     arg_types = {
         "this": False,
@@ -966,9 +1022,10 @@ class Table(Expression, Selectable):
 
     @property
     def name(self) -> str:
-        if not self.this or isinstance(self.this, Func):
+        this = self.this
+        if not this or (isinstance(this, Func) and not isinstance(this, DynamicIdentifier)):
             return ""
-        return self.this.name
+        return this.name
 
     @property
     def db(self) -> str:
@@ -1018,6 +1075,20 @@ class Table(Expression, Selectable):
         return col
 
 
+def _is_star(expression: Expr) -> bool:
+    stack = [expression]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, SetOperation):
+            stack.append(node.this)
+            stack.append(node.expression)
+        elif isinstance(node, Subquery):
+            stack.append(node.this)
+        elif node.is_star:
+            return True
+    return False
+
+
 class SetOperation(Expression, Query):
     arg_types = {
         "with_": False,
@@ -1048,14 +1119,31 @@ class SetOperation(Expression, Query):
 
     @property
     def named_selects(self) -> list[str]:
-        expr: Expr = self
-        while isinstance(expr, SetOperation):
-            expr = expr.this.unnest()
-        return _named_selects(expr)
+        names = []
+        stack: list[Expr] = [self]
+        by_name = False
+
+        while stack:
+            expr = stack.pop()
+            if not isinstance(expr, SetOperation):
+                names.extend(t.cast(Selectable, expr).named_selects)
+                continue
+
+            while isinstance(expr, SetOperation):
+                if expr.args.get("by_name"):
+                    by_name = True
+                    stack.append(expr.expression.unnest())
+                    stack.append(expr.this.unnest())
+                    break
+                expr = expr.this.unnest()
+            else:
+                names.extend(_named_selects(expr))
+
+        return list(dict.fromkeys(names)) if by_name else names
 
     @property
     def is_star(self) -> bool:
-        return self.this.is_star or self.expression.is_star
+        return _is_star(self)
 
     @property
     def selects(self) -> list[Expr]:
@@ -1100,6 +1188,7 @@ class Values(Expression, UDTF):
         "order": False,
         "limit": False,
         "offset": False,
+        "pivots": False,
     }
 
 
@@ -1408,7 +1497,10 @@ class Select(Expression, Query):
         except ParseError:
             expression = maybe_parse(expression, into=(Join, Expr), **parse_args)
 
-        join = expression if isinstance(expression, Join) else Join(this=expression)
+        join = expression if isinstance(expression, Join) else Join(this=expression, kind="CROSS")
+
+        if join.kind == "CROSS" and (on or using or join_type):
+            join.set("kind", None)
 
         if isinstance(join.this, Select):
             join.this.replace(join.this.subquery())
@@ -1713,7 +1805,7 @@ class Subquery(Expression, DerivedTable, Query):
 
     @property
     def is_star(self) -> bool:
-        return self.this.is_star
+        return _is_star(self)
 
     @property
     def output_name(self) -> str:
@@ -1761,6 +1853,7 @@ class Pivot(Expression):
         "identify_pivot_strings": False,
         "prefixed_pivot_columns": False,
         "pivot_column_naming": False,
+        "value_columns_first": False,
     }
 
     @property
@@ -1814,7 +1907,13 @@ class Pivot(Expression):
                 for ident in (e.expressions if isinstance(e, Tuple) else [e])
                 if isinstance(ident, Identifier)
             ]
-            outputs = [i.name for i in name_columns + value_columns]
+            # T-SQL emits the value column(s) ahead of the name column, everyone else emits them after it
+            ordered = (
+                value_columns + name_columns
+                if self.args.get("value_columns_first")
+                else name_columns + value_columns
+            )
+            outputs = [i.name for i in ordered]
         else:
             excluded = {c.output_name for c in self.find_all(Column)}
             outputs = [c.output_name for c in self.args.get("columns") or []]
@@ -1868,6 +1967,10 @@ class WindowSpec(Expression):
     }
 
 
+class PartitionByExcluding(Expression):
+    arg_types = {"expressions": True}
+
+
 class PreWhere(Expression):
     pass
 
@@ -1876,10 +1979,14 @@ class Where(Expression):
     pass
 
 
+class Optimize(Expression):
+    arg_types = {"this": True, "full": False, "where": False, "zorder": False}
+
+
 class Analyze(Expression):
     arg_types = {
         "kind": False,
-        "this": False,
+        "tables": False,
         "options": False,
         "mode": False,
         "partition": False,
@@ -1950,6 +2057,10 @@ class DropPartition(Expression):
     arg_types = {"expressions": True, "exists": False}
 
 
+class ReplaceColumns(Expression):
+    arg_types = {"expressions": True}
+
+
 class ReplacePartition(Expression):
     arg_types = {"expression": True, "source": True}
 
@@ -1981,14 +2092,17 @@ class JSONPathPart(Expression):
 
 class JSONPathFilter(JSONPathPart):
     arg_types = {"this": True}
+    _hash_raw_args = True
 
 
 class JSONPathKey(JSONPathPart):
     arg_types = {"this": True, "quoted": False}
+    _hash_raw_args = True
 
 
 class JSONPathRecursive(JSONPathPart):
     arg_types = {"this": False}
+    _hash_raw_args = True
 
 
 class JSONPathRoot(JSONPathPart):
@@ -1997,6 +2111,7 @@ class JSONPathRoot(JSONPathPart):
 
 class JSONPathScript(JSONPathPart):
     arg_types = {"this": True}
+    _hash_raw_args = True
 
 
 class JSONPathSlice(JSONPathPart):
@@ -2013,6 +2128,7 @@ class JSONPathSubscript(JSONPathPart):
 
 class JSONPathUnion(JSONPathPart):
     arg_types = {"expressions": True}
+    _hash_raw_args = True
 
 
 class JSONPathWildcard(JSONPathPart):
@@ -2105,19 +2221,49 @@ class StoredProcedure(Expression):
 
 
 class Block(Expression):
-    arg_types = {"expressions": True}
+    arg_types = {"expressions": True, "begin": False}
 
 
 class IfBlock(Expression):
     arg_types = {"this": True, "true": True, "false": False}
 
 
+class CaseStatement(Expression):
+    arg_types = {"this": False, "ifs": True, "default": False}
+
+
 class WhileBlock(Expression):
-    arg_types = {"this": True, "body": True}
+    arg_types = {"this": True, "body": True, "label": False}
+
+
+class LoopBlock(Expression):
+    arg_types = {"body": True, "label": False}
+
+
+class RepeatBlock(Expression):
+    arg_types = {"body": True, "until": True, "label": False}
+
+
+class Leave(Expression):
+    pass
+
+
+class Iterate(Expression):
+    pass
 
 
 class EndStatement(Expression):
     arg_types = {}
+
+
+# https://trino.io/docs/current/udf.html
+class FunctionSpecification(Expression):
+    arg_types = {
+        "this": True,
+        "characteristics": False,
+        "properties": False,
+        "expression": True,
+    }
 
 
 UNWRAPPED_QUERIES = (Select, SetOperation)

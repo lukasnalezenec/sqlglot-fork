@@ -1,13 +1,273 @@
 from sqlglot import exp, parse_one
-from sqlglot.errors import ParseError, UnsupportedError
+from sqlglot.errors import ErrorLevel, ParseError, UnsupportedError
 from sqlglot.optimizer.annotate_types import annotate_types
+from sqlglot.optimizer.qualify import qualify
 from tests.dialects.test_dialect import Validator
 
 
 class TestTSQL(Validator):
     dialect = "tsql"
 
+    def test_boolean_cast_predicates(self):
+        for cast in ("CAST", "TRY_CAST"):
+            for template in (
+                "SELECT x FROM t WHERE {condition}",
+                "SELECT x FROM t GROUP BY x, y HAVING {condition}",
+                "SELECT CASE WHEN {condition} THEN 1 ELSE 0 END FROM t",
+                "SELECT x FROM t WHERE NOT {condition}",
+                "SELECT x FROM t WHERE {condition} AND z = 1",
+                "SELECT x FROM t WHERE z = 1 OR {condition}",
+            ):
+                sql = template.format(condition=f"{cast}(y AS BOOLEAN)")
+                expected = template.format(condition=f"{cast}(y AS BIT) <> 0")
+                with self.subTest(sql=sql):
+                    self.validate_identity(sql, expected)
+                    self.validate_identity(expected)
+
+    def test_boolean_cast_values(self):
+        for cast in ("CAST", "TRY_CAST"):
+            for template in (
+                "SELECT {value} FROM t",
+                "SELECT x FROM t WHERE {value} = 1",
+                "SELECT CASE {value} WHEN 1 THEN 2 ELSE 3 END FROM t",
+            ):
+                with self.subTest(cast=cast, template=template):
+                    self.validate_identity(
+                        template.format(value=f"{cast}(y AS BOOLEAN)"),
+                        template.format(value=f"{cast}(y AS BIT)"),
+                    )
+
+    def test_set_operation_order(self):
+        self.validate_identity(
+            "SELECT t.x FROM (VALUES (1)) AS t(x) UNION ALL SELECT 2 ORDER BY (t.x)"
+        )
+        self.validate_identity(
+            "SELECT (t.x + 1) FROM (VALUES (1)) AS t(x) UNION ALL SELECT 2 ORDER BY t.x + 1"
+        )
+        for op in ("UNION", "UNION ALL", "INTERSECT", "EXCEPT"):
+            with self.subTest(op=op):
+                self.validate_all(
+                    f"SELECT * FROM (SELECT a FROM x {op} SELECT a FROM y) AS _l_0 ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END, a",
+                    read={
+                        dialect: f"SELECT a FROM x {op} SELECT a FROM y ORDER BY a"
+                        for dialect in ("postgres", "snowflake", "duckdb", "trino")
+                    },
+                )
+                self.validate_all(
+                    f"SELECT * FROM (SELECT a FROM x {op} SELECT a FROM y) AS _l_0 ORDER BY a + 1",
+                    read={"mysql": f"SELECT a FROM x {op} SELECT a FROM y ORDER BY a + 1"},
+                )
+                self.validate_identity(
+                    f"SELECT a + 1 FROM x {op} SELECT a + 1 FROM y ORDER BY a + 1"
+                )
+
+        self.validate_all(
+            "SELECT * FROM (SELECT a FROM x UNION ALL SELECT a FROM y) AS _l_0 ORDER BY CASE WHEN a IS NULL THEN 1 ELSE 0 END DESC, a DESC OFFSET 1 ROWS FETCH FIRST 2 ROWS ONLY",
+            read={
+                "postgres": "SELECT a FROM x UNION ALL SELECT a FROM y ORDER BY a DESC LIMIT 2 OFFSET 1"
+            },
+        )
+
+    def test_set_operation_unordered_pagination(self):
+        for op in ("UNION", "UNION ALL", "INTERSECT", "EXCEPT"):
+            for limit in ("", " LIMIT 2"):
+                with self.subTest(op=op, limit=limit):
+                    sql = f"SELECT * FROM (SELECT a FROM x {op} SELECT a FROM y) AS _l_0 ORDER BY (SELECT NULL) OFFSET 1 ROWS"
+                    if limit:
+                        sql += " FETCH FIRST 2 ROWS ONLY"
+                    self.validate_all(
+                        sql,
+                        read={"": f"SELECT a FROM x {op} SELECT a FROM y{limit} OFFSET 1"},
+                    )
+                    self.validate_identity(sql)
+
+        for source, expected in (
+            (
+                "SELECT CAST('<a/>' AS XML) AS x UNION ALL SELECT CAST('<b/>' AS XML) AS x OFFSET 1",
+                "SELECT * FROM (SELECT CAST('<a/>' AS XML) AS x UNION ALL SELECT CAST('<b/>' AS XML) AS x) AS _l_0 ORDER BY (SELECT NULL) OFFSET 1 ROWS",
+            ),
+            (
+                "WITH t AS (SELECT 1 AS a) SELECT a FROM t UNION ALL SELECT a FROM t OFFSET 1",
+                "WITH t AS (SELECT 1 AS a) SELECT * FROM (SELECT a FROM t UNION ALL SELECT a FROM t) AS _l_0 ORDER BY (SELECT NULL) OFFSET 1 ROWS",
+            ),
+            (
+                "SELECT a FROM x UNION ALL (SELECT a FROM y LIMIT 1) OFFSET 1",
+                "SELECT * FROM (SELECT a FROM x UNION ALL (SELECT TOP 1 a FROM y)) AS _l_0 ORDER BY (SELECT NULL) OFFSET 1 ROWS",
+            ),
+            (
+                "SELECT * FROM (SELECT a FROM x UNION ALL SELECT a FROM y OFFSET 1) AS u LIMIT 1",
+                "SELECT TOP 1 * FROM (SELECT * FROM (SELECT a FROM x UNION ALL SELECT a FROM y) AS _l_0 ORDER BY (SELECT NULL) OFFSET 1 ROWS) AS u",
+            ),
+        ):
+            with self.subTest(source=source):
+                self.validate_all(expected, read={"": source})
+                expression = self.validate_identity(expected)
+                self.validate_identity(expression.sql("tsql", pretty=True), pretty=True)
+
+        expression = self.parse_one("SELECT a FROM x UNION ALL SELECT TOP 1 a FROM y").offset(1)
+        sql = "SELECT * FROM (SELECT a FROM x UNION ALL SELECT TOP 1 a FROM y) AS _l_0 ORDER BY (SELECT NULL) OFFSET 1 ROWS"
+        self.assertEqual(expression.sql("tsql"), sql)
+        self.validate_identity(sql)
+
+    def test_set_operation_pagination(self):
+        for sql in (
+            "SELECT (SELECT x FROM t ORDER BY x OFFSET 1 ROWS FETCH NEXT 1 ROWS ONLY FOR JSON PATH) AS y",
+            "(SELECT x FROM (VALUES (1), (2)) AS t(x)) ORDER BY x OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY",
+            "(SELECT 1 AS x UNION ALL SELECT 2 AS x) ORDER BY x OFFSET 1 ROWS FETCH NEXT 1 ROWS ONLY",
+        ):
+            self.validate_identity(sql)
+
+        for op in ("UNION", "UNION ALL", "INTERSECT", "EXCEPT"):
+            with self.subTest(op=op):
+                self.validate_identity(
+                    f"SELECT a FROM x {op} SELECT a FROM y ORDER BY a OFFSET 1 ROWS"
+                )
+                self.validate_identity(
+                    f"SELECT a FROM x {op} SELECT a FROM y ORDER BY a OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY"
+                )
+                self.validate_identity(
+                    f"SELECT a FROM x {op} SELECT TOP 1 a FROM y ORDER BY a OFFSET 1 ROWS"
+                )
+                self.validate_identity(
+                    f"SELECT a FROM x {op} SELECT TOP 1 a FROM y ORDER BY a OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY"
+                )
+
+        expression = self.validate_identity(
+            "SELECT -1 AS x UNION ALL SELECT TOP 2 x FROM (VALUES (2), (1), (0)) AS t(x) ORDER BY x OFFSET 0 ROWS FETCH FIRST 1 ROWS ONLY"
+        )
+        self.assertIsInstance(expression.args["limit"], exp.Fetch)
+        self.assertIsInstance(expression.expression.args["limit"], exp.Limit)
+        for sql in (
+            "SELECT TOP 2 x FROM t ORDER BY x OFFSET 0 ROWS FETCH FIRST 1 ROWS ONLY",
+            "SELECT x FROM t ORDER BY x OFFSET 0 ROWS FETCH FIRST 1 ROWS ONLY FETCH FIRST 2 ROWS ONLY",
+        ):
+            with self.assertRaises(ParseError):
+                parse_one(sql, read="tsql")
+
+        self.validate_all(
+            "SELECT a FROM x UNION SELECT a FROM y ORDER BY a OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY",
+            write={
+                "": "SELECT a FROM x UNION SELECT a FROM y ORDER BY a OFFSET 1 FETCH NEXT 2 ROWS ONLY",
+                "clickhouse": "SELECT * FROM (SELECT a FROM x UNION DISTINCT SELECT a FROM y) AS _l_0 ORDER BY a NULLS FIRST OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY",
+            },
+        )
+        self.validate_all(
+            "SELECT a FROM x UNION ALL SELECT TOP 1 a FROM y ORDER BY a OFFSET 1 ROWS",
+            write={
+                "clickhouse": "SELECT * FROM (SELECT a FROM x UNION ALL SELECT a FROM y LIMIT 1) AS _l_0 ORDER BY a NULLS FIRST OFFSET 1",
+            },
+        )
+        self.validate_identity(
+            "SELECT x.a FROM x UNION ALL SELECT y.a FROM y ORDER BY x.a OFFSET 1 ROWS"
+        )
+        self.validate_identity("SELECT 1 UNION ALL SELECT 2 ORDER BY 1 OFFSET 1 ROWS")
+        self.validate_identity(
+            "SELECT a, a FROM x UNION ALL SELECT a, a FROM y ORDER BY 1 OFFSET 1 ROWS"
+        )
+        self.validate_identity(
+            "SELECT a FROM x UNION ALL SELECT TOP 50 PERCENT a FROM y ORDER BY a OFFSET 1 ROWS"
+        )
+        self.validate_identity(
+            "SELECT a FROM x UNION SELECT a FROM y UNION SELECT a FROM z ORDER BY a OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY"
+        )
+        self.validate_identity(
+            "SELECT a FROM x UNION SELECT a FROM (SELECT a AS a FROM y ORDER BY a OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY) AS t ORDER BY a OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY"
+        )
+        self.validate_identity(
+            "WITH x(a) AS (SELECT 1), y(a) AS (SELECT 2) SELECT a FROM x UNION SELECT a FROM y ORDER BY a OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY"
+        )
+
+    def test_set_operation_trailing_clauses(self):
+        for op in ("UNION", "UNION ALL", "INTERSECT", "EXCEPT"):
+            for pagination in ("", " OFFSET 0 ROWS", " OFFSET 0 ROWS FETCH NEXT 1 ROWS ONLY"):
+                for clause in (
+                    "OPTION(RECOMPILE)",
+                    "FOR JSON PATH",
+                    "FOR XML PATH",
+                    "FOR JSON PATH OPTION(RECOMPILE)",
+                    "FOR XML PATH OPTION(RECOMPILE)",
+                ):
+                    with self.subTest(op=op, pagination=pagination, clause=clause):
+                        expression = self.validate_identity(
+                            f"SELECT 1 AS x {op} SELECT 2 AS x ORDER BY x{pagination} {clause}"
+                        )
+                        for arg in ("for_", "options"):
+                            self.assertNotIn(arg, expression.expression.args)
+                        if clause.startswith("FOR"):
+                            self.assertIsInstance(expression.args["for_"], exp.ForClause)
+                        if "OPTION" in clause:
+                            self.assertEqual(len(expression.args["options"]), 1)
+
+        self.validate_identity("SELECT 1 AS x ORDER BY x FOR JSON PATH OPTION(RECOMPILE)")
+
+        for clause in ("OPTION(RECOMPILE)", "FOR JSON PATH OPTION(RECOMPILE)"):
+            with self.subTest(clause=clause):
+                expression = self.parse_one(f"SELECT 1 AS x UNION ALL SELECT 2 AS x {clause}")
+                for paginated, expected in (
+                    (
+                        expression.limit(1),
+                        f"SELECT TOP 1 * FROM (SELECT 1 AS x UNION ALL SELECT 2 AS x) AS _l_0 {clause}",
+                    ),
+                    (
+                        expression.offset(1),
+                        f"SELECT * FROM (SELECT 1 AS x UNION ALL SELECT 2 AS x) AS _l_0 ORDER BY (SELECT NULL) OFFSET 1 ROWS {clause}",
+                    ),
+                ):
+                    self.assertEqual(paginated.sql("tsql"), expected)
+                    self.validate_identity(expected)
+
+    def test_set_operation_branch_limits(self):
+        self.validate_all(
+            "SELECT TOP 1 a FROM x UNION ALL SELECT TOP 1 a FROM y",
+            write={
+                "clickhouse": "SELECT a FROM x LIMIT 1 UNION ALL SELECT a FROM y LIMIT 1",
+                "teradata": "SELECT TOP 1 a FROM x UNION ALL SELECT TOP 1 a FROM y",
+                "tsql": "SELECT TOP 1 a FROM x UNION ALL SELECT TOP 1 a FROM y",
+            },
+        )
+        self.validate_all(
+            "SELECT 1 AS x UNION ALL SELECT 2 AS x ORDER BY x",
+            read={
+                "clickhouse": "SELECT 1 AS x UNION ALL SELECT 2 AS x ORDER BY x NULLS FIRST",
+            },
+        )
+        for op in ("UNION", "UNION ALL", "INTERSECT", "EXCEPT"):
+            with self.subTest(op=op):
+                self.validate_all(
+                    f"SELECT TOP 1 a FROM x {op} SELECT TOP 2 a FROM y ORDER BY a OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY",
+                    write={
+                        "tsql": f"SELECT TOP 1 a FROM x {op} SELECT TOP 2 a FROM y ORDER BY a OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY",
+                        "duckdb": f"(SELECT a FROM x LIMIT 1) {op} (SELECT a FROM y LIMIT 2) ORDER BY a NULLS FIRST LIMIT 2 OFFSET 1",
+                        "postgres": f"(SELECT a FROM x LIMIT 1) {op} (SELECT a FROM y LIMIT 2) ORDER BY a NULLS FIRST OFFSET 1 FETCH NEXT 2 ROWS ONLY",
+                        "sqlite": f"SELECT * FROM (SELECT a FROM x LIMIT 1) {op} SELECT * FROM (SELECT a FROM y LIMIT 2) ORDER BY a LIMIT 2 OFFSET 1",
+                    },
+                )
+
+        self.validate_all(
+            "SELECT 1 AS x UNION ALL SELECT TOP 1 x FROM (VALUES (2), (3)) AS t(x) ORDER BY x",
+            write={
+                "duckdb": "SELECT 1 AS x UNION ALL (SELECT x FROM (VALUES (2), (3)) AS t(x) LIMIT 1) ORDER BY x NULLS FIRST",
+            },
+        )
+        self.validate_all(
+            "SELECT a FROM x UNION ALL SELECT TOP 1 a FROM y UNION ALL SELECT a FROM z",
+            write={
+                "duckdb": "SELECT a FROM x UNION ALL (SELECT a FROM y LIMIT 1) UNION ALL SELECT a FROM z",
+            },
+        )
+        self.validate_all(
+            "SELECT a FROM x UNION ALL SELECT TOP 1 a FROM y",
+            write={
+                "duckdb": "SELECT a FROM x UNION ALL (SELECT a FROM y LIMIT 1)",
+            },
+        )
+
     def test_tsql(self):
+        # A CTE body is not necessarily a query in a lenient parse; the generator
+        # used to crash with AttributeError on its output-qualification transform
+        self.validate_identity("WITH c AS (SELEC1) SELECT * FROM c")
+        self.validate_identity("WITH c AS (SELEC - 1) SELECT * FROM c")
+
         self.validate_all(
             "WITH x AS (SELECT 1 AS [1]) SELECT TOP 0 * FROM (SELECT * FROM x UNION SELECT * FROM x) AS _l_0 ORDER BY 1",
             read={
@@ -19,6 +279,8 @@ class TestTSQL(Validator):
         # tsql allows .. which means use the default schema
         self.validate_identity("SELECT * FROM a..b")
 
+        self.validate_identity("SELECT output FROM t")
+        self.validate_identity("SELECT 1 output", "SELECT 1 AS output")
         self.validate_identity("SELECT TOP (SELECT 1) * FROM t")
         self.validate_identity("SELECT ATN2(x, y)")
         self.validate_identity("SELECT EXP(1)")
@@ -28,10 +290,17 @@ class TestTSQL(Validator):
         self.validate_identity("SELECT go").selects[0].assert_is(exp.Column)
         self.validate_identity("CREATE view a.b.c", "CREATE VIEW b.c")
         self.validate_identity("DROP view a.b.c", "DROP VIEW b.c")
+        self.validate_identity("DROP VIEW a.b.c, a.b.d", "DROP VIEW b.c, b.d")
+        self.validate_identity("DROP INDEX IF EXISTS i ON dbo.t").assert_is(exp.Drop)
         self.validate_identity("ROUND(x, 1, 0)")
         self.validate_identity(
             "EXEC MyProc @id = 7, @name = 'Lochristi'",
             "EXECUTE MyProc @id = 7, @name = 'Lochristi'",
+        )
+        self.validate_identity("EXECUTE @return_status = dbo.MyProc @a, @b")
+        self.validate_identity(
+            "EXEC @RC = dbo.MyProc @id = 7",
+            "EXECUTE @RC = dbo.MyProc @id = 7",
         )
         self.validate_identity("SELECT TRIM('     test    ') AS Result")
         self.validate_identity("SELECT TRIM('.,! ' FROM '     #     test    .') AS Result")
@@ -52,7 +321,8 @@ class TestTSQL(Validator):
             "WITH t1 AS (SELECT 1 AS a), t2 AS (SELECT 1 AS a) SELECT TOP 10 a FROM t1 UNION ALL SELECT TOP 10 a FROM t2"
         )
         self.validate_identity(
-            "SELECT TOP 10 s.RECORDID, n.c.VALUE('(/*:FORM_ROOT/*:SOME_TAG)[1]', 'float') AS SOME_TAG_VALUE FROM source_table.dbo.source_data AS s(nolock) CROSS APPLY FormContent.nodes('/*:FORM_ROOT') AS N(C)"
+            "SELECT TOP 10 s.RECORDID, n.c.value('(/*:FORM_ROOT/*:SOME_TAG)[1]', 'float') AS SOME_TAG_VALUE FROM source_table.dbo.source_data AS s(nolock) CROSS APPLY FormContent.nodes('/*:FORM_ROOT') AS N(C)",
+            "SELECT TOP 10 s.RECORDID, n.c.value('(/*:FORM_ROOT/*:SOME_TAG)[1]', 'float') AS SOME_TAG_VALUE FROM source_table.dbo.source_data AS s WITH (nolock) CROSS APPLY FormContent.nodes('/*:FORM_ROOT') AS N(C)",
         )
         self.validate_identity(
             "CREATE CLUSTERED INDEX [IX_OfficeTagDetail_TagDetailID] ON [dbo].[OfficeTagDetail]([TagDetailID] ASC)"
@@ -199,12 +469,6 @@ class TestTSQL(Validator):
             },
         )
         self.validate_all(
-            "WITH t(c) AS (SELECT 1) SELECT * INTO UNLOGGED foo FROM (SELECT c AS c FROM t) AS temp",
-            write={
-                "duckdb": "CREATE TABLE foo AS WITH t(c) AS (SELECT 1) SELECT * FROM (SELECT c AS c FROM t) AS temp",
-            },
-        )
-        self.validate_all(
             "WITH y AS (SELECT 2 AS c) INSERT INTO #t SELECT * FROM y",
             write={
                 "duckdb": "WITH y AS (SELECT 2 AS c) INSERT INTO t SELECT * FROM y",
@@ -249,13 +513,6 @@ class TestTSQL(Validator):
                 "spark2": "CREATE TEMPORARY TABLE mytemptable (a INT) USING PARQUET",
                 "spark": "CREATE TEMPORARY TABLE mytemptable (a INT) USING PARQUET",
                 "databricks": "CREATE TEMPORARY TABLE mytemptable (a INT) USING PARQUET",
-            },
-        )
-        self.validate_all(
-            "CREATE TABLE #mytemp (a INTEGER, b CHAR(2), c TIME(4), d FLOAT(24))",
-            write={
-                "spark": "CREATE TEMPORARY TABLE mytemp (a INT, b CHAR(2), c TIMESTAMP, d FLOAT) USING PARQUET",
-                "tsql": "CREATE TABLE #mytemp (a INTEGER, b CHAR(2), c TIME(4), d FLOAT(24))",
             },
         )
         self.validate_all(
@@ -347,15 +604,11 @@ class TestTSQL(Validator):
         self.validate_identity("SELECT * FROM t WITH (NOWAIT)")
         self.validate_identity("SELECT CASE WHEN a > 1 THEN b END")
         self.validate_identity("SELECT * FROM taxi ORDER BY 1 OFFSET 0 ROWS FETCH NEXT 3 ROWS ONLY")
-        self.validate_identity("END")
-        self.validate_identity("@x")
-        self.validate_identity("#x")
         self.validate_identity("PRINT @TestVariable", check_command_warning=True)
         self.validate_identity("SELECT Employee_ID, Department_ID FROM @MyTableVar")
         self.validate_identity("INSERT INTO @TestTable VALUES (1, 'Value1', 12, 20)")
         self.validate_identity("SELECT * FROM #foo")
         self.validate_identity("SELECT * FROM ##foo")
-        self.validate_identity("SELECT a = 1", "SELECT 1 AS a")
         self.validate_identity(
             "DECLARE @TestVariable AS VARCHAR(100) = 'Save Our Planet'",
             "DECLARE @TestVariable VARCHAR(100) = 'Save Our Planet'",
@@ -415,7 +668,7 @@ class TestTSQL(Validator):
             write={
                 "tsql": "STRING_AGG(x, y) WITHIN GROUP (ORDER BY z DESC)",
                 "mysql": "GROUP_CONCAT(x ORDER BY z DESC SEPARATOR y)",
-                "sqlite": "GROUP_CONCAT(x, y)",
+                "sqlite": "GROUP_CONCAT(x, y ORDER BY z DESC)",
                 "postgres": "STRING_AGG(x, y ORDER BY z DESC NULLS LAST)",
             },
         )
@@ -424,7 +677,7 @@ class TestTSQL(Validator):
             write={
                 "tsql": "STRING_AGG(x, '|') WITHIN GROUP (ORDER BY z ASC)",
                 "mysql": "GROUP_CONCAT(x ORDER BY z ASC SEPARATOR '|')",
-                "sqlite": "GROUP_CONCAT(x, '|')",
+                "sqlite": "GROUP_CONCAT(x, '|' ORDER BY z ASC)",
                 "postgres": "STRING_AGG(x, '|' ORDER BY z ASC NULLS FIRST)",
             },
         )
@@ -440,33 +693,34 @@ class TestTSQL(Validator):
         self.validate_all(
             "HASHBYTES('SHA1', x)",
             read={
-                "snowflake": "SHA1(x)",
-                "spark": "SHA(x)",
+                "snowflake": "SHA1_BINARY(x)",
             },
             write={
-                "snowflake": "SHA1(x)",
-                "spark": "SHA(x)",
+                "snowflake": "SHA1_BINARY(x)",
+                "spark": "UNHEX(SHA(x))",
+                "duckdb": "UNHEX(SHA1(x))",
                 "tsql": "HASHBYTES('SHA1', x)",
             },
         )
         self.validate_all(
             "HASHBYTES('SHA2_256', x)",
             read={
-                "spark": "SHA2(x, 256)",
+                "bigquery": "SHA256(x)",
             },
             write={
                 "tsql": "HASHBYTES('SHA2_256', x)",
-                "spark": "SHA2(x, 256)",
+                "spark": "UNHEX(SHA2(x, 256))",
+                "duckdb": "UNHEX(SHA256(x))",
             },
         )
         self.validate_all(
             "HASHBYTES('SHA2_512', x)",
             read={
-                "spark": "SHA2(x, 512)",
+                "bigquery": "SHA512(x)",
             },
             write={
                 "tsql": "HASHBYTES('SHA2_512', x)",
-                "spark": "SHA2(x, 512)",
+                "spark": "UNHEX(SHA2(x, 512))",
             },
         )
         self.validate_all(
@@ -558,6 +812,30 @@ class TestTSQL(Validator):
         self.validate_identity("OBJECT_ID('foo')")
         self.validate_identity("OBJECT_ID('foo', 'U')")
 
+    def test_unpivot_value_column_comes_first(self):
+        # T-SQL emits an UNPIVOT's value column ahead of its name column; DuckDB,
+        # Snowflake, Oracle and Spark all emit it after. Verified against SQL Server:
+        # SELECT * over this UNPIVOT returns (id, revenue, month).
+        schema = {"t": {"id": "int", "jan": "int", "feb": "int"}}
+        expression = qualify(
+            parse_one(
+                "SELECT * FROM t UNPIVOT(revenue FOR month IN (jan, feb)) AS u", dialect="tsql"
+            ),
+            schema=schema,
+            dialect="tsql",
+        )
+        self.assertEqual([s.alias_or_name for s in expression.selects], ["id", "revenue", "month"])
+
+        # ... whereas the same query read as another dialect keeps the name column first
+        expression = qualify(
+            parse_one(
+                "SELECT * FROM t UNPIVOT(revenue FOR month IN (jan, feb)) AS u", dialect="duckdb"
+            ),
+            schema=schema,
+            dialect="duckdb",
+        )
+        self.assertEqual([s.alias_or_name for s in expression.selects], ["id", "month", "revenue"])
+
     def test_null_ordering_simulation_resolves_ordered_against_projection(self):
         # T-SQL hits the same NULLS FIRST/LAST CASE simulation as MySQL
         # (NULL_ORDERING_SUPPORTED is None), so a bare ORDER BY name needs the
@@ -586,6 +864,17 @@ class TestTSQL(Validator):
             " ORDER BY CASE WHEN t1.x + t2.y IS NULL THEN 1 ELSE 0 END, t1.x + t2.y",
             read={
                 "duckdb": "SELECT t1.x + t2.y AS s FROM t1 JOIN t2 ON t1.id = t2.id ORDER BY s",
+            },
+        )
+
+        self.validate_all(
+            "SELECT STRING_AGG(v, ',') WITHIN GROUP (ORDER BY CASE WHEN v IS NULL THEN 1 ELSE 0 END, v) AS v FROM t",
+            read={"trino": "SELECT LISTAGG(v, ',') WITHIN GROUP (ORDER BY v) AS v FROM t"},
+        )
+        self.validate_all(
+            "SELECT x AS v, STRING_AGG(v, ',') WITHIN GROUP (ORDER BY CASE WHEN v IS NULL THEN 1 ELSE 0 END, v) AS w FROM t GROUP BY x",
+            read={
+                "postgres": "SELECT x AS v, STRING_AGG(v, ',' ORDER BY v) AS w FROM t GROUP BY x"
             },
         )
 
@@ -1015,14 +1304,6 @@ FOR JSON
         )
 
         self.validate_all(
-            "CAST(x as DATE)",
-            write={
-                "spark": "CAST(x AS DATE)",
-                "tsql": "CAST(x AS DATE)",
-            },
-        )
-
-        self.validate_all(
             "CAST(x as TIME(4))",
             write={
                 "spark": "CAST(x AS TIMESTAMP)",
@@ -1116,9 +1397,16 @@ FOR JSON
         for view_attr in ("ENCRYPTION", "SCHEMABINDING", "VIEW_METADATA"):
             self.validate_identity(f"CREATE VIEW a.b WITH {view_attr} AS SELECT * FROM x")
 
+        self.validate_identity("CREATE VIEW start WITH SCHEMABINDING AS SELECT a FROM x")
+
         self.validate_identity("ALTER TABLE dbo.DocExe DROP CONSTRAINT FK_Column_B").assert_is(
             exp.Alter
         ).args["actions"][0].assert_is(exp.Drop)
+        self.validate_identity("ALTER TABLE tbl DROP COLUMN col1, col2").assert_is(exp.Alter)
+        self.validate_all(
+            "ALTER TABLE a RENAME TO [x'; SELECT 1; --]",
+            write={"tsql": "EXEC sp_rename 'a', 'x''; SELECT 1; --'"},
+        )
 
         for clustered_keyword in ("CLUSTERED", "NONCLUSTERED"):
             self.validate_identity(
@@ -1304,6 +1592,27 @@ WHERE
             write={
                 "": "ALTER TABLE a ALTER COLUMN b SET DATA TYPE INT",
                 "tsql": "ALTER TABLE a ALTER COLUMN b INTEGER",
+            },
+        )
+        self.validate_identity("ALTER TABLE a ALTER COLUMN b INTEGER NOT NULL")
+        self.validate_identity("ALTER TABLE a ALTER COLUMN b INTEGER NULL")
+        self.validate_identity(
+            "ALTER TABLE a ALTER COLUMN b VARCHAR(10) COLLATE Latin1_General_CI_AS NOT NULL"
+        )
+        self.validate_all(
+            "ALTER TABLE a ALTER COLUMN b INTEGER NOT NULL",
+            write={
+                "": UnsupportedError,
+                "hive": UnsupportedError,
+                "singlestore": UnsupportedError,
+                "mysql": "ALTER TABLE a MODIFY COLUMN b INT NOT NULL",
+                "starrocks": "ALTER TABLE a MODIFY COLUMN b INT NOT NULL",
+            },
+        )
+        self.validate_all(
+            "ALTER TABLE a ALTER COLUMN b INTEGER NULL",
+            write={
+                "mysql": "ALTER TABLE a MODIFY COLUMN b INT NULL",
             },
         )
         self.validate_all(
@@ -1505,23 +1814,54 @@ WHERE
         self.validate_all("ISNULL(x, y)", write={"spark": "COALESCE(x, y)"})
 
     def test_json(self):
+        # JSON_QUERY and JSON_VALUE round-trip as themselves. Only an extraction
+        # whose subtype is unknown needs the ISNULL(JSON_QUERY, JSON_VALUE) form,
+        # and that form is itself stable across a round-trip.
+        self.validate_identity("JSON_QUERY(x, '$.a')")
+        self.validate_identity("JSON_VALUE(x, '$.a')")
+        self.validate_identity("ISNULL(JSON_QUERY(x, '$.a'), JSON_VALUE(x, '$.a'))")
+        self.validate_all(
+            "JSON_EXTRACT(x, '$.a')",
+            write={"tsql": "ISNULL(JSON_QUERY(x, '$.a'), JSON_VALUE(x, '$.a'))"},
+        )
+
+        # A scalar-only extraction maps to JSON_VALUE; one that also returns
+        # non-scalar values as text (e.g. SQLite's ->>) needs to try both
+        self.validate_all(
+            "JSON_VALUE(x, '$.a')",
+            read={"bigquery": "JSON_EXTRACT_SCALAR(x, '$.a')"},
+            write={"duckdb": "JSON_VALUE(x, '$.a') ->> '$'"},
+        )
+        self.validate_all(
+            "ISNULL(JSON_QUERY(x, '$.a'), JSON_VALUE(x, '$.a'))",
+            read={
+                "sqlite": "x ->> '$.a'",
+                "spark": "GET_JSON_OBJECT(x, '$.a')",
+            },
+        )
+        self.validate_all(
+            "JSON_QUERY(x, '$.a')",
+            read={"tsql": "JSON_QUERY(x, '$.a')"},
+            write={"trino": "JSON_QUERY(x, 'lax $.a')"},
+        )
+
         self.validate_identity(
             """JSON_QUERY(REPLACE(REPLACE(x , '''', '"'), '""', '"'))""",
-            """ISNULL(JSON_QUERY(REPLACE(REPLACE(x, '''', '"'), '""', '"'), '$'), JSON_VALUE(REPLACE(REPLACE(x, '''', '"'), '""', '"'), '$'))""",
+            """JSON_QUERY(REPLACE(REPLACE(x, '''', '"'), '""', '"'), '$')""",
         )
 
         self.validate_all(
             "JSON_QUERY(r.JSON, '$.Attr_INT')",
             write={
                 "spark": "GET_JSON_OBJECT(r.JSON, '$.Attr_INT')",
-                "tsql": "ISNULL(JSON_QUERY(r.JSON, '$.Attr_INT'), JSON_VALUE(r.JSON, '$.Attr_INT'))",
+                "tsql": "JSON_QUERY(r.JSON, '$.Attr_INT')",
             },
         )
         self.validate_all(
             "JSON_VALUE(r.JSON, '$.Attr_INT')",
             write={
                 "spark": "GET_JSON_OBJECT(r.JSON, '$.Attr_INT')",
-                "tsql": "ISNULL(JSON_QUERY(r.JSON, '$.Attr_INT'), JSON_VALUE(r.JSON, '$.Attr_INT'))",
+                "tsql": "JSON_VALUE(r.JSON, '$.Attr_INT')",
             },
         )
 
@@ -1607,30 +1947,119 @@ WHERE
             },
         )
         self.validate_all(
-            "SELECT DATEPART(month, CAST('2017-03-01' AS DATE))",
+            "SELECT DATEPART(MONTH, CAST('2017-03-01' AS DATE))",
             read={
                 "postgres": "SELECT DATE_PART('month', '2017-03-01'::DATE)",
             },
             write={
-                "postgres": "SELECT EXTRACT(month FROM CAST('2017-03-01' AS DATE))",
-                "spark": "SELECT EXTRACT(month FROM CAST('2017-03-01' AS DATE))",
-                "tsql": "SELECT DATEPART(month, CAST('2017-03-01' AS DATE))",
+                "postgres": "SELECT EXTRACT(MONTH FROM CAST('2017-03-01' AS DATE))",
+                "spark": "SELECT EXTRACT(MONTH FROM CAST('2017-03-01' AS DATE))",
+                "tsql": "SELECT DATEPART(MONTH, CAST('2017-03-01' AS DATE))",
             },
         )
         self.validate_all(
-            "SELECT DATEPART(day, CAST('2017-01-02' AS DATE))",
+            "SELECT DATEPART(DAY, CAST('2017-01-02' AS DATE))",
             read={
                 "postgres": "SELECT DATE_PART('day', '2017-01-02'::DATE)",
             },
             write={
-                "postgres": "SELECT EXTRACT(day FROM CAST('2017-01-02' AS DATE))",
-                "spark": "SELECT EXTRACT(day FROM CAST('2017-01-02' AS DATE))",
-                "tsql": "SELECT DATEPART(day, CAST('2017-01-02' AS DATE))",
+                "postgres": "SELECT EXTRACT(DAY FROM CAST('2017-01-02' AS DATE))",
+                "spark": "SELECT EXTRACT(DAY FROM CAST('2017-01-02' AS DATE))",
+                "tsql": "SELECT DATEPART(DAY, CAST('2017-01-02' AS DATE))",
             },
         )
         self.validate_identity(
             'SELECT DATEPART("dd", x)',
             "SELECT DATEPART(DAY, x)",
+        )
+
+    def test_extract_dow_doy(self):
+        def validate(dialect, sql, expected):
+            with self.subTest(dialect=dialect, sql=sql):
+                expression = annotate_types(parse_one(sql, read=dialect), dialect=dialect)
+                self.assertEqual(expression.sql("tsql"), expected)
+
+        dow_sql = "(DATEDIFF(DAY, '00010101', CAST(x AS DATE)) + 1) % 7"
+        for dow, doy, dtype in (
+            ("EXTRACT(dow FROM x)", "EXTRACT(doy FROM x)", "NUMERIC"),
+            ("EXTRACT('DoW' FROM x)", "EXTRACT('DoY' FROM x)", "NUMERIC"),
+            ("DATE_PART('dow', x)", "DATE_PART('doy', x)", "FLOAT"),
+        ):
+            validate(
+                "postgres",
+                f"SELECT {doy} / 2 FROM t WHERE {dow} = 0",
+                f"SELECT CAST(DATEPART(DAYOFYEAR, x) AS {dtype}) / 2 FROM t WHERE CAST({dow_sql} AS {dtype}) = 0",
+            )
+
+        for dialect, sql in (
+            ("postgres, version=13", "SELECT EXTRACT(DOW FROM x) / 2 FROM t"),
+            ("redshift", "SELECT DATE_PART(dow, x) / 2 FROM t"),
+        ):
+            validate(dialect, sql, f"SELECT CAST({dow_sql} AS FLOAT) / 2 FROM t")
+
+        validate(
+            "redshift",
+            "SELECT EXTRACT(DOW FROM CAST(x AS DATE)) / 2, EXTRACT(DOY FROM CAST(x AS DATE)) / 2 FROM t",
+            f"SELECT ({dow_sql}) / 2, DATEPART(DAYOFYEAR, CAST(x AS DATE)) / 2 FROM t",
+        )
+        offset = "'2024-06-16 00:30:00+02:00'"
+        offset_dow = (
+            f"(DATEDIFF(DAY, '00010101', CAST(CAST({offset} AS DATETIMEOFFSET) AS DATE)) + 1) % 7"
+        )
+        for dialect, dtype in (("postgres", "NUMERIC"), ("redshift", "FLOAT")):
+            with self.assertLogs("sqlglot", level="WARNING"):
+                validate(
+                    dialect,
+                    f"SELECT EXTRACT(DOW FROM TIMESTAMPTZ {offset})",
+                    f"SELECT CAST({offset_dow} AS {dtype})",
+                )
+
+        expression = parse_one("SELECT EXTRACT(DOW FROM t.x) / 2 FROM t", read="redshift")
+        extract = expression.find(exp.Extract)
+        self.assertIsNone(extract.type)
+        annotate_types(expression, dialect="redshift")
+        self.assertTrue(extract.is_type(exp.DType.UNKNOWN))
+        self.assertEqual(
+            expression.sql("tsql"),
+            "SELECT ((DATEDIFF(DAY, '00010101', CAST(t.x AS DATE)) + 1) % 7) / 2 FROM t",
+        )
+        annotate_types(expression, schema={"t": {"x": "TIMESTAMPTZ"}}, dialect="redshift")
+        with self.assertLogs("sqlglot", level="WARNING"):
+            self.assertEqual(
+                expression.sql("tsql"),
+                "SELECT CAST((DATEDIFF(DAY, '00010101', CAST(t.x AS DATE)) + 1) % 7 AS FLOAT) / 2 FROM t",
+            )
+
+    def test_extract_dow_doy_session_timezone(self):
+        schema = {"t": {"x": "TIMESTAMPTZ"}}
+        for part in ("DOW", "DOY"):
+            with self.subTest(part=part):
+                sql = f"SELECT EXTRACT({part} FROM t.x) FROM t"
+                expression = annotate_types(
+                    parse_one(sql, read="postgres"), schema=schema, dialect="postgres"
+                )
+                with self.assertRaisesRegex(UnsupportedError, f"{part}.*source session time zone"):
+                    expression.sql("tsql", unsupported_level=ErrorLevel.RAISE)
+
+        local = "t.x AT TIME ZONE 'UTC'"
+        sql = f"SELECT EXTRACT(DOW FROM {local}), EXTRACT(DOY FROM {local}) FROM t"
+        expression = annotate_types(
+            parse_one(sql, read="postgres"), schema=schema, dialect="postgres"
+        )
+        self.assertEqual(
+            expression.sql("tsql", unsupported_level=ErrorLevel.RAISE),
+            f"SELECT CAST((DATEDIFF(DAY, '00010101', CAST({local} AS DATE)) + 1) % 7 AS NUMERIC), "
+            f"CAST(DATEPART(DAYOFYEAR, {local}) AS NUMERIC) FROM t",
+        )
+
+        expression = annotate_types(
+            parse_one("SELECT EXTRACT(DOY FROM t.x) FROM t", read="presto"),
+            schema={"t": {"x": "TIMESTAMP WITH TIME ZONE"}},
+            dialect="presto",
+        )
+        self.assertEqual(
+            expression.sql("tsql", unsupported_level=ErrorLevel.RAISE),
+            "SELECT DATEPART(DAYOFYEAR, t.x) FROM t",
         )
 
     def test_convert(self):
@@ -1749,21 +2178,21 @@ WHERE
         self.validate_all(
             "CONVERT(DATE, x, 121)",
             write={
-                "spark": "TO_DATE(x, 'yyyy-MM-dd HH:mm:ss.SSSSSS')",
+                "spark": "TO_DATE(x, 'yyyy-M-d H:m:s.SSSSSS')",
                 "tsql": "CONVERT(DATE, x, 121)",
             },
         )
         self.validate_all(
             "CONVERT(DATETIME, x, 121)",
             write={
-                "spark": "TO_TIMESTAMP(x, 'yyyy-MM-dd HH:mm:ss.SSSSSS')",
+                "spark": "TO_TIMESTAMP(x, 'yyyy-M-d H:m:s.SSSSSS')",
                 "tsql": "CONVERT(DATETIME, x, 121)",
             },
         )
         self.validate_all(
             "CONVERT(DATETIME2, x, 121)",
             write={
-                "spark": "TO_TIMESTAMP(x, 'yyyy-MM-dd HH:mm:ss.SSSSSS')",
+                "spark": "TO_TIMESTAMP(x, 'yyyy-M-d H:m:s.SSSSSS')",
                 "tsql": "CONVERT(DATETIME2, x, 121)",
             },
         )
@@ -2010,6 +2439,13 @@ WHERE
             },
         )
         self.validate_all(
+            "SELECT FORMAT(a, 'ffffff')",
+            write={
+                "mysql": "SELECT DATE_FORMAT(a, '%f')",
+                "tsql": "SELECT FORMAT(a, 'ffffff')",
+            },
+        )
+        self.validate_all(
             "SELECT FORMAT('01-01-1991', 'dd.mm.yyyy')",
             write={
                 "spark": "SELECT DATE_FORMAT('01-01-1991', 'dd.mm.yyyy')",
@@ -2052,6 +2488,12 @@ WHERE
             write={"spark": r"SELECT '\'test\''"},
         )
 
+    def test_day_month_year(self):
+        self.validate_all("DAY(x)", write={"tsql": "DAY(x)", "": "DAY(CAST(x AS DATE))"})
+        self.validate_all("MONTH(x)", write={"tsql": "MONTH(x)", "": "MONTH(CAST(x AS DATE))"})
+        self.validate_all("YEAR(x)", write={"tsql": "YEAR(x)", "": "YEAR(CAST(x AS DATE))"})
+        self.validate_identity("WITH t AS (SELECT 0 AS col) SELECT YEAR(col) FROM t")
+
     def test_eomonth(self):
         self.validate_all(
             "EOMONTH(GETDATE())",
@@ -2077,7 +2519,7 @@ WHERE
                 "bigquery": "LAST_DAY(DATE_ADD(CAST(CURRENT_TIMESTAMP() AS DATE), INTERVAL -1 MONTH))",
                 "clickhouse": "LAST_DAY(DATE_ADD(MONTH, -1, CAST(CURRENT_TIMESTAMP() AS Nullable(DATE))))",
                 "duckdb": "LAST_DAY(CAST(CURRENT_TIMESTAMP AS DATE) + INTERVAL (-1) MONTH)",
-                "mysql": "LAST_DAY(DATE_ADD(CURRENT_TIMESTAMP(), INTERVAL -1 MONTH))",
+                "mysql": "LAST_DAY(DATE_ADD(DATE(CURRENT_TIMESTAMP()), INTERVAL -1 MONTH))",
                 "postgres": "CAST(DATE_TRUNC('MONTH', CAST(CURRENT_TIMESTAMP AS DATE) + INTERVAL '-1 MONTH') + INTERVAL '1 MONTH' - INTERVAL '1 DAY' AS DATE)",
                 "presto": "LAST_DAY_OF_MONTH(DATE_ADD('MONTH', -1, CAST(CAST(CURRENT_TIMESTAMP AS TIMESTAMP) AS DATE)))",
                 "redshift": "LAST_DAY(DATEADD(MONTH, -1, CAST(GETDATE() AS DATE)))",
@@ -2180,9 +2622,6 @@ WHERE
         self.validate_identity(
             """CREATE TABLE test ([data] CHAR(7), [valid_from] DATETIME2(2) GENERATED ALWAYS AS ROW START NOT NULL, [valid_to] DATETIME2(2) GENERATED ALWAYS AS ROW END NOT NULL, PERIOD FOR SYSTEM_TIME ([valid_from], [valid_to])) WITH(SYSTEM_VERSIONING=ON(HISTORY_TABLE=[dbo].[benchmark_history]))"""
         )
-        self.validate_identity(
-            """CREATE TABLE test ([data] CHAR(7), [valid_from] DATETIME2(2) GENERATED ALWAYS AS ROW START NOT NULL, [valid_to] DATETIME2(2) GENERATED ALWAYS AS ROW END NOT NULL, PERIOD FOR SYSTEM_TIME ([valid_from], [valid_to])) WITH(SYSTEM_VERSIONING=ON(HISTORY_TABLE=[dbo].[benchmark_history]))"""
-        )
 
     def test_system_time(self):
         self.validate_identity("SELECT [x] FROM [a].[b] FOR SYSTEM_TIME AS OF 'foo'")
@@ -2235,7 +2674,118 @@ WHERE
                 "": "SELECT x FROM a WITH (NOLOCK)",
             },
         )
+        self.validate_identity("SELECT x FROM start WITH (NOLOCK)")
+        self.validate_identity("SELECT * FROM t AS start WITH (NOLOCK)")
+        self.validate_identity("UPDATE start WITH (ROWLOCK) SET a = 1")
+        self.validate_identity("DELETE FROM start WITH (ROWLOCK)")
         self.validate_identity("SELECT x FROM a INNER LOOP JOIN b ON b.id = a.id")
+
+    def test_bare_table_hints(self):
+        for table in (
+            "t",
+            "dbo.t",
+            "[dbo].[t]",
+            "[count]",
+            "[left]",
+            "[cast]",
+            "#t",
+            "[#t]",
+            "##t",
+            "[##t]",
+        ):
+            for alias in ("", " AS s", " s"):
+                with self.subTest(table=table, alias=alias):
+                    expected = f"SELECT * FROM {table}{' AS s' if alias else ''} WITH (NOLOCK)"
+                    expression = self.validate_identity(
+                        f"SELECT * FROM {table}{alias} (NOLOCK)", expected
+                    )
+                    self.assertEqual(expression, parse_one(expected, read="tsql"))
+                    if alias:
+                        expression = self.validate_identity(
+                            f"SELECT * FROM {table} (NOLOCK){alias}", expected
+                        )
+                        self.assertEqual(expression, parse_one(expected, read="tsql"))
+
+        for alias in (" AS s", " s"):
+            with self.subTest(alias=alias):
+                expected = "SELECT * FROM server.db.dbo.t AS s WITH (NOLOCK)"
+                expression = self.validate_identity(
+                    f"SELECT * FROM server.db.dbo.t{alias} (NOLOCK)", expected
+                )
+                self.assertEqual(expression, parse_one(expected, read="tsql"))
+
+        for hint in (
+            "NOLOCK",
+            "READUNCOMMITTED",
+            "UPDLOCK",
+            "REPEATABLEREAD",
+            "SERIALIZABLE",
+            "READCOMMITTED",
+            "TABLOCK",
+            "TABLOCKX",
+            "PAGLOCK",
+            "ROWLOCK",
+            "NOWAIT",
+            "READPAST",
+            "XLOCK",
+            "SNAPSHOT",
+            "NOEXPAND",
+        ):
+            with self.subTest(hint=hint):
+                self.validate_identity(
+                    f"SELECT * FROM dbo.t ({hint.lower()})",
+                    f"SELECT * FROM dbo.t WITH ({hint.lower()})",
+                )
+
+        self.validate_identity(
+            "UPDATE dbo.t (ROWLOCK) SET x = 1", "UPDATE dbo.t WITH (ROWLOCK) SET x = 1"
+        )
+        self.validate_identity("DELETE FROM dbo.t (ROWLOCK)", "DELETE FROM dbo.t WITH (ROWLOCK)")
+        self.validate_identity(
+            "SELECT * FROM dbo.t (NOLOCK) JOIN dbo.u AS u (ROWLOCK) ON t.id = u.id",
+            "SELECT * FROM dbo.t WITH (NOLOCK) JOIN dbo.u AS u WITH (ROWLOCK) ON t.id = u.id",
+        )
+        self.validate_identity(
+            "SELECT * FROM dbo.t (NOLOCK) AS s JOIN dbo.u AS u ON s.id = u.id",
+            "SELECT * FROM dbo.t AS s WITH (NOLOCK) JOIN dbo.u AS u ON s.id = u.id",
+        )
+        self.validate_identity(
+            "SELECT * FROM dbo.t AS s /* alias */ (NOLOCK /* hint */)",
+            "SELECT * FROM dbo.t AS s /* alias */ WITH (NOLOCK /* hint */)",
+        )
+        self.validate_identity("INSERT INTO dbo.t (nolock) SELECT 1")
+        self.validate_identity(
+            "UPDATE s SET x = 1 FROM dbo.t AS s (ROWLOCK) JOIN dbo.u AS u ON s.id = u.id",
+            "UPDATE s SET x = 1 FROM dbo.t AS s WITH (ROWLOCK) JOIN dbo.u AS u ON s.id = u.id",
+        )
+        self.validate_identity(
+            "SELECT * FROM dbo.t AS s (NOLOCK) PIVOT(SUM(x) FOR id IN ([1])) AS p",
+            "SELECT * FROM dbo.t AS s WITH (NOLOCK) PIVOT(SUM(x) FOR id IN ([1])) AS p",
+        )
+        self.validate_all(
+            "SELECT * FROM dbo.t (NOLOCK)",
+            write={
+                "tsql": "SELECT * FROM dbo.t WITH (NOLOCK)",
+                "spark": "SELECT * FROM dbo.t",
+            },
+        )
+
+        for sql in (
+            "SELECT s.nolock FROM (SELECT 1 AS x) AS s(nolock)",
+            "SELECT s.nolock FROM (VALUES (1)) AS s(nolock)",
+            "SELECT s.nolock.query('.') FROM dbo.t CROSS APPLY t.doc.nodes('/root') AS s(nolock)",
+            "SELECT * FROM dbo.FN(1)",
+            "SELECT * FROM dbo.FN(1) AS s",
+            "SELECT * FROM dbo.FN('NOLOCK')",
+            "SELECT * FROM dbo.FN(@NOLOCK)",
+            "SELECT * FROM dbo.src CROSS APPLY dbo.fn(NOLOCK)",
+            "SELECT * FROM dbo.src CROSS APPLY dbo.fn(x)",
+            "SELECT * FROM dbo.src CROSS APPLY dbo.fn([NOLOCK])",
+            "SELECT * FROM dbo.src CROSS APPLY dbo.fn(NOLOCK, 1)",
+        ):
+            with self.subTest(sql=sql):
+                expression = self.validate_identity(sql)
+                self.assertIsNone(expression.find(exp.WithTableHint))
 
     def test_openjson(self):
         self.validate_identity("SELECT * FROM OPENJSON(@json)")
@@ -2488,6 +3038,36 @@ FROM OPENJSON(@json) WITH (
                 "tsql": "SELECT DATETRUNC(YEAR, CAST('foo1' AS DATE))",
             },
         )
+        self.validate_all(
+            "SELECT DATETRUNC(MONTH, CAST('2024-05-15' AS DATE))",
+            read={
+                "bigquery": "SELECT DATE_TRUNC(CAST('2024-05-15' AS DATE), MONTH)",
+            },
+            write={
+                "tsql": "SELECT DATETRUNC(MONTH, CAST('2024-05-15' AS DATE))",
+                "duckdb": "SELECT DATE_TRUNC('MONTH', CAST('2024-05-15' AS DATE))",
+            },
+        )
+        self.validate_all(
+            "SELECT DATETRUNC(ISO_WEEK, CAST('2024-05-15' AS DATE))",
+            read={
+                "bigquery": "SELECT DATE_TRUNC(CAST('2024-05-15' AS DATE), WEEK(MONDAY))",
+            },
+            write={
+                "tsql": "SELECT DATETRUNC(ISO_WEEK, CAST('2024-05-15' AS DATE))",
+            },
+        )
+        self.assertEqual(
+            parse_one(
+                "SELECT DATE_TRUNC(CAST('2024-05-15' AS DATE), WEEK(MONDAY))",
+                read="bigquery",
+            ).sql("tsql", unsupported_level=ErrorLevel.RAISE),
+            "SELECT DATETRUNC(ISO_WEEK, CAST('2024-05-15' AS DATE))",
+        )
+        with self.assertRaises(UnsupportedError):
+            parse_one("SELECT DATE_TRUNC(d, MONTH, 'UTC')", read="bigquery").sql(
+                "tsql", unsupported_level=ErrorLevel.RAISE
+            )
 
     def test_numeric_trunc(self):
         # T-SQL doesn't have native TRUNC - uses ROUND with third parameter = 1

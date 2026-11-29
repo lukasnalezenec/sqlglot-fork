@@ -14,10 +14,16 @@ SELECT x.a FROM (SELECT * FROM x) AS x JOIN y WHERE (x.a = y.a AND x.a = 1 AND x
 SELECT x.a FROM (SELECT * FROM x) AS x JOIN y ON (x.a = 1 AND x.a = y.a AND x.b = 1) OR x.a = y.b WHERE (x.a = 1 AND x.a = y.a AND x.b = 1) OR x.a = y.b;
 
 SELECT x.a FROM (SELECT x.a AS a, x.b * 1 AS c FROM x) AS x WHERE x.c = 1;
-SELECT x.a FROM (SELECT x.a AS a, x.b * 1 AS c FROM x WHERE x.b * 1 = 1) AS x WHERE TRUE;
+SELECT x.a FROM (SELECT x.a AS a, x.b * 1 AS c FROM x WHERE (x.b * 1) = 1) AS x WHERE TRUE;
 
 SELECT x.a FROM (SELECT x.a AS a, x.b * 1 AS c FROM x) AS x WHERE x.c = 1 or x.c = 2;
-SELECT x.a FROM (SELECT x.a AS a, x.b * 1 AS c FROM x WHERE x.b * 1 = 1 OR x.b * 1 = 2) AS x WHERE TRUE;
+SELECT x.a FROM (SELECT x.a AS a, x.b * 1 AS c FROM x WHERE (x.b * 1) = 1 OR (x.b * 1) = 2) AS x WHERE TRUE;
+
+SELECT x.a FROM (SELECT x.a AS a, x.b OR x.c AS d FROM x) AS x WHERE x.d = FALSE;
+SELECT x.a FROM (SELECT x.a AS a, x.b OR x.c AS d FROM x WHERE (x.b OR x.c) = FALSE) AS x WHERE TRUE;
+
+SELECT x.a FROM (SELECT x.a AS a, x.b AND x.c AS d FROM x) AS x WHERE NOT x.d;
+SELECT x.a FROM (SELECT x.a AS a, x.b AND x.c AS d FROM x WHERE NOT x.b OR NOT x.c) AS x WHERE TRUE;
 
 SELECT x.a AS a FROM (SELECT x.a FROM x AS x) AS x JOIN y WHERE x.a = 1 AND x.b = 1 AND (x.c = 1 OR y.c = 1);
 SELECT x.a AS a FROM (SELECT x.a FROM x AS x WHERE x.a = 1 AND x.b = 1) AS x JOIN y ON x.c = 1 OR y.c = 1 WHERE TRUE AND TRUE AND (TRUE);
@@ -79,3 +85,144 @@ SELECT a.id, b.val, c.name FROM t_a AS a INNER JOIN t_b AS b ON a.id = b.a_id IN
 -- DNF: single-table predicate is pushed to its own JOIN regardless of join order
 SELECT a.id, b.val FROM t_a AS a INNER JOIN t_b AS b ON b.a_id = a.id WHERE (b.flag = 1 AND b.active = 1) OR (b.flag = 2 AND b.active = 0);
 SELECT a.id, b.val FROM t_a AS a INNER JOIN t_b AS b ON ((b.active = 0 AND b.flag = 2) OR (b.active = 1 AND b.flag = 1)) AND a.id = b.a_id WHERE (b.active = 0 AND b.flag = 2) OR (b.active = 1 AND b.flag = 1);
+
+-- Predicate is not pushed into a subquery with LIMIT: filtering before the limit changes which rows the limit keeps
+SELECT s.a FROM (SELECT a, b FROM x ORDER BY a LIMIT 10) AS s WHERE s.b = 1;
+SELECT s.a FROM (SELECT a, b FROM x ORDER BY a LIMIT 10) AS s WHERE s.b = 1;
+
+-- Predicate is not pushed into a subquery with OFFSET: filtering before the offset changes which rows are skipped
+SELECT s.a FROM (SELECT a, b FROM x ORDER BY a OFFSET 3) AS s WHERE s.b = 1;
+SELECT s.a FROM (SELECT a, b FROM x ORDER BY a OFFSET 3) AS s WHERE s.b = 1;
+
+-- Predicate is not pushed into a subquery with QUALIFY: filtering before the window filter changes its results
+SELECT s.a FROM (SELECT a, b FROM x QUALIFY ROW_NUMBER() OVER (ORDER BY a) <= 10) AS s WHERE s.b = 1;
+SELECT s.a FROM (SELECT a, b FROM x QUALIFY ROW_NUMBER() OVER (ORDER BY a) <= 10) AS s WHERE s.b = 1;
+
+-- DISTINCT ON selects a row before the outer filter runs
+SELECT s.a FROM (SELECT DISTINCT ON (x.a) x.a, x.b FROM x ORDER BY x.a, x.b) AS s WHERE s.b > 0;
+SELECT s.a FROM (SELECT DISTINCT ON (x.a) x.a, x.b FROM x ORDER BY x.a, x.b) AS s WHERE s.b > 0;
+
+WITH s AS (SELECT DISTINCT ON (x.a) x.a, x.b FROM x ORDER BY x.a, x.b) SELECT s.a FROM s WHERE s.b > 0;
+WITH s AS (SELECT DISTINCT ON (x.a) x.a, x.b FROM x ORDER BY x.a, x.b) SELECT s.a FROM s WHERE s.b > 0;
+
+-- JOIN predicates must also remain outside DISTINCT ON
+SELECT x.a, y.c FROM x JOIN (SELECT DISTINCT ON (y.b) y.b, y.c FROM y ORDER BY y.b, y.c) AS y ON x.b = y.b AND y.c > 0;
+SELECT x.a, y.c FROM x JOIN (SELECT DISTINCT ON (y.b) y.b, y.c FROM y ORDER BY y.b, y.c) AS y ON x.b = y.b AND y.c > 0;
+
+-- DNF predicates must not be copied below DISTINCT ON
+SELECT s.a FROM (SELECT DISTINCT ON (x.a) x.a, x.b FROM x ORDER BY x.a, x.b) AS s WHERE (s.a = 1 AND s.b > 0) OR (s.a = 2 AND s.b > 1);
+SELECT s.a FROM (SELECT DISTINCT ON (x.a) x.a, x.b FROM x ORDER BY x.a, x.b) AS s WHERE (s.a = 1 AND s.b > 0) OR (s.a = 2 AND s.b > 1);
+
+-- Plain DISTINCT still allows predicate pushdown
+SELECT s.a FROM (SELECT DISTINCT x.a, x.b FROM x) AS s WHERE s.b > 0;
+SELECT s.a FROM (SELECT DISTINCT x.a, x.b FROM x WHERE x.b > 0) AS s WHERE TRUE;
+
+-- The RHS of a RIGHT JOIN is preserved, so a WHERE predicate on it can't become a match-only ON predicate
+SELECT x.a, y.b FROM x RIGHT JOIN y ON x.a = y.b WHERE y.b = 3;
+SELECT x.a, y.b FROM x RIGHT JOIN y ON x.a = y.b WHERE y.b = 3;
+
+-- A WHERE predicate on the preserved RHS of a RIGHT JOIN can still be pushed into an isolated source
+SELECT x.a, y.b FROM x RIGHT JOIN (SELECT b FROM y) AS y ON x.a = y.b WHERE y.b = 3;
+SELECT x.a, y.b FROM x RIGHT JOIN (SELECT b FROM y WHERE b = 3) AS y ON x.a = y.b WHERE TRUE;
+
+-- A RIGHT JOIN preserves its own source, so an ON predicate can't be pushed into it as a filter
+SELECT x.a, y.b FROM x RIGHT JOIN (SELECT b FROM y) AS y ON x.a = y.b AND y.b = 3;
+SELECT x.a, y.b FROM x RIGHT JOIN (SELECT b FROM y) AS y ON x.a = y.b AND y.b = 3;
+
+-- A FULL JOIN preserves its own source, so an ON predicate can't be pushed into it as a filter
+SELECT x.a, y.b FROM x FULL JOIN (SELECT b FROM y) AS y ON x.a = y.b AND y.b = 3;
+SELECT x.a, y.b FROM x FULL JOIN (SELECT b FROM y) AS y ON x.a = y.b AND y.b = 3;
+
+-- A FULL JOIN preserves both sides, so a WHERE predicate on either of them can't be pushed down
+SELECT x.a, y.b FROM x FULL JOIN y ON x.a = y.b WHERE y.b = 3;
+SELECT x.a, y.b FROM x FULL JOIN y ON x.a = y.b WHERE y.b = 3;
+
+-- That covers anything joined before the FULL JOIN too, not just the FROM source
+SELECT x.a, z.b FROM x JOIN z ON x.b = z.b FULL JOIN y ON x.b = y.b WHERE z.b = 3;
+SELECT x.a, z.b FROM x JOIN z ON x.b = z.b FULL JOIN y ON x.b = y.b WHERE z.b = 3;
+
+SELECT x.a, z.b FROM x JOIN (SELECT b FROM z) AS z ON x.b = z.b FULL JOIN y ON x.b = y.b WHERE z.b = 3;
+SELECT x.a, z.b FROM x JOIN (SELECT b FROM z) AS z ON x.b = z.b FULL JOIN y ON x.b = y.b WHERE z.b = 3;
+
+-- A later RIGHT JOIN null-extends the source of an earlier one
+SELECT x.a, z.b FROM x RIGHT JOIN z ON x.b = z.b RIGHT JOIN y ON x.b = y.b WHERE z.b = 3;
+SELECT x.a, z.b FROM x RIGHT JOIN z ON x.b = z.b RIGHT JOIN y ON x.b = y.b WHERE z.b = 3;
+
+-- ASOF matches must be selected before applying the WHERE filter
+# dialect: duckdb
+SELECT a.id, b.val FROM a ASOF JOIN b ON a.id = b.id AND a.ts >= b.ts WHERE b.val > 10;
+SELECT a.id, b.val FROM a ASOF JOIN b ON a.id = b.id AND a.ts >= b.ts WHERE b.val > 10;
+
+# dialect: duckdb
+SELECT a.id, b.val FROM a ASOF JOIN (SELECT id, ts, val FROM b) AS b ON a.id = b.id AND a.ts >= b.ts WHERE b.val > 10;
+SELECT a.id, b.val FROM a ASOF JOIN (SELECT id, ts, val FROM b) AS b ON a.id = b.id AND a.ts >= b.ts WHERE b.val > 10;
+
+# dialect: duckdb
+SELECT a.id, b.val FROM a ASOF JOIN b ON a.id = b.id AND a.ts >= b.ts WHERE (a.id = 1 AND b.val > 10) OR (a.id = 2 AND b.val > 20);
+SELECT a.id, b.val FROM a ASOF JOIN b ON a.id = b.id AND a.ts >= b.ts WHERE (a.id = 1 AND b.val > 10) OR (a.id = 2 AND b.val > 20);
+
+# dialect: snowflake
+SELECT a.id, b.val FROM a ASOF JOIN b MATCH_CONDITION (a.ts >= b.ts) ON a.id = b.id WHERE b.val > 10;
+SELECT a.id, b.val FROM a ASOF JOIN b MATCH_CONDITION (a.ts >= b.ts) ON a.id = b.id WHERE b.val > 10;
+
+# dialect: clickhouse
+SELECT a.id, b.val FROM a ASOF JOIN b ON a.id = b.id AND a.ts >= b.ts WHERE b.val > 10;
+SELECT a.id, b.val FROM a ASOF JOIN b ON a.id = b.id AND a.ts >= b.ts WHERE b.val > 10;
+
+-- ANY matches must not be changed by prefiltering the RHS
+# dialect: clickhouse
+SELECT a.id, b.val FROM a ANY JOIN b ON a.id = b.id WHERE b.val > 10;
+SELECT a.id, b.val FROM a ANY JOIN b ON a.id = b.id WHERE b.val > 10;
+
+# dialect: clickhouse
+SELECT a.id, b.val FROM a ANY JOIN (SELECT id, val FROM b) AS b ON a.id = b.id WHERE (a.id = 1 AND b.val > 10) OR (a.id = 2 AND b.val > 20);
+SELECT a.id, b.val FROM a ANY JOIN (SELECT id, val FROM b) AS b ON a.id = b.id WHERE (a.id = 1 AND b.val > 10) OR (a.id = 2 AND b.val > 20);
+
+-- Positional joins have no ON clause, and filtering either input changes row pairings
+# dialect: duckdb
+SELECT x.a, y.b FROM x POSITIONAL JOIN y WHERE y.b = 3;
+SELECT x.a, y.b FROM x POSITIONAL JOIN y WHERE y.b = 3;
+
+# dialect: duckdb
+SELECT x.a, y.b FROM (SELECT a FROM x) AS x POSITIONAL JOIN y WHERE x.a = 3;
+SELECT x.a, y.b FROM (SELECT a FROM x) AS x POSITIONAL JOIN y WHERE x.a = 3;
+
+# dialect: duckdb
+SELECT x.a, y.b FROM x JOIN (SELECT b FROM y) AS y ON x.a = y.b POSITIONAL JOIN z WHERE y.b = 3;
+SELECT x.a, y.b FROM x JOIN (SELECT b FROM y) AS y ON x.a = y.b POSITIONAL JOIN z WHERE y.b = 3;
+
+# dialect: clickhouse
+SELECT x.a, y.b FROM x PASTE JOIN y WHERE y.b = 3;
+SELECT x.a, y.b FROM x PASTE JOIN y WHERE y.b = 3;
+
+# dialect: clickhouse
+SELECT x.a, y.b FROM (SELECT a FROM x) AS x PASTE JOIN y WHERE x.a = 3;
+SELECT x.a, y.b FROM (SELECT a FROM x) AS x PASTE JOIN y WHERE x.a = 3;
+
+-- Predicates inside independent subqueries can still be pushed down
+# dialect: duckdb
+SELECT x.a, y.b FROM x POSITIONAL JOIN (SELECT y.b FROM (SELECT b FROM y) AS y WHERE y.b = 3) AS y WHERE y.b > 2;
+SELECT x.a, y.b FROM x POSITIONAL JOIN (SELECT y.b FROM (SELECT b FROM y WHERE b = 3) AS y WHERE TRUE) AS y WHERE y.b > 2;
+
+-- Parenthesized operands remain in the current scope
+# dialect: duckdb
+SELECT x.a, y.b FROM (x POSITIONAL JOIN y) JOIN z ON x.a = z.b WHERE y.b = 3;
+SELECT x.a, y.b FROM (x POSITIONAL JOIN y) JOIN z ON x.a = z.b WHERE y.b = 3;
+
+# dialect: duckdb
+SELECT x.a, y.b FROM (x ASOF JOIN y ON x.a >= y.b) JOIN z ON x.a = z.b WHERE y.b = 2;
+SELECT x.a, y.b FROM (x ASOF JOIN y ON x.a >= y.b) JOIN z ON x.a = z.b WHERE y.b = 2;
+
+-- A special join inside a separate scope does not block ordinary predicate pushdown
+# dialect: duckdb
+SELECT s.a, p.b FROM (SELECT a FROM x) AS s JOIN (SELECT y.b FROM y POSITIONAL JOIN z) AS p ON s.a = p.b WHERE s.a = 2;
+SELECT s.a, p.b FROM (SELECT a FROM x WHERE a = 2) AS s JOIN (SELECT y.b FROM y POSITIONAL JOIN z) AS p ON p.b = s.a WHERE TRUE;
+
+-- Only the predicate on the deterministic projection can be pushed down
+# dialect: spark
+SELECT s.r FROM (SELECT x.a, x.a + RANDN() AS r FROM x) AS s WHERE s.r < 0.5 AND s.a = 1;
+SELECT s.r FROM (SELECT x.a, x.a + RANDN() AS r FROM x WHERE x.a = 1) AS s WHERE TRUE AND s.r < 0.5;
+
+-- Copying a scalar subquery into the filter would also copy its random call
+WITH s AS (SELECT (SELECT RAND()) AS r FROM x) SELECT s.r FROM s WHERE s.r < 0.5;
+WITH s AS (SELECT (SELECT RAND()) AS r FROM x) SELECT s.r FROM s WHERE s.r < 0.5;

@@ -1,15 +1,53 @@
+import gc
+import tracemalloc
 import unittest
 
 from sqlglot import exp, parse_one
+from sqlglot.dialects import Dialect, Dialects
+from sqlglot.errors import ErrorLevel, UnsupportedError
 from sqlglot.expressions import Expression, Func
+from sqlglot.generator import logger as generator_logger
 from sqlglot.parsers.snowflake import SnowflakeParser
+from tests.helpers import is_compiled
 
 import sqlglot.expressions.core as _core_module
 
-_EXPRESSION_IS_COMPILED = getattr(_core_module, "__file__", "").endswith(".so")
+_EXPRESSION_IS_COMPILED = is_compiled(_core_module)
 
 
 class TestGenerator(unittest.TestCase):
+    def test_generator_memory(self):
+        for name in Dialects:
+            with self.subTest(dialect=name):
+                dialect = Dialect.get_or_raise(name)
+                for _ in range(100):
+                    dialect.generator()
+                gc.collect()
+
+                # The leaked SELECT_KINDS tuples are not tracked by gc after collection.
+                tracemalloc.start()
+                try:
+                    before = tracemalloc.get_traced_memory()[0]
+                    for _ in range(1000):
+                        dialect.generator()
+                    gc.collect()
+                    after = tracemalloc.get_traced_memory()[0]
+                finally:
+                    tracemalloc.stop()
+
+                self.assertLess(after - before, 1024)
+
+    def test_time_slice_origin(self):
+        for boundary, kind in (("", ""), (", FLOOR", ", 'START'"), (", CEIL", ", 'END'")):
+            expression = parse_one(
+                f"SELECT TIME_SLICE(dt, INTERVAL 7 DAY{boundary})", read="starrocks"
+            )
+            for dialect in ("postgres", "mysql", "bigquery"):
+                with self.subTest(boundary=boundary, dialect=dialect):
+                    self.assertEqual(
+                        expression.sql(dialect), f"SELECT TIME_SLICE(dt, 7, DAY{kind})"
+                    )
+
     @unittest.skipIf(_EXPRESSION_IS_COMPILED, "mypyc compiled expressions cannot be subclassed")
     def test_fallback_function_sql(self):
         class SpecialUdf(Expression, Func):
@@ -142,4 +180,30 @@ class TestGenerator(unittest.TestCase):
             exp.DataType.build(type_str),
             type_str,
             "MAP<\n  INT,\n  DECIMAL(38, 9)\n>",
+        )
+
+    def test_unsupported_property_is_dropped(self):
+        expression = parse_one("CREATE TABLE t (a INT) ROW FORMAT SERDE 's'", read="athena")
+
+        with self.assertLogs(generator_logger, level="WARNING"):
+            self.assertEqual(expression.sql(dialect="postgres"), "CREATE TABLE t (a INT)")
+
+        with self.assertRaises(UnsupportedError):
+            expression.sql(dialect="postgres", unsupported_level=ErrorLevel.RAISE)
+
+    def test_unsupported_slice(self):
+        expression = parse_one("SELECT x[1:2] FROM t", read="duckdb")
+
+        for dialect in ("tsql", "fabric", "sqlite", "tableau", "exasol", "dax"):
+            with self.subTest(dialect=dialect):
+                with self.assertLogs(generator_logger, level="WARNING") as logs:
+                    self.assertEqual(expression.sql(dialect=dialect), "SELECT x[1:2] FROM t")
+                self.assertIn("Slices are not supported", logs.output[0])
+
+                with self.assertRaises(UnsupportedError):
+                    expression.sql(dialect=dialect, unsupported_level=ErrorLevel.RAISE)
+
+        self.assertEqual(
+            expression.sql(dialect="duckdb", unsupported_level=ErrorLevel.RAISE),
+            "SELECT x[1:2] FROM t",
         )

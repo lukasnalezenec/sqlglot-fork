@@ -74,6 +74,7 @@ class DType(AutoName):
     GEOGRAPHY = auto()
     GEOGRAPHYPOINT = auto()
     GEOMETRY = auto()
+    HASHTYPE = auto()
     POINT = auto()
     RING = auto()
     LINESTRING = auto()
@@ -117,6 +118,7 @@ class DType(AutoName):
     NVARCHAR = auto()
     OBJECT = auto()
     RANGE = auto()
+    REF = auto()
     ROWVERSION = auto()
     SERIAL = auto()
     SET = auto()
@@ -220,8 +222,20 @@ class DataType(Expression):
         DType.NCHAR,
         DType.NVARCHAR,
         DType.TEXT,
+        DType.TINYTEXT,
+        DType.MEDIUMTEXT,
+        DType.LONGTEXT,
         DType.VARCHAR,
         DType.NAME,
+    }
+
+    BINARY_TYPES: t.ClassVar[set[DType]] = {
+        DType.BINARY,
+        DType.VARBINARY,
+        DType.TINYBLOB,
+        DType.BLOB,
+        DType.MEDIUMBLOB,
+        DType.LONGBLOB,
     }
 
     SIGNED_INTEGER_TYPES: t.ClassVar[set[DType]] = {
@@ -246,6 +260,7 @@ class DataType(Expression):
 
     INTEGER_TYPES: t.ClassVar[set[DType]] = {
         DType.BIGINT,
+        DType.BIGNUM,
         DType.INT,
         DType.INT128,
         DType.INT256,
@@ -285,6 +300,7 @@ class DataType(Expression):
 
     NUMERIC_TYPES: t.ClassVar[set[DType]] = {
         DType.BIGINT,
+        DType.BIGNUM,
         DType.INT,
         DType.INT128,
         DType.INT256,
@@ -449,7 +465,9 @@ class IntervalSpan(DataType):
 
 
 class Interval(_TimeUnit):
-    arg_types = {"this": False, "unit": False}
+    # fraction_in_string: a fractional amount was written with its unit in one string, e.g.
+    # INTERVAL '1.5 DAY', which differs from INTERVAL '1.5' DAY in e.g. DuckDB and Postgres
+    arg_types = {"this": False, "unit": False, "fraction_in_string": False}
 
 
 DATA_TYPE = t.Union[str, Identifier, Dot, DataType, DType]

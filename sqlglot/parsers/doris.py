@@ -2,7 +2,7 @@ from __future__ import annotations
 
 
 from sqlglot import exp
-from sqlglot.dialects.dialect import build_date_delta_with_interval
+from sqlglot.dialects.dialect import build_array_lambda_func, build_date_delta_with_interval
 from sqlglot.helper import seq_get
 from sqlglot.parsers.mysql import MySQLParser
 from sqlglot.tokens import TokenType
@@ -25,10 +25,36 @@ def _build_date_trunc(args: list[exp.Expr]) -> exp.Expr:
 
 
 class DorisParser(MySQLParser):
+    # Unlike MySQL, dropping a column requires the COLUMN keyword
+    ALTER_DROP_REQUIRES_COLUMN = True
+
+    # https://doris.apache.org/docs/sql-manual/basic-element/operators/conditional-operators/full-text-search-operators
+    MATCH_OPERATORS = {
+        "MATCH",
+        "MATCH_ALL",
+        "MATCH_ANY",
+        "MATCH_PHRASE",
+        "MATCH_PHRASE_EDGE",
+        "MATCH_PHRASE_PREFIX",
+        "MATCH_REGEXP",
+    }
+
     FUNCTIONS = {
         **MySQLParser.FUNCTIONS,
         "ADDDATE": build_date_delta_with_interval(exp.DateAdd, default_unit="DAY"),
-        "COLLECT_SET": exp.ArrayUniqueAgg.from_arg_list,
+        # In Doris, ARRAY((SELECT ...)) takes the scalar result as one element.
+        "ARRAY": lambda args: exp.Array(
+            expressions=args, value_constructor=len(args) == 1 and isinstance(args[0], exp.Subquery)
+        ),
+        "ARRAY_FILTER": build_array_lambda_func(
+            exp.ArrayFilter, "ARRAY_FILTER", supports_mask=True
+        ),
+        # ArrayUniqueAgg has no equivalent for Doris's max_size argument.
+        "COLLECT_SET": lambda args: (
+            exp.AnonymousAggFunc(this="COLLECT_SET", expressions=args)
+            if len(args) == 2
+            else exp.ArrayUniqueAgg.from_arg_list(args)
+        ),
         "DATE_ADD": build_date_delta_with_interval(exp.DateAdd, default_unit="DAY"),
         "DATE_SUB": build_date_delta_with_interval(exp.DateSub, default_unit="DAY"),
         "DATE_TRUNC": _build_date_trunc,
@@ -56,6 +82,35 @@ class DorisParser(MySQLParser):
         "BUILD": lambda self: self._parse_build_property(),
         "REFRESH": lambda self: self._parse_refresh_property(),
     }
+
+    def _parse_range(self, this: exp.Expr | None = None, parse_is: bool = False) -> exp.Expr | None:
+        this = this or self._parse_bitwise()
+        index = self._index
+        negate = self._match(TokenType.NOT)
+
+        if self._curr.token_type == TokenType.VAR and self._match_texts(self.MATCH_OPERATORS):
+            kind = self._prev.text.upper().partition("_")[2] or None
+            expression = self._parse_bitwise()
+            if not expression:
+                # Preserve implicit aliases named after MATCH operators.
+                self._retreat(index)
+                return super()._parse_range(this, parse_is=parse_is)
+
+            analyzer = None
+            if self._match_text_seq("USING", "ANALYZER"):
+                analyzer = self._parse_string() or self._parse_id_var(any_token=False)
+                if not analyzer:
+                    self.raise_error("Expected an analyzer name after USING ANALYZER")
+
+            this = self.expression(
+                exp.Match(this=this, expression=expression, kind=kind, analyzer=analyzer)
+            )
+            if negate:
+                this = self.expression(exp.Not(this=this))
+        elif negate:
+            self._retreat(index)
+
+        return super()._parse_range(this, parse_is=parse_is)
 
     def _parse_partition_property(
         self,

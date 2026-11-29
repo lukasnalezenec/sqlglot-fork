@@ -6,6 +6,7 @@ import typing as t
 from sqlglot import exp, generator
 from sqlglot.dialects.dialect import (
     arg_max_or_min_no_count,
+    array_sort_order,
     inline_array_sql,
     jarowinkler_similarity,
     json_extract_segments,
@@ -17,16 +18,30 @@ from sqlglot.dialects.dialect import (
     sha256_sql,
     strposition_sql,
     var_map_sql,
-    unit_to_str,
+    weekstart_unit_to_str,
     unit_to_var,
     trim_sql,
     sha2_digest_sql,
 )
 from sqlglot.generator import unsupported_args
 from sqlglot.helper import is_int
+from sqlglot.optimizer.simplify import simplify_parens
 from collections import defaultdict
 
 DATETIME_DELTA = t.Union[exp.DateAdd, exp.DateDiff, exp.DateSub, exp.TimestampSub, exp.TimestampAdd]
+
+
+@unsupported_args(("expression", "ClickHouse's arraySort does not support a comparator."))
+def _array_sort_sql(self: ClickHouseGenerator, expression: exp.ArraySort) -> str:
+    order = array_sort_order(expression)
+    if order is None:
+        self.unsupported("arraySort only takes literal orders")
+        return self.func("arraySort", expression.this)
+
+    asc, nulls_first = order
+    if nulls_first:
+        self.unsupported("arraySort and arrayReverseSort put NULLs last")
+    return self.func("arraySort" if asc else "arrayReverseSort", expression.this)
 
 
 def _unix_to_time_sql(self: ClickHouseGenerator, expression: exp.UnixToTime) -> str:
@@ -164,16 +179,20 @@ def _json_cast_sql(self: ClickHouseGenerator, expression: exp.JSONCast) -> str:
 
 
 class ClickHouseGenerator(generator.Generator):
-    SELECT_KINDS: tuple[str, ...] = ()
+    BYTE_STRING_FUNCTION = "unhex"
+    SELECT_KINDS = ()
     TRY_SUPPORTED = False
     SUPPORTS_UESCAPE = False
     SUPPORTS_DECODE_CASE = False
+    SUPPORTS_NESTED_JSON_SELECT = True
 
     AFTER_HAVING_MODIFIER_TRANSFORMS = generator.AFTER_HAVING_MODIFIER_TRANSFORMS
 
     QUERY_HINTS = False
     STRUCT_DELIMITER = ("(", ")")
     NVL2_SUPPORTED = False
+    ALTER_SET_TYPE = "TYPE"
+    SUPPORTS_ALTER_COLUMN_IF_EXISTS = True
     TABLESAMPLE_REQUIRES_PARENS = False
     TABLESAMPLE_SIZE_IS_ROWS = False
     TABLESAMPLE_KEYWORDS = "SAMPLE"
@@ -182,10 +201,14 @@ class ClickHouseGenerator(generator.Generator):
     SUPPORTS_TO_NUMBER = False
     JOIN_HINTS = False
     TABLE_HINTS = False
+    MATCH_CONDITION_IN_ON = True
     GROUPINGS_SEP = ""
     SET_OP_MODIFIERS = False
+    SET_OP_LIMITS = True
     ARRAY_SIZE_NAME = "LENGTH"
+    VARIANCE_NAME = "varSamp"
     WRAP_DERIVED_VALUES = False
+    AUTO_REFRESH_BARE_INTERVALS = True
 
     STRING_TYPE_MAPPING: t.ClassVar = {
         exp.DType.BLOB: "String",
@@ -273,15 +296,16 @@ class ClickHouseGenerator(generator.Generator):
     }
 
     TRANSFORMS = {
-        **generator.Generator.TRANSFORMS,
+        **{k: v for k, v in generator.Generator.TRANSFORMS.items() if k != exp.AutoRefreshProperty},
         exp.AnyValue: rename_func("any"),
         exp.ApproxDistinct: rename_func("uniq"),
         exp.ArrayDistinct: rename_func("arrayDistinct"),
         exp.ArrayConcat: rename_func("arrayConcat"),
         exp.ArrayContains: rename_func("has"),
         exp.ArrayFilter: lambda self, e: self.func("arrayFilter", e.expression, e.this),
-        exp.ArrayRemove: remove_from_array_using_filter,
+        exp.Transform: lambda self, e: self.func("arrayMap", e.expression, e.this),
         exp.ArrayReverse: rename_func("arrayReverse"),
+        exp.ArraySort: _array_sort_sql,
         exp.ArraySlice: rename_func("arraySlice"),
         exp.ArraySum: rename_func("arraySum"),
         exp.ArrayMax: rename_func("arrayMax"),
@@ -289,6 +313,9 @@ class ClickHouseGenerator(generator.Generator):
         exp.ArgMax: arg_max_or_min_no_count("argMax"),
         exp.ArgMin: arg_max_or_min_no_count("argMin"),
         exp.Array: inline_array_sql,
+        exp.BitwiseAndAgg: rename_func("groupBitAnd"),
+        exp.BitwiseOrAgg: rename_func("groupBitOr"),
+        exp.BitwiseXorAgg: rename_func("groupBitXor"),
         exp.CityHash64: rename_func("cityHash64"),
         exp.CastToStrType: rename_func("CAST"),
         exp.CurrentDatabase: rename_func("CURRENT_DATABASE"),
@@ -307,17 +334,23 @@ class ClickHouseGenerator(generator.Generator):
         exp.DateDiff: _datetime_delta_sql("DATE_DIFF"),
         exp.DateStrToDate: rename_func("toDate"),
         exp.DateSub: _datetime_delta_sql("DATE_SUB"),
+        exp.DayOfMonth: rename_func("toDayOfMonth"),
+        exp.DayOfWeekIso: rename_func("toDayOfWeek"),
+        exp.DayOfYear: rename_func("toDayOfYear"),
         exp.Explode: rename_func("arrayJoin"),
         exp.FarmFingerprint: rename_func("farmFingerprint64"),
         exp.Final: lambda self, e: f"{self.sql(e, 'this')} FINAL",
+        exp.IsInf: rename_func("isInfinite"),
         exp.IsNan: rename_func("isNaN"),
         exp.JarowinklerSimilarity: jarowinkler_similarity("jaroWinklerSimilarity"),
         exp.JSONCast: _json_cast_sql,
-        exp.JSONExtract: json_extract_segments("JSONExtractString", quoted_index=False),
+        exp.JSONExtract: json_extract_segments("JSONExtractRaw", quoted_index=False),
         exp.JSONExtractScalar: json_extract_segments("JSONExtractString", quoted_index=False),
         exp.JSONPathKey: json_path_key_only_name,
         exp.JSONPathRoot: lambda *_: "",
         exp.Length: length_or_char_length_sql,
+        exp.LogicalAnd: lambda self, e: self.func("minOrNull", e.this.neq(0)),
+        exp.LogicalOr: lambda self, e: self.func("maxOrNull", e.this.neq(0)),
         exp.Map: _map_sql,
         exp.Median: rename_func("median"),
         exp.Nullif: rename_func("nullIf"),
@@ -352,9 +385,9 @@ class ClickHouseGenerator(generator.Generator):
         exp.Xor: lambda self, e: self.func("xor", e.this, e.expression),
         exp.MD5Digest: rename_func("MD5"),
         exp.MD5: lambda self, e: self.func("LOWER", self.func("HEX", self.func("MD5", e.this))),
-        exp.SHA: rename_func("SHA1"),
+        exp.SHA: lambda self, e: self.func("LOWER", self.func("HEX", self.func("SHA1", e.this))),
         exp.SHA1Digest: rename_func("SHA1"),
-        exp.SHA2: sha256_sql,
+        exp.SHA2: lambda self, e: self.func("LOWER", self.func("HEX", sha256_sql(self, e))),
         exp.SHA2Digest: sha2_digest_sql,
         exp.Split: lambda self, e: self.func(
             "splitByString", e.args.get("expression"), e.this, e.args.get("limit")
@@ -364,26 +397,25 @@ class ClickHouseGenerator(generator.Generator):
         ),
         exp.UnixToTime: _unix_to_time_sql,
         exp.Trim: lambda self, e: trim_sql(self, e, default_trim_type="BOTH"),
-        exp.Variance: rename_func("varSamp"),
+        exp.VariancePop: rename_func("varPop"),
+        exp.WeekOfYear: rename_func("toISOWeek"),
+        exp.YearOfWeekIso: rename_func("toISOYear"),
         exp.SchemaCommentProperty: lambda self, e: self.naked_property(e),
         exp.Stddev: rename_func("stddevSamp"),
         exp.Chr: rename_func("CHAR"),
-        exp.Lag: lambda self, e: self.func(
-            "lagInFrame", e.this, e.args.get("offset"), e.args.get("default")
-        ),
-        exp.Lead: lambda self, e: self.func(
-            "leadInFrame", e.this, e.args.get("offset"), e.args.get("default")
-        ),
+        exp.Lag: rename_func("lag"),
+        exp.Lead: rename_func("lead"),
         exp.Levenshtein: unsupported_args("ins_cost", "del_cost", "sub_cost", "max_dist")(
             rename_func("editDistance")
         ),
         exp.ParseDatetime: lambda self, e: self.func(
-            "parseDateTime", e.this, e.args.get("format"), e.args.get("zone")
+            "parseDateTime", e.this, self.format_time(e), e.args.get("zone")
         ),
     }
 
     PROPERTIES_LOCATION = {
         **generator.Generator.PROPERTIES_LOCATION,
+        exp.AutoRefreshProperty: exp.Properties.Location.POST_NAME,
         exp.DefinerProperty: exp.Properties.Location.POST_SCHEMA,
         exp.OnCluster: exp.Properties.Location.POST_NAME,
         exp.PartitionedByProperty: exp.Properties.Location.POST_SCHEMA,
@@ -394,7 +426,7 @@ class ClickHouseGenerator(generator.Generator):
 
     # There's no list in docs, but it can be found in Clickhouse code
     # see `ClickHouse/src/Parsers/ParserCreate*.cpp`
-    ON_CLUSTER_TARGETS = {
+    ON_CLUSTER_TARGETS: t.ClassVar = {
         "SCHEMA",  # Transpiled CREATE SCHEMA may have OnCluster property set
         "DATABASE",
         "TABLE",
@@ -406,7 +438,7 @@ class ClickHouseGenerator(generator.Generator):
     }
 
     # https://clickhouse.com/docs/en/sql-reference/data-types/nullable
-    NON_NULLABLE_TYPES = {
+    NON_NULLABLE_TYPES: t.ClassVar = {
         exp.DType.ARRAY,
         exp.DType.MAP,
         exp.DType.STRUCT,
@@ -417,6 +449,46 @@ class ClickHouseGenerator(generator.Generator):
         exp.DType.POLYGON,
         exp.DType.MULTIPOLYGON,
     }
+
+    def dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
+        return self.func(
+            "toDayOfWeek", expression.this, "2" if expression.args.get("zero_based") else "3"
+        )
+
+    def arrayremove_sql(self, expression: exp.ArrayRemove) -> str:
+        return remove_from_array_using_filter(
+            self,
+            expression,
+            keep=lambda element, target: exp.ArrayContains(
+                this=exp.array(target), expression=element
+            ).not_(),
+            supports_nullable_arrays=False,
+        )
+
+    def dot_sql(self, expression: exp.Dot) -> str:
+        if depth := expression.args.get("subcolumn_depth"):
+            root: exp.Expr = expression
+            fields: list[str] = []
+            while isinstance(root, exp.Dot) and len(fields) < depth:
+                fields.append(root.expression.name)
+                root = root.this
+
+            # expr.a.b performs two lookups, while a column path resolves the entire subcolumn.
+            if len(fields) == depth and not isinstance(root, exp.Column):
+                return self.func(
+                    "getSubcolumn", root, exp.Literal.string(".".join(reversed(fields)))
+                )
+
+        return super().dot_sql(expression)
+
+    @unsupported_args("json_scope")
+    def contains_sql(self, expression: exp.Contains) -> str:
+        # ClickHouse has no CONTAINS; keep the parentheses only where the parent needs them
+        result = exp.paren(
+            exp.StrPosition(this=expression.this, substr=expression.expression) > 0, copy=False
+        )
+        result.parent = expression.parent
+        return self.sql(simplify_parens(result, self.dialect))
 
     def groupconcat_sql(self, expression: exp.GroupConcat) -> str:
         this = expression.this
@@ -444,6 +516,15 @@ class ClickHouseGenerator(generator.Generator):
 
         return self.func("groupConcat", this)
 
+    def select_sql(self, expression: exp.Select) -> str:
+        limit = expression.args.get("limit")
+        if isinstance(limit, exp.Fetch) and not expression.args.get("order"):
+            count = limit.args.get("count")
+            expression.set(
+                "limit", exp.Limit(expression=count if count is not None else exp.Literal.number(1))
+            )
+        return super().select_sql(expression)
+
     def offset_sql(self, expression: exp.Offset) -> str:
         offset = super().offset_sql(expression)
 
@@ -470,6 +551,14 @@ class ClickHouseGenerator(generator.Generator):
 
         if isinstance(this, exp.StrToDate) and expression.to == exp.DType.DATETIME.into_expr():
             return self.sql(this)
+
+        this = this.unnest()
+        if (
+            isinstance(this, exp.JSONExtract)
+            and this.args.get("requires_json")
+            and expression.to.is_type(*exp.DataType.TEXT_TYPES)
+        ):
+            return self.func("JSONExtract", this, exp.Literal.string("Nullable(String)"))
 
         return super().cast_sql(expression, safe_prefix=safe_prefix)
 
@@ -503,6 +592,9 @@ class ClickHouseGenerator(generator.Generator):
         else:
             return default(expression)
 
+        if isinstance(arr.this, exp.Query):
+            return default(expression)
+
         return prefix + self.func("has", arr.this.unnest(), this)
 
     def eq_sql(self, expression: exp.EQ) -> str:
@@ -510,6 +602,30 @@ class ClickHouseGenerator(generator.Generator):
 
     def neq_sql(self, expression: exp.NEQ) -> str:
         return self._any_to_has(expression, super().neq_sql, "NOT ")
+
+    def regexpcount_sql(self, expression: exp.RegexpCount) -> str:
+        this = expression.this
+        pattern = expression.expression
+        position = expression.args.get("position")
+        parameters = expression.args.get("parameters")
+
+        if position:
+            # SUBSTRING counts bytes in ClickHouse, the position counts characters
+            this = self.func("substringUTF8", this, position)
+
+        if parameters:
+            flags = parameters.name if parameters.is_string else ""
+            if not parameters.is_string or set(flags) - set("cims"):
+                self.unsupported("Only literal 'c', 'i', 'm' and 's' regexp flags are supported")
+            # "c" (case-sensitive) is the default, and the last of "c" and "i" wins
+            if flags.rfind("c") > flags.rfind("i"):
+                flags = flags.replace("i", "")
+            flags = "".join(f for f in flags if f in "ims")
+            if flags:
+                # countMatches has no flags argument, so they are embedded in the pattern
+                pattern = self.func("CONCAT", exp.Literal.string(f"(?{flags})"), pattern)
+
+        return self.func("countMatches", this, pattern)
 
     def regexpilike_sql(self, expression: exp.RegexpILike) -> str:
         # Manually add a flag to make the search case-insensitive
@@ -576,6 +692,29 @@ class ClickHouseGenerator(generator.Generator):
     def oncluster_sql(self, expression: exp.OnCluster) -> str:
         return f"ON CLUSTER {self.sql(expression, 'this')}"
 
+    def _refresh_interval_sql(self, expression: exp.Expr) -> str:
+        if isinstance(expression, exp.Add):
+            return f"{self._refresh_interval_sql(expression.this)} {self._refresh_interval_sql(expression.expression)}"
+        return self.sql(expression.assert_is(exp.Interval))
+
+    def autorefreshproperty_sql(self, expression: exp.AutoRefreshProperty) -> str:
+        cadence = self.sql(expression, "cadence")
+        interval = expression.this
+        schedule = (
+            f" {cadence} {self._refresh_interval_sql(interval)}" if cadence and interval else ""
+        )
+        offset = expression.args.get("offset")
+        offset = f" OFFSET {self._refresh_interval_sql(offset)}" if offset else ""
+        randomize = expression.args.get("randomize")
+        randomize = f" RANDOMIZE FOR {self._refresh_interval_sql(randomize)}" if randomize else ""
+        dependencies = self.expressions(expression, flat=True)
+        dependencies = f" DEPENDS ON {dependencies}" if dependencies else ""
+        settings = self.sql(expression, "settings")
+        settings = f" {settings}" if settings else ""
+        append = " APPEND" if expression.args.get("append") else ""
+
+        return f"REFRESH{schedule}{offset}{randomize}{dependencies}{settings}{append}"
+
     def createable_sql(self, expression: exp.Create, locations: defaultdict) -> str:
         if expression.kind in self.ON_CLUSTER_TARGETS and locations.get(
             exp.Properties.Location.POST_NAME
@@ -601,7 +740,8 @@ class ClickHouseGenerator(generator.Generator):
             comment_prop = expression.find(exp.SchemaCommentProperty)
             if comment_prop:
                 comment_prop.pop()
-                query.replace(exp.paren(query))
+                if not isinstance(query, exp.Subquery):
+                    query.replace(exp.paren(query))
         else:
             comment_prop = None
 
@@ -639,9 +779,6 @@ class ClickHouseGenerator(generator.Generator):
 
     def projectiondef_sql(self, expression: exp.ProjectionDef) -> str:
         return f"PROJECTION {self.sql(expression.this)} {self.wrap(expression.expression)}"
-
-    def nestedjsonselect_sql(self, expression: exp.NestedJSONSelect) -> str:
-        return f"{self.sql(expression, 'this')}.^{self.sql(expression, 'expression')}"
 
     def is_sql(self, expression: exp.Is) -> str:
         is_sql = super().is_sql(expression)
@@ -681,10 +818,23 @@ class ClickHouseGenerator(generator.Generator):
         else:
             values_as_table = True
 
+        # An unparenthesized VALUES in FROM is the values() table function, which takes a single
+        # argument list, so a multi-row VALUES relation must be parenthesized to parse
+        if (
+            values_as_table
+            and len(expression.expressions) > 1
+            and (alias or isinstance(expression.parent, (exp.From, exp.Join, exp.Table)))
+        ):
+            values = f"(VALUES{self.seg('')}{self.expressions(expression)})"
+            values = self.query_modifiers(expression, values)
+            pivots = self.expressions(expression, key="pivots", sep="", flat=True)
+            alias_sql = self.sql(alias)
+            return f"{values} AS {alias_sql}{pivots}" if alias_sql else f"{values}{pivots}"
+
         return super().values_sql(expression, values_as_table=values_as_table)
 
     def timestamptrunc_sql(self, expression: exp.DateTrunc | exp.TimestampTrunc) -> str:
-        unit = unit_to_str(expression)
+        unit = weekstart_unit_to_str(self, expression)
         # https://clickhouse.com/docs/whats-new/changelog/2023#improvement
         if self.dialect.version < (23, 12) and unit and unit.is_string:
             unit = exp.Literal.string(unit.name.lower())

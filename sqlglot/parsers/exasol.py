@@ -7,7 +7,7 @@ from sqlglot.dialects.dialect import (
     build_date_delta,
     build_formatted_time,
     build_timetostr_or_tochar,
-    build_trunc,
+    build_formatted_trunc,
 )
 from sqlglot.helper import seq_get
 from sqlglot.tokens import TokenType
@@ -18,16 +18,18 @@ DATE_UNITS = {"DAY", "WEEK", "MONTH", "YEAR", "HOUR", "MINUTE", "SECOND"}
 # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/zeroifnull.htm
 def _build_zeroifnull(args: list) -> exp.If:
     cond = exp.Is(this=seq_get(args, 0), expression=exp.Null())
-    return exp.If(this=cond, true=exp.Literal.number(0), false=seq_get(args, 0))
+    return exp.If(this=cond, true=exp.Literal.number(0), false=exp.maybe_copy(seq_get(args, 0)))
 
 
 # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/nullifzero.htm
 def _build_nullifzero(args: list) -> exp.If:
     cond = exp.EQ(this=seq_get(args, 0), expression=exp.Literal.number(0))
-    return exp.If(this=cond, true=exp.Null(), false=seq_get(args, 0))
+    return exp.If(this=cond, true=exp.Null(), false=exp.maybe_copy(seq_get(args, 0)))
 
 
 class ExasolParser(parser.Parser):
+    STRING_AGG_DEFAULT_SEPARATOR = ""
+
     TABLE_ALIAS_TOKENS = parser.Parser.TABLE_ALIAS_TOKENS | {
         TokenType.ANTI,
         TokenType.SEMI,
@@ -83,8 +85,8 @@ class ExasolParser(parser.Parser):
             position=seq_get(args, 3),
             occurrence=seq_get(args, 4),
         ),
-        "TRUNC": build_trunc,
-        "TRUNCATE": build_trunc,
+        "TRUNC": build_formatted_trunc,
+        "TRUNCATE": build_formatted_trunc,
         "TO_CHAR": build_timetostr_or_tochar,
         "TO_DATE": build_formatted_time(exp.TsOrDsToDate),
         "USER": exp.CurrentUser.from_arg_list,
@@ -118,9 +120,10 @@ class ExasolParser(parser.Parser):
 
     FUNCTION_PARSERS = {
         **parser.Parser.FUNCTION_PARSERS,
-        # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/listagg.htm
         # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/group_concat.htm
-        **dict.fromkeys(("GROUP_CONCAT", "LISTAGG"), lambda self: self._parse_group_concat()),
+        "GROUP_CONCAT": lambda self: self._parse_group_concat(),
+        # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/listagg.htm
+        "LISTAGG": lambda self: self._parse_string_agg(),
         # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/json_value.htm
         "JSON_VALUE": lambda self: self._parse_json_value(),
         # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/json_extract.htm
@@ -152,7 +155,7 @@ class ExasolParser(parser.Parser):
 
         expression = exp.JSONExtract(expressions=args)
 
-        if self._match_texts("EMITS"):
+        if self._match_text_seq("EMITS"):
             expression.set("emits", self._parse_schema())
 
         return expression

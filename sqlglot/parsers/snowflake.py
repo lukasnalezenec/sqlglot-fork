@@ -3,24 +3,27 @@ from __future__ import annotations
 import typing as t
 
 from sqlglot import exp, parser
-from sqlglot.trie import new_trie
 from sqlglot.dialects.dialect import (
     Dialect,
+    binary_from_function,
+    build_dayofweek_zero_based,
     build_default_decimal_type,
     build_formatted_time,
     build_like,
     build_replace_with_optional_replacement,
     build_timetostr_or_tochar,
+    regexp_capture_group_count,
     build_trunc,
-    binary_from_function,
     date_trunc_to_time,
     map_date_part,
 )
-from sqlglot.helper import is_date_unit, is_int, seq_get
+from sqlglot.helper import is_int, seq_get
 from sqlglot.tokens import TokenType
+from sqlglot.trie import new_trie
 
 if t.TYPE_CHECKING:
     from collections.abc import Collection
+
     from sqlglot._typing import B, E
     from sqlglot.dialects.dialect import Dialect
 
@@ -180,7 +183,7 @@ def _build_if_from_div0null(args: list) -> exp.If:
 # https://docs.snowflake.com/en/sql-reference/functions/zeroifnull
 def _build_if_from_zeroifnull(args: list) -> exp.If:
     cond = exp.Is(this=seq_get(args, 0), expression=exp.Null())
-    return exp.If(this=cond, true=exp.Literal.number(0), false=seq_get(args, 0))
+    return exp.If(this=cond, true=exp.Literal.number(0), false=exp.maybe_copy(seq_get(args, 0)))
 
 
 def _build_search(args: list) -> exp.Search:
@@ -195,7 +198,7 @@ def _build_search(args: list) -> exp.Search:
 # https://docs.snowflake.com/en/sql-reference/functions/zeroifnull
 def _build_if_from_nullifzero(args: list) -> exp.If:
     cond = exp.EQ(this=seq_get(args, 0), expression=exp.Literal.number(0))
-    return exp.If(this=cond, true=exp.Null(), false=seq_get(args, 0))
+    return exp.If(this=cond, true=exp.Null(), false=exp.maybe_copy(seq_get(args, 0)))
 
 
 def _build_regexp_replace(args: list) -> exp.RegexpReplace:
@@ -218,27 +221,47 @@ def _build_regexp_like(args: list) -> exp.RegexpLike:
 
 def _date_trunc_to_time(args: list) -> exp.DateTrunc | exp.TimestampTrunc:
     trunc = date_trunc_to_time(args)
-    unit = map_date_part(trunc.args["unit"])
-    trunc.set("unit", unit)
-    is_time_input = trunc.this.is_type(exp.DType.TIME, exp.DType.TIMETZ)
-    if (isinstance(trunc, exp.TimestampTrunc) and is_date_unit(unit) or is_time_input) or (
-        isinstance(trunc, exp.DateTrunc) and not is_date_unit(unit)
-    ):
+    trunc.set("unit", map_date_part(trunc.args["unit"]))
+    trunc.set("input_type_preserved", True)
+    return trunc
+
+
+def _build_trunc(args: list, dialect: Dialect) -> exp.DateTrunc | exp.Trunc | exp.Anonymous:
+    trunc = build_trunc(args, dialect, date_trunc_requires_part=False, fractions_supported=True)
+    if isinstance(trunc, exp.DateTrunc):
         trunc.set("input_type_preserved", True)
     return trunc
 
 
 def _build_regexp_extract(expr_type: type[E]) -> t.Callable[[list, Dialect], E]:
     def _builder(args: list, dialect: Dialect) -> E:
+        group = seq_get(args, 5)
+        parameters = seq_get(args, 4)
+        inferred_group = False
+
+        if not group:
+            inferred_group = True
+            if parameters and parameters.is_string and "e" in parameters.name:
+                group = exp.Literal.number(
+                    0 if regexp_capture_group_count(seq_get(args, 1)) == 0 else 1
+                )
+            else:
+                group = exp.Literal.number(0)
+
         return expr_type(
             this=seq_get(args, 0),
             expression=seq_get(args, 1),
             position=seq_get(args, 2),
             occurrence=seq_get(args, 3),
-            parameters=seq_get(args, 4),
-            group=seq_get(args, 5) or exp.Literal.number(0),
+            parameters=parameters,
+            group=group,
+            inferred_group=inferred_group,
             **(
-                {"null_if_pos_overflow": dialect.REGEXP_EXTRACT_POSITION_OVERFLOW_RETURNS_NULL}
+                {
+                    "null_if_pos_overflow": dialect.REGEXP_EXTRACT_POSITION_OVERFLOW_RETURNS_NULL,
+                    "null_if_no_match": dialect.REGEXP_EXTRACT_NO_MATCH_RETURNS_NULL,
+                    "empty_if_group_missing": dialect.REGEXP_EXTRACT_MISSING_GROUP_RETURNS_EMPTY,
+                }
                 if expr_type is exp.RegexpExtract
                 else {}
             ),
@@ -288,12 +311,12 @@ def _build_round(args: list) -> exp.Round:
     return expression
 
 
-def _build_array_sort(args: list) -> exp.SortArray:
+def _build_array_sort(args: list) -> exp.ArraySort:
     asc = seq_get(args, 1)
     nulls_first = seq_get(args, 2)
-    if nulls_first is None and isinstance(asc, exp.Boolean):
-        nulls_first = exp.Boolean(this=not asc.this)
-    return exp.SortArray(this=seq_get(args, 0), asc=asc, nulls_first=nulls_first)
+    if nulls_first is None and (asc is None or isinstance(asc, exp.Boolean)):
+        nulls_first = exp.Boolean(this=asc is not None and not asc.this)
+    return exp.ArraySort(this=seq_get(args, 0), asc=asc, nulls_first=nulls_first)
 
 
 def _build_generator(args: list) -> exp.Generator:
@@ -330,8 +353,10 @@ class SnowflakeParser(parser.Parser):
     IDENTIFY_PIVOT_STRINGS = True
     TYPED_LAMBDA_ARGS = True
     DEFAULT_SAMPLING_METHOD = "BERNOULLI"
+    STRING_AGG_DEFAULT_SEPARATOR = ""
     COLON_IS_VARIANT_EXTRACT = True
     JSON_EXTRACT_REQUIRES_JSON_EXPRESSION = True
+    SUPPORTS_NTH_VALUE_FROM_MODIFIER = True
 
     TYPE_TOKENS = {*parser.Parser.TYPE_TOKENS, TokenType.FILE}
     STRUCT_TYPE_TOKENS = {*parser.Parser.STRUCT_TYPE_TOKENS, TokenType.FILE}
@@ -341,22 +366,30 @@ class SnowflakeParser(parser.Parser):
         *parser.Parser.ID_VAR_TOKENS,
         TokenType.EXCEPT,
         TokenType.INTEGRATION,
+        TokenType.LATERAL,
         TokenType.MATCH_CONDITION,
         TokenType.PACKAGE,
         TokenType.POLICY,
         TokenType.POOL,
         TokenType.ROLE,
+        TokenType.ROLLBACK,
         TokenType.RULE,
+        TokenType.USING,
         TokenType.VOLUME,
     }
 
+    FUNC_TOKENS = parser.Parser.FUNC_TOKENS | {TokenType.ROLLBACK, TokenType.TOP}
+
     ALIAS_TOKENS = parser.Parser.ALIAS_TOKENS | {
         TokenType.INTEGRATION,
+        TokenType.LATERAL,
         TokenType.PACKAGE,
         TokenType.POLICY,
         TokenType.POOL,
         TokenType.ROLE,
+        TokenType.ROLLBACK,
         TokenType.RULE,
+        TokenType.USING,
         TokenType.VOLUME,
     }
 
@@ -369,6 +402,7 @@ class SnowflakeParser(parser.Parser):
             TokenType.POLICY,
             TokenType.POOL,
             TokenType.ROLE,
+            TokenType.ROLLBACK,
             TokenType.RULE,
             TokenType.SEMI,
             TokenType.VOLUME,
@@ -381,7 +415,9 @@ class SnowflakeParser(parser.Parser):
     NO_PAREN_FUNCTIONS = {
         **parser.Parser.NO_PAREN_FUNCTIONS,
         TokenType.LOCALTIME: exp.Localtime,
-        TokenType.LOCALTIMESTAMP: exp.Localtimestamp,
+        # LOCALTIMESTAMP is a Snowflake alias of CURRENT_TIMESTAMP, like the parenthesised form in
+        # FUNCTION_PARSERS. Only Snowflake treats it as such, so it must not map to Localtimestamp.
+        TokenType.LOCALTIMESTAMP: exp.CurrentTimestamp,
         TokenType.CURRENT_TIME: exp.Localtime,
     }
 
@@ -497,6 +533,7 @@ class SnowflakeParser(parser.Parser):
             expression=seq_get(args, 1),
             null_on_zero_variance=True,
         ),
+        "COUNT_IF": lambda args: exp.CountIf(this=seq_get(args, 0), zero_on_all_null=True),
         "DATE": _build_datetime("DATE", exp.DType.DATE),
         "DATEFROMPARTS": _build_date_from_parts,
         "DATE_FROM_PARTS": _build_date_from_parts,
@@ -513,6 +550,8 @@ class SnowflakeParser(parser.Parser):
             date_part_boundary=True,
         ),
         "DAYNAME": lambda args: exp.Dayname(this=seq_get(args, 0), abbreviated=True),
+        # With the default WEEK_START = 0, Sunday is zero.
+        "DAYOFWEEK": build_dayofweek_zero_based,
         "DAYOFWEEKISO": exp.DayOfWeekIso.from_arg_list,
         "DIV0": _build_if_from_div0,
         "DIV0NULL": _build_if_from_div0null,
@@ -569,8 +608,8 @@ class SnowflakeParser(parser.Parser):
         "REGEXP_SUBSTR_ALL": _build_regexp_extract(exp.RegexpExtractAll),
         "RANDOM": lambda args: exp.Rand(
             this=seq_get(args, 0),
-            lower=exp.Literal.number(-9223372036854775808.0),  # -2^63 as float to avoid overflow
-            upper=exp.Literal.number(9223372036854775807.0),  # 2^63-1 as float
+            lower=exp.Literal.number(-9223372036854775808),
+            upper=exp.Literal.number(9223372036854775807),
         ),
         "REPLACE": build_replace_with_optional_replacement,
         "RIGHT": lambda args: exp.Right(
@@ -625,12 +664,8 @@ class SnowflakeParser(parser.Parser):
         "TIMESTAMP_FROM_PARTS": _build_timestamp_from_parts,
         "TIMESTAMPNTZFROMPARTS": _build_timestamp_from_parts,
         "TIMESTAMP_NTZ_FROM_PARTS": _build_timestamp_from_parts,
-        "TRUNC": lambda args, dialect: build_trunc(
-            args, dialect, date_trunc_requires_part=False, fractions_supported=True
-        ),
-        "TRUNCATE": lambda args, dialect: build_trunc(
-            args, dialect, date_trunc_requires_part=False, fractions_supported=True
-        ),
+        "TRUNC": _build_trunc,
+        "TRUNCATE": _build_trunc,
         "TRY_DECRYPT": lambda args: exp.Decrypt(
             this=seq_get(args, 0),
             passphrase=seq_get(args, 1),
@@ -734,8 +769,8 @@ class SnowflakeParser(parser.Parser):
         **parser.Parser.FUNCTION_PARSERS,
         "DATE_PART": lambda self: self._parse_date_part(),
         "DIRECTORY": lambda self: self._parse_directory(),
-        "OBJECT_CONSTRUCT_KEEP_NULL": lambda self: self._parse_json_object(),
-        "LISTAGG": lambda self: self._parse_string_agg(),
+        "OBJECT_CONSTRUCT_KEEP_NULL": lambda self: self._parse_object_construct_keep_null(),
+        "LISTAGG": lambda self: self._parse_listagg(),
         "SEMANTIC_VIEW": lambda self: self._parse_semantic_view(),
         "SUBSTR": lambda self: self._parse_substring(),
     }
@@ -757,22 +792,39 @@ class SnowflakeParser(parser.Parser):
     }
 
     STATEMENT_PARSERS = {
-        **parser.Parser.STATEMENT_PARSERS,
+        **{
+            k: v
+            for k, v in parser.Parser.STATEMENT_PARSERS.items()
+            if k not in (TokenType.PIVOT, TokenType.UNPIVOT)
+        },
         TokenType.GET: lambda self: self._parse_get(),
+        TokenType.LIST: lambda self: self._parse_list_stage(),
         TokenType.PUT: lambda self: self._parse_put(),
         TokenType.SHOW: lambda self: self._parse_show(),
         TokenType.UNDROP: lambda self: self._parse_undrop(),
+    }
+
+    PRIMARY_PARSERS = {
+        **parser.Parser.PRIMARY_PARSERS,
+        TokenType.STAGE_PATH: lambda self, token: self.expression(exp.var(token.text), token),
     }
 
     PROPERTY_PARSERS = {
         **parser.Parser.PROPERTY_PARSERS,
         "CREDENTIALS": lambda self: self._parse_credentials_property(),
         "FILE_FORMAT": lambda self: self._parse_file_format_property(),
+        "HYBRID": lambda self: self.expression(exp.HybridProperty()),
+        "IGNORE": lambda self: self._parse_ignore_property(),
+        "INTERACTIVE": lambda self: self.expression(exp.InteractiveProperty()),
         "LOCATION": lambda self: self._parse_location_property(),
         "ROW": lambda self: (
             self._parse_row_access_policy()
             if self._match_text_seq("ACCESS", "POLICY")
             else self._parse_row()
+        ),
+        "SCOPED": lambda self: (
+            self._match_texts(("TEMP", "TEMPORARY"))
+            and self.expression(exp.TemporaryProperty(scoped=True))
         ),
         "TAG": lambda self: self._parse_tag(),
         "USING": lambda self: (
@@ -847,6 +899,8 @@ class SnowflakeParser(parser.Parser):
 
     SHOW_TRIE = new_trie(key.split(" ") for key in SHOW_PARSERS)
 
+    SCHEMA_UNNAMED_CONSTRAINTS = parser.Parser.SCHEMA_UNNAMED_CONSTRAINTS - {"EXCLUDE"}
+
     CONSTRAINT_PARSERS = {
         **parser.Parser.CONSTRAINT_PARSERS,
         "WITH": lambda self: self._parse_with_constraint(),
@@ -855,17 +909,24 @@ class SnowflakeParser(parser.Parser):
         "TAG": lambda self: self._parse_with_constraint(),
     }
 
-    STAGED_FILE_SINGLE_TOKENS = {
+    STAGED_FILE_SINGLE_TOKENS: t.ClassVar = {
         TokenType.DOT,
         TokenType.MOD,
         TokenType.SLASH,
     }
 
-    FLATTEN_COLUMNS = ["SEQ", "KEY", "PATH", "INDEX", "VALUE", "THIS"]
+    FLATTEN_COLUMNS: t.ClassVar = ["SEQ", "KEY", "PATH", "INDEX", "VALUE", "THIS"]
 
-    SCHEMA_KINDS = {"OBJECTS", "TABLES", "VIEWS", "SEQUENCES", "UNIQUE KEYS", "IMPORTED KEYS"}
+    SCHEMA_KINDS: t.ClassVar = {
+        "OBJECTS",
+        "TABLES",
+        "VIEWS",
+        "SEQUENCES",
+        "UNIQUE KEYS",
+        "IMPORTED KEYS",
+    }
 
-    NON_TABLE_CREATABLES = {"STORAGE INTEGRATION", "TAG", "WAREHOUSE", "STREAMLIT"}
+    NON_TABLE_CREATABLES: t.ClassVar = {"STORAGE INTEGRATION", "TAG", "WAREHOUSE", "STREAMLIT"}
 
     UNDROP_OBJECTS: t.ClassVar[parser.OPTIONS_TYPE] = {
         **dict.fromkeys(
@@ -973,8 +1034,32 @@ class SnowflakeParser(parser.Parser):
 
         return self.expression(exp.Not(this=this))
 
+    def _parse_copy_property(self) -> exp.Property | None:
+        if self._match_text_seq("TAGS"):
+            return self.expression(exp.CopyTagsProperty())
+        return super()._parse_copy_property()
+
+    def _parse_ignore_property(self) -> exp.Property | None:
+        if not self._match_text_seq("GRANTS"):
+            self._retreat(self._index - 1)
+            return None
+
+        return self.expression(exp.IgnoreGrantsProperty())
+
     def _parse_tag(self) -> exp.Tags:
         return self.expression(exp.Tags(expressions=self._parse_wrapped_csv(self._parse_property)))
+
+    def _parse_property_before(self) -> exp.Expr | list[exp.Expr] | None:
+        prop = super()._parse_property_before()
+        if prop:
+            return prop
+
+        if not self._next or self._next.token_type != TokenType.EQ:
+            return None
+
+        return self._parse_sequence_properties() or self._parse_key_value_property(
+            self._parse_primary_or_var
+        )
 
     def _parse_with_constraint(self) -> exp.Expr | None:
         if self._prev.token_type != TokenType.WITH:
@@ -1035,6 +1120,20 @@ class SnowflakeParser(parser.Parser):
 
         return expression
 
+    def _parse_listagg(self) -> exp.GroupConcat:
+        expression = self._parse_string_agg()
+        expression.set("empty_string_on_empty", True)
+        return expression
+
+    def _parse_object_construct_keep_null(self) -> exp.JSONObject:
+        index = self._index
+        column = self._parse_column()
+        if column and column.is_star:
+            return self.expression(exp.JSONObject(expressions=[column]))
+
+        self._retreat(index)
+        return self._parse_json_object(agg=False)
+
     # https://docs.snowflake.com/en/sql-reference/functions/date_part.html
     # https://docs.snowflake.com/en/sql-reference/functions-date-time.html#label-supported-date-time-parts
     def _parse_date_part(self) -> exp.Expr | None:
@@ -1083,7 +1182,7 @@ class SnowflakeParser(parser.Parser):
         # https://docs.snowflake.com/en/user-guide/querying-stage
         if self._match(TokenType.STRING, advance=False):
             table = self._parse_string()
-        elif self._match_text_seq("@", advance=False):
+        elif self._match(TokenType.STAGE_PATH, advance=False):
             table = self._parse_location_path()
         else:
             table = None
@@ -1115,33 +1214,46 @@ class SnowflakeParser(parser.Parser):
 
         return table
 
-    def _parse_table(
+    def _parse_function_call(
         self,
-        schema: bool = False,
-        joins: bool = False,
-        alias_tokens: Collection[TokenType] | None = None,
-        parse_bracket: bool = False,
-        is_db_reference: bool = False,
-        parse_partition: bool = False,
-        consume_pipe: bool = False,
+        functions: dict[str, t.Callable] | None = None,
+        anonymous: bool = False,
+        optional_parens: bool = True,
+        any_token: bool = False,
     ) -> exp.Expr | None:
-        table = super()._parse_table(
-            schema=schema,
-            joins=joins,
-            alias_tokens=alias_tokens,
-            parse_bracket=parse_bracket,
-            is_db_reference=is_db_reference,
-            parse_partition=parse_partition,
+        this = super()._parse_function_call(
+            functions=functions,
+            anonymous=anonymous,
+            optional_parens=optional_parens,
+            any_token=any_token,
         )
-        if isinstance(table, exp.Table) and isinstance(table.this, exp.TableFromRows):
-            table_from_rows = table.this
-            for arg in exp.TableFromRows.arg_types:
-                if arg != "this":
-                    table_from_rows.set(arg, table.args.get(arg))
 
-            table = table_from_rows
+        # Snowflake can invoke a function whose name is dynamically resolved, e.g.
+        # `IDENTIFIER('my_func')(1, 2)`. The trailing argument list is the call's arguments.
+        #
+        # https://docs.snowflake.com/en/sql-reference/identifier-literal
+        if isinstance(this, exp.DynamicIdentifier) and self._match(
+            TokenType.L_PAREN, advance=False
+        ):
+            this.set("expressions", self._parse_wrapped_csv(self._parse_lambda))
 
-        return table
+        return this
+
+    def _parse_limit(
+        self,
+        this: exp.Expr | None = None,
+        top: bool = False,
+        skip_limit_token: bool = False,
+    ) -> exp.Expr | None:
+        # Only a bare number starts a TOP limit. TOP(x) is a function call.
+        if (
+            top
+            and self._curr.token_type == TokenType.TOP
+            and self._next.token_type != TokenType.NUMBER
+        ):
+            return this
+
+        return super()._parse_limit(this, top=top, skip_limit_token=skip_limit_token)
 
     def _parse_id_var(
         self,
@@ -1216,12 +1328,12 @@ class SnowflakeParser(parser.Parser):
         return self.expression(exp.Undrop(this=this, kind=kind.name, rename=rename))
 
     def _parse_put(self) -> exp.Put | exp.Command:
-        if self._curr.token_type != TokenType.STRING:
+        if self._curr.token_type not in (TokenType.STRING, TokenType.URI_START):
             return self._parse_as_command(self._prev)
 
         return self.expression(
             exp.Put(
-                this=self._parse_string(),
+                this=self._parse_string() or exp.Literal.string(self._parse_location_path().name),
                 target=self._parse_location_path(),
                 properties=self._parse_properties(),
             )
@@ -1245,6 +1357,16 @@ class SnowflakeParser(parser.Parser):
             exp.Get(this=self._parse_string(), target=target, properties=self._parse_properties())
         )
 
+    def _parse_list_stage(self) -> exp.ListStage:
+        this = self._parse_location_path() if self._curr else None
+        pattern = None
+        if self._match_text_seq("PATTERN", "="):
+            pattern = self._parse_string()
+            if pattern is None:
+                self.raise_error("Expected string after PATTERN =")
+
+        return self.expression(exp.ListStage(this=this, pattern=pattern))
+
     def _parse_location_property(self) -> exp.LocationProperty:
         self._match(TokenType.EQ)
         return self.expression(exp.LocationProperty(this=self._parse_location_path()))
@@ -1258,6 +1380,9 @@ class SnowflakeParser(parser.Parser):
         )
 
     def _parse_location_path(self) -> exp.Var:
+        if self._match_set((TokenType.STAGE_PATH, TokenType.URI_START)):
+            return self.expression(exp.var(self._prev.text), self._prev)
+
         start = self._curr
         self._advance_any(ignore_reserved=True)
 
@@ -1353,12 +1478,6 @@ class SnowflakeParser(parser.Parser):
         return cast
 
     def _parse_window(self, this: exp.Expr | None, alias: bool = False) -> exp.Expr | None:
-        if isinstance(this, exp.NthValue):
-            if self._match_text_seq("FROM"):
-                if self._match_texts(("FIRST", "LAST")):
-                    from_first = self._prev.text.upper() == "FIRST"
-                    this.set("from_first", from_first)
-
         result = super()._parse_window(this, alias)
 
         # Set default window frame for ranking functions if not present

@@ -6,12 +6,14 @@ from collections import deque
 
 from sqlglot import exp, parser
 from sqlglot.dialects.dialect import (
+    build_array_lambda_func,
     build_date_delta,
     build_formatted_time,
     build_json_extract_path,
     build_like,
 )
 from sqlglot.helper import seq_get
+from sqlglot.parser import IsPredicatePrecedence
 from sqlglot.tokens import Token, TokenType
 from builtins import type as Type
 
@@ -56,6 +58,22 @@ def _build_timestamp_trunc(unit: str) -> t.Callable[[list], exp.TimestampTrunc]:
     )
 
 
+def _build_array_sort(name: str, asc: bool) -> t.Callable[[list], exp.Func]:
+    # Both sorts put NULLs last; the lambda form sorts by a key, which ArraySort can't represent
+    return lambda args: (
+        exp.ArraySort(this=args[0], asc=None if asc else exp.false(), nulls_first=exp.false())
+        if len(args) == 1
+        else exp.Anonymous(this=name, expressions=args)
+    )
+
+
+def _build_without_extra_args(expr_type: type[exp.Func], name: str) -> t.Callable[[list], exp.Func]:
+    # The optional mode / timezone arguments have no counterpart in expr_type
+    return lambda args: (
+        expr_type(this=args[0]) if len(args) == 1 else exp.Anonymous(this=name, expressions=args)
+    )
+
+
 def _build_split_by_char(args: list) -> exp.Split | exp.Anonymous:
     sep = seq_get(args, 0)
     if isinstance(sep, exp.Literal):
@@ -87,7 +105,7 @@ TIMESTAMP_TRUNC_UNITS = {
 }
 
 
-AGG_FUNCTIONS = {
+_AGG_FUNCTIONS = {
     "count",
     "min",
     "max",
@@ -156,6 +174,7 @@ AGG_FUNCTIONS = {
     "quantile",
     "quantiles",
     "quantileExact",
+    "quantileExactInclusive",
     "quantilesExact",
     "quantilesExactExclusive",
     "quantileExactLow",
@@ -208,7 +227,7 @@ AGG_FUNCTIONS = {
 
 # Sorted longest-first so that compound suffixes (e.g. "SimpleState") are matched
 # before their sub-suffixes (e.g. "State") when resolving multi-combinator functions.
-AGG_FUNCTIONS_SUFFIXES: list[str] = sorted(
+_AGG_FUNCTIONS_SUFFIXES: list[str] = sorted(
     [
         "If",
         "Array",
@@ -231,16 +250,15 @@ AGG_FUNCTIONS_SUFFIXES: list[str] = sorted(
 )
 
 # Memoized examples of all 0- and 1-suffix aggregate function names
-AGG_FUNC_MAPPING: Mapping[str, tuple[str, str | None]] = {
-    f"{f}{sfx}": (f, sfx) for sfx in AGG_FUNCTIONS_SUFFIXES for f in AGG_FUNCTIONS
-} | {f: (f, None) for f in AGG_FUNCTIONS}
+_AGG_FUNC_MAPPING: Mapping[str, tuple[str, str | None]] = {
+    f"{f}{sfx}": (f, sfx) for sfx in _AGG_FUNCTIONS_SUFFIXES for f in _AGG_FUNCTIONS
+} | {f: (f, None) for f in _AGG_FUNCTIONS}
 
 
 class ClickHouseParser(parser.Parser):
-    # Tested in ClickHouse's playground, it seems that the following two queries do the same thing
-    # * select x from t1 union all select x from t2 limit 1;
-    # * select x from t1 union all (select x from t2 limit 1);
-    MODIFIERS_ATTACHED_TO_SET_OP = False
+    IS_PREDICATE_PRECEDENCE = IsPredicatePrecedence.LOW
+
+    SET_OP_MODIFIERS = {"settings", "format"}
     INTERVAL_SPANS = False
     OPTIONAL_ALIAS_TOKEN_CTE = False
     JOINS_HAVE_EQUAL_PRECEDENCE = True
@@ -250,6 +268,14 @@ class ClickHouseParser(parser.Parser):
             k: v
             for k, v in parser.Parser.FUNCTIONS.items()
             if k not in ("TRANSFORM", "APPROX_TOP_SUM")
+        },
+        **{
+            regexp_extract: lambda args: exp.RegexpExtract(
+                this=seq_get(args, 0),
+                expression=seq_get(args, 1),
+                group=seq_get(args, 2),
+            )
+            for regexp_extract in ("REGEXPEXTRACT", "REGEXP_EXTRACT", "REGEXP_SUBSTR")
         },
         **{f"TOSTARTOF{unit}": _build_timestamp_trunc(unit=unit) for unit in TIMESTAMP_TRUNC_UNITS},
         "ANY": exp.AnyValue.from_arg_list,
@@ -261,10 +287,15 @@ class ClickHouseParser(parser.Parser):
         "ARRAYMAX": exp.ArrayMax.from_arg_list,
         "ARRAYMIN": exp.ArrayMin.from_arg_list,
         "ARRAYREVERSE": exp.ArrayReverse.from_arg_list,
+        "ARRAYREVERSESORT": _build_array_sort("arrayReverseSort", asc=False),
         "ARRAYSLICE": exp.ArraySlice.from_arg_list,
+        "ARRAYSORT": _build_array_sort("arraySort", asc=True),
+        "ARRAYFILTER": build_array_lambda_func(exp.ArrayFilter, "arrayFilter"),
+        "ARRAYMAP": build_array_lambda_func(exp.Transform, "arrayMap"),
         "CURRENTDATABASE": exp.CurrentDatabase.from_arg_list,
         "CURRENTSCHEMAS": exp.CurrentSchemas.from_arg_list,
         "COUNTIF": _build_count_if,
+        "COUNTMATCHES": exp.RegexpCount.from_arg_list,
         "CITYHASH64": exp.CityHash64.from_arg_list,
         "COSINEDISTANCE": exp.CosineDistance.from_arg_list,
         "VERSION": exp.CurrentVersion.from_arg_list,
@@ -275,11 +306,19 @@ class ClickHouseParser(parser.Parser):
         "DATE_FORMAT": _build_datetime_format(exp.TimeToStr),
         "DATE_SUB": build_date_delta(exp.DateSub, default_unit=None),
         "DATESUB": build_date_delta(exp.DateSub, default_unit=None),
+        "DATETRUNC": exp.DateTrunc.from_arg_list,
         "FORMATDATETIME": _build_datetime_format(exp.TimeToStr),
+        "GROUPBITAND": exp.BitwiseAndAgg.from_arg_list,
+        "GROUPBITOR": exp.BitwiseOrAgg.from_arg_list,
+        "GROUPBITXOR": exp.BitwiseXorAgg.from_arg_list,
         "HAS": exp.ArrayContains.from_arg_list,
         "ILIKE": build_like(exp.ILike),
+        "ISINFINITE": exp.IsInf.from_arg_list,
+        "JSONEXTRACTRAW": build_json_extract_path(
+            exp.JSONExtract, zero_based_indexing=False, arrow_req_json_type=True
+        ),
         "JSONEXTRACTSTRING": build_json_extract_path(
-            exp.JSONExtractScalar, zero_based_indexing=False
+            exp.JSONExtractScalar, zero_based_indexing=False, arrow_req_json_type=True
         ),
         "LENGTH": lambda args: exp.Length(this=seq_get(args, 0), binary=True),
         "LIKE": build_like(exp.Like),
@@ -294,31 +333,46 @@ class ClickHouseParser(parser.Parser):
         "TIMESTAMPSUB": build_date_delta(exp.TimestampSub, default_unit=None),
         "TIMESTAMP_ADD": build_date_delta(exp.TimestampAdd, default_unit=None),
         "TIMESTAMPADD": build_date_delta(exp.TimestampAdd, default_unit=None),
+        **dict.fromkeys(
+            ("TODAYOFWEEK", "DAYOFWEEK"), _build_without_extra_args(exp.DayOfWeekIso, "toDayOfWeek")
+        ),
+        "TOISOWEEK": _build_without_extra_args(exp.WeekOfYear, "toISOWeek"),
+        "TOISOYEAR": _build_without_extra_args(exp.YearOfWeekIso, "toISOYear"),
         "TOMONDAY": _build_timestamp_trunc("WEEK"),
         "UNIQ": exp.ApproxDistinct.from_arg_list,
         "MD5": exp.MD5Digest.from_arg_list,
-        "SHA256": lambda args: exp.SHA2(this=seq_get(args, 0), length=exp.Literal.number(256)),
-        "SHA512": lambda args: exp.SHA2(this=seq_get(args, 0), length=exp.Literal.number(512)),
+        "SHA1": exp.SHA1Digest.from_arg_list,
+        "SHA256": lambda args: exp.SHA2Digest(
+            this=seq_get(args, 0), length=exp.Literal.number(256)
+        ),
+        "SHA512": lambda args: exp.SHA2Digest(
+            this=seq_get(args, 0), length=exp.Literal.number(512)
+        ),
         "SPLITBYCHAR": _build_split_by_char,
         "SPLITBYREGEXP": _build_split(exp.RegexpSplit),
         "SPLITBYSTRING": _build_split(exp.Split),
         "SUBSTRINGINDEX": exp.SubstringIndex.from_arg_list,
         "TOTYPENAME": exp.Typeof.from_arg_list,
+        "TRIMBOTH": exp.Trim.from_arg_list,
+        "TRIMLEFT": parser.build_trim,
+        "TRIMRIGHT": lambda args: parser.build_trim(args, is_left=False),
         "EDITDISTANCE": exp.Levenshtein.from_arg_list,
         "JAROWINKLERSIMILARITY": exp.JarowinklerSimilarity.from_arg_list,
         "LEVENSHTEINDISTANCE": exp.Levenshtein.from_arg_list,
         "UTCTIMESTAMP": exp.UtcTimestamp.from_arg_list,
     }
 
-    AGG_FUNCTIONS = AGG_FUNCTIONS
-    AGG_FUNCTIONS_SUFFIXES = AGG_FUNCTIONS_SUFFIXES
+    AGG_FUNCTIONS: t.ClassVar = _AGG_FUNCTIONS
+    AGG_FUNCTIONS_SUFFIXES: t.ClassVar = _AGG_FUNCTIONS_SUFFIXES
 
     FUNC_TOKENS = {
         *parser.Parser.FUNC_TOKENS,
         TokenType.AND,
         TokenType.FILE,
         TokenType.OR,
+        TokenType.PASTE,
         TokenType.SET,
+        TokenType.VIEW,
     }
 
     RESERVED_TOKENS = parser.Parser.RESERVED_TOKENS - {TokenType.SELECT}
@@ -328,7 +382,7 @@ class ClickHouseParser(parser.Parser):
         TokenType.LIKE,
     }
 
-    AGG_FUNC_MAPPING = AGG_FUNC_MAPPING
+    AGG_FUNC_MAPPING: t.ClassVar = _AGG_FUNC_MAPPING
 
     @classmethod
     def _resolve_clickhouse_agg(cls, name: str) -> tuple[str, Sequence[str]] | None:
@@ -342,8 +396,8 @@ class ClickHouseParser(parser.Parser):
         # AGG_FUNCTIONS_SUFFIXES_SORTED). This loop only runs for 2 or more suffixes,
         # as AGG_FUNC_MAPPING memoizes all 0- and 1-suffix
         accumulated_suffixes: deque[str] = deque()
-        while (parts := AGG_FUNC_MAPPING.get(name)) is None:
-            for suffix in AGG_FUNCTIONS_SUFFIXES:
+        while (parts := _AGG_FUNC_MAPPING.get(name)) is None:
+            for suffix in _AGG_FUNCTIONS_SUFFIXES:
                 if name.endswith(suffix) and len(name) != len(suffix):
                     accumulated_suffixes.appendleft(suffix)
                     name = name[: -len(suffix)]
@@ -368,14 +422,18 @@ class ClickHouseParser(parser.Parser):
         "MEDIAN": lambda self: self._parse_quantile(),
         "COLUMNS": lambda self: self._parse_columns(),
         "TUPLE": lambda self: exp.Struct.from_arg_list(self._parse_function_args(alias=True)),
-        "AND": lambda self: exp.and_(*self._parse_function_args(alias=False)),
-        "OR": lambda self: exp.or_(*self._parse_function_args(alias=False)),
-        "XOR": lambda self: exp.xor(*self._parse_function_args(alias=False)),
+        "AND": lambda self: self._parse_connector_function(exp.and_),
+        "OR": lambda self: self._parse_connector_function(exp.or_),
+        "XOR": lambda self: self._parse_xor(),
+        "VIEW": lambda self: self.expression(
+            exp.Anonymous(this="view", expressions=[self._parse_select()])
+        ),
     }
 
     PROPERTY_PARSERS = {
         **{k: v for k, v in parser.Parser.PROPERTY_PARSERS.items() if k != "DYNAMIC"},
         "ENGINE": lambda self: self._parse_engine_property(),
+        "REFRESH": lambda self: self._parse_auto_refresh_property(),
         "UUID": lambda self: self.expression(exp.UuidProperty(this=self._parse_string())),
     }
 
@@ -407,6 +465,7 @@ class ClickHouseParser(parser.Parser):
         TokenType.ANY,
         TokenType.ASOF,
         TokenType.ARRAY,
+        TokenType.PASTE,
     }
 
     TABLE_ALIAS_TOKENS = parser.Parser.TABLE_ALIAS_TOKENS - {
@@ -416,6 +475,7 @@ class ClickHouseParser(parser.Parser):
         TokenType.ASOF,
         TokenType.FINAL,
         TokenType.FORMAT,
+        TokenType.PASTE,
         TokenType.SETTINGS,
     }
 
@@ -444,7 +504,7 @@ class ClickHouseParser(parser.Parser):
 
     ALTER_PARSERS = {
         **parser.Parser.ALTER_PARSERS,
-        "MODIFY": lambda self: self._parse_alter_table_modify(),
+        "MODIFY": lambda self: self._parse_alter_table_alter(),
         "REPLACE": lambda self: self._parse_alter_table_replace(),
     }
 
@@ -511,7 +571,7 @@ class ClickHouseParser(parser.Parser):
 
         return dtype
 
-    def _parse_extract(self) -> exp.Extract | exp.Anonymous:
+    def _parse_extract(self) -> exp.Expr:
         index = self._index
         this = self._parse_bitwise()
         if self._match(TokenType.FROM):
@@ -599,13 +659,16 @@ class ClickHouseParser(parser.Parser):
 
         return bracket
 
-    def _parse_global_in(self, this: exp.Expr | None) -> exp.Not | exp.In:
+    def _parse_global_in(self, this: exp.Expr | None) -> exp.Not | exp.In | None:
+        index = self._index - 1
         is_negated = self._match(TokenType.NOT)
-        in_expr: exp.In | None = None
-        if self._match(TokenType.IN):
-            in_expr = self._parse_in(this)
-            in_expr.set("is_global", True)
-        return self.expression(exp.Not(this=in_expr)) if is_negated else t.cast(exp.In, in_expr)
+        if not self._match(TokenType.IN):
+            self._retreat(index)
+            return None
+
+        in_expr = self._parse_in(this)
+        in_expr.set("is_global", True)
+        return self.expression(exp.Not(this=in_expr)) if is_negated else in_expr
 
     def _parse_table(
         self,
@@ -641,9 +704,9 @@ class ClickHouseParser(parser.Parser):
         return super()._parse_position(haystack_first=True)
 
     # https://clickhouse.com/docs/en/sql-reference/statements/select/with/
-    def _parse_cte(self) -> exp.CTE | None:
+    def _parse_cte(self) -> exp.CTE | exp.FunctionSpecification | None:
         # WITH <identifier> AS <subquery expression>
-        cte: exp.CTE | None = self._try_parse(super()._parse_cte)
+        cte: exp.CTE | exp.FunctionSpecification | None = self._try_parse(super()._parse_cte)
 
         if not cte:
             # WITH <expression> AS <identifier>
@@ -656,13 +719,16 @@ class ClickHouseParser(parser.Parser):
     def _parse_join_parts(
         self,
     ) -> tuple[Token | None, Token | None, Token | None]:
-        is_global = self._prev if self._match(TokenType.GLOBAL) else None
+        method = self._prev if self._match_set((TokenType.GLOBAL, TokenType.NATURAL)) else None
 
         kind_pre = self._prev if self._match_set(self.JOIN_KINDS) else None
         side = self._prev if self._match_set(self.JOIN_SIDES) else None
         kind = self._prev if self._match_set(self.JOIN_KINDS) else None
 
-        return is_global, side or kind, kind_pre or kind
+        if kind and kind.token_type == TokenType.ARRAY:
+            return method, side or kind_pre, kind
+
+        return method, side or kind, kind_pre or kind
 
     def _parse_join(
         self,
@@ -673,18 +739,15 @@ class ClickHouseParser(parser.Parser):
         join = super()._parse_join(
             skip_join_token=skip_join_token, parse_bracket=True, alias_tokens=alias_tokens
         )
-        if join:
-            method = join.args.get("method")
+        if join and join.method == "GLOBAL":
             join.set("method", None)
-            join.set("global_", method)
-
-            # tbl ARRAY JOIN arr <-- this should be a `Column` reference, not a `Table`
-            # https://clickhouse.com/docs/en/sql-reference/statements/select/array-join
-            if join.kind == "ARRAY":
-                for table in join.find_all(exp.Table):
-                    table.replace(table.to_column())
+            join.set("global_", "GLOBAL")
 
         return join
+
+    def _parse_xor(self) -> exp.Expr:
+        args = self._parse_function_args(alias=False)
+        return exp.xor(*args) if args else self.expression(exp.Xor())
 
     def _parse_function(
         self,
@@ -703,7 +766,7 @@ class ClickHouseParser(parser.Parser):
         func = expr.this if isinstance(expr, exp.Window) else expr
 
         # Aggregate functions can be split in 2 parts: <func_name><suffix[es]>
-        parts = self._resolve_clickhouse_agg(func.this) if isinstance(func, exp.Anonymous) else None
+        parts = self._resolve_clickhouse_agg(func.name) if isinstance(func, exp.Anonymous) else None
 
         if parts:
             anon_func: exp.Anonymous = t.cast(exp.Anonymous, func)
@@ -801,6 +864,58 @@ class ClickHouseParser(parser.Parser):
                 self._retreat(index)
         return None
 
+    def _parse_auto_refresh_property(self) -> exp.AutoRefreshProperty | None:
+        index = self._index - 1
+        cadence = self._prev.text.upper() if self._match_texts(("EVERY", "AFTER")) else None
+        interval = (
+            self._parse_interval(require_interval=False, parse_function_unit=False)
+            if cadence
+            else None
+        )
+
+        if cadence and not interval:
+            self._retreat(index)
+            return None
+
+        offset = None
+        if self._match_text_seq("OFFSET"):
+            offset = self._parse_interval(require_interval=False, parse_function_unit=False)
+            if not offset:
+                self._retreat(index)
+                return None
+
+        randomize = None
+        if self._match_text_seq("RANDOMIZE", "FOR"):
+            randomize = self._parse_interval(require_interval=False, parse_function_unit=False)
+            if not randomize:
+                self._retreat(index)
+                return None
+
+        dependencies = None
+        if self._match_text_seq("DEPENDS", "ON"):
+            dependencies = self._parse_csv(lambda: self._parse_table_parts(schema=True))
+            if not dependencies:
+                self._retreat(index)
+                return None
+
+        if not cadence and not dependencies:
+            self._retreat(index)
+            return None
+
+        settings = self._parse_settings_property() if self._match_text_seq("SETTINGS") else None
+
+        return self.expression(
+            exp.AutoRefreshProperty(
+                this=interval,
+                cadence=cadence,
+                offset=offset,
+                randomize=randomize,
+                expressions=dependencies,
+                settings=settings,
+                append=self._match_text_seq("APPEND"),
+            )
+        )
+
     def _parse_index_constraint(self, kind: str | None = None) -> exp.IndexColumnConstraint:
         # INDEX name1 expr TYPE type1(args) GRANULARITY value
         this = self._parse_id_var()
@@ -841,19 +956,28 @@ class ClickHouseParser(parser.Parser):
             exp.ReplacePartition(expression=partition, source=self._parse_table_parts())
         )
 
-    def _parse_alter_table_modify(self) -> exp.Expr | None:
-        if properties := self._parse_properties():
-            return self.expression(exp.AlterModifySqlSecurity(expressions=properties.expressions))
-        return None
+    def _parse_alter_table_alter(self) -> exp.Expr | None:
+        # MODIFY forms other than MODIFY COLUMN (SQL SECURITY, ORDER BY, TTL, COMMENT, ...)
+        # are parsed as properties, since ALTER can now reach this path too
+        if self._prev.text.upper() == "MODIFY" and not self._match(TokenType.COLUMN, advance=False):
+            if properties := self._parse_properties():
+                return self.expression(
+                    exp.AlterModifySqlSecurity(expressions=properties.expressions)
+                )
+            return None
+
+        # https://clickhouse.com/docs/sql-reference/statements/alter/column#modify-column
+        alter = super()._parse_alter_table_alter()
+        return None if self._curr else alter
 
     def _parse_definer(self) -> exp.DefinerProperty | None:
         self._match(TokenType.EQ)
         if self._match(TokenType.CURRENT_USER):
             return exp.DefinerProperty(this=exp.Var(this=self._prev.text.upper()))
-        return exp.DefinerProperty(this=self._parse_string())
+        return exp.DefinerProperty(this=self._parse_string() or self._parse_id_var())
 
     def _parse_projection_def(self) -> exp.ProjectionDef | None:
-        if not self._match_text_seq("PROJECTION"):
+        if not self._match(TokenType.PROJECTION):
             return None
 
         return self.expression(
@@ -901,11 +1025,13 @@ class ClickHouseParser(parser.Parser):
         # In INSERT INTO statements the same clause actually references multiple columns (opposite semantics),
         # but the final result is not altered by the extra parentheses.
         # Note: Clickhouse allows VALUES([structure], value, ...) so the branch checks for the last expression
+        # A single-value tuple is generated as "(x)", which is parsed back into a Paren
+        # rather than a Tuple, so it's unwrapped here to keep this rewrite idempotent
         expressions = value.expressions
         if values and not isinstance(expressions[-1], exp.Tuple):
             value.set(
                 "expressions",
-                [self.expression(exp.Tuple(expressions=[expr])) for expr in expressions],
+                [self.expression(exp.Tuple(expressions=[expr.unnest()])) for expr in expressions],
             )
 
         return value

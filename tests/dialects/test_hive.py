@@ -1,9 +1,39 @@
 from tests.dialects.test_dialect import Validator
-from sqlglot import exp
+from sqlglot import UnsupportedError, exp
 
 
 class TestHive(Validator):
     dialect = "hive"
+
+    def test_add_columns(self):
+        sql = "ALTER TABLE Payments ADD COLUMNS (Stock DECIMAL(38, 0), dropid VARCHAR(500))"
+        self.validate_all(
+            sql,
+            write={
+                "hive": sql,
+                "spark": sql,
+                "oracle": "ALTER TABLE Payments ADD (Stock NUMBER(38, 0), dropid VARCHAR2(500))",
+                "snowflake": "ALTER TABLE Payments ADD Stock DECIMAL(38, 0), dropid VARCHAR(500)",
+                "tsql": "ALTER TABLE Payments ADD Stock NUMERIC(38, 0), dropid VARCHAR(500)",
+            },
+        )
+
+    def test_is_precedence(self):
+        self.validate_all(
+            "SELECT FALSE IS DISTINCT FROM NULL = NULL",
+            write={
+                "hive": "SELECT (FALSE IS DISTINCT FROM NULL) = NULL",
+                "spark": "SELECT (FALSE IS DISTINCT FROM NULL) = NULL",
+                "postgres": "SELECT (FALSE IS DISTINCT FROM NULL) = NULL",
+            },
+        )
+        self.validate_all(
+            "SELECT FALSE IS DISTINCT FROM NULL < NULL",
+            write={
+                "hive": "SELECT FALSE IS DISTINCT FROM (NULL < NULL)",
+                "spark": "SELECT FALSE IS DISTINCT FROM (NULL < NULL)",
+            },
+        )
 
     def test_bits(self):
         self.validate_all(
@@ -127,10 +157,10 @@ class TestHive(Validator):
         self.validate_all(
             "1.0bd",
             write={
-                "duckdb": "TRY_CAST(1.0 AS DECIMAL)",
-                "presto": "TRY_CAST(1.0 AS DECIMAL)",
-                "hive": "CAST(1.0 AS DECIMAL)",
-                "spark": "CAST(1.0 AS DECIMAL)",
+                "duckdb": "TRY_CAST('1.0' AS DECIMAL(1, 0))",
+                "presto": "TRY_CAST('1.0' AS DECIMAL(1, 0))",
+                "hive": "CAST('1.0' AS DECIMAL(1, 0))",
+                "spark": "CAST('1.0' AS DECIMAL(1, 0))",
             },
         )
         self.validate_all(
@@ -165,6 +195,8 @@ class TestHive(Validator):
                 "spark": "CREATE TABLE test STORED AS PARQUET TBLPROPERTIES ('x'='1', 'Z'='2') AS SELECT 1",
             },
         )
+
+        self.validate_identity("CREATE TABLE t (a INT) TBLPROPERTIES ('a\\') ; SELECT 1; --'='1')")
 
         self.validate_all(
             "CREATE TABLE test STORED AS INPUTFORMAT 'foo1' OUTPUTFORMAT 'foo2'",
@@ -212,6 +244,21 @@ class TestHive(Validator):
 
         self.validate_identity("ALTER TABLE X ADD COLUMNS (y INT, z STRING)")
         self.validate_identity("ALTER TABLE X ADD COLUMNS (y INT, z STRING) CASCADE")
+        replace = self.validate_identity(
+            "ALTER TABLE X REPLACE COLUMNS (y INT COMMENT 'c', z STRING) CASCADE"
+        )
+        self.assertIsInstance(replace.args["actions"][0], exp.ReplaceColumns)
+
+        # Column definitions we can't parse yet keep falling back to a Command
+        for sql in (
+            "ALTER TABLE t REPLACE COLUMNS (a INT COMMENT 'it''s')",
+            "ALTER TABLE t REPLACE COLUMNS (a UNIONTYPE<INT, STRING>)",
+            "ALTER TABLE t REPLACE COLUMNS (a TIMESTAMPLOCALTZ)",
+        ):
+            with self.subTest(sql):
+                self.assertIsInstance(
+                    self.validate_identity(sql, check_command_warning=True), exp.Command
+                )
 
         self.validate_identity(
             """CREATE EXTERNAL TABLE x (y INT) ROW FORMAT SERDE 'serde' ROW FORMAT DELIMITED FIELDS TERMINATED BY '1' WITH SERDEPROPERTIES ('input.regex'='')""",
@@ -315,6 +362,17 @@ class TestHive(Validator):
                 "spark": "SELECT a FROM x LATERAL VIEW EXPLODE(ARRAY(y)) t AS a",
             },
         )
+        self.validate_all(
+            "FROM x LATERAL VIEW EXPLODE(y) t AS a SELECT a",
+            write={
+                "presto": "SELECT a FROM x CROSS JOIN UNNEST(y) AS t(a)",
+                "hive": "SELECT a FROM x LATERAL VIEW EXPLODE(y) t AS a",
+            },
+        )
+        self.validate_identity(
+            "SELECT * FROM (FROM x LATERAL VIEW EXPLODE(y) t AS a SELECT a) AS q",
+            "SELECT * FROM (SELECT a FROM x LATERAL VIEW EXPLODE(y) t AS a) AS q",
+        )
 
     def test_quotes(self):
         self.validate_all(
@@ -347,12 +405,12 @@ class TestHive(Validator):
         self.validate_all(
             "'\\\\\\\\a'",
             read={
-                "drill": "'\\\\\\\\a'",
+                "drill": "'\\\\a'",
                 "duckdb": "'\\\\a'",
                 "presto": "'\\\\a'",
             },
             write={
-                "drill": "'\\\\\\\\a'",
+                "drill": "'\\\\a'",
                 "duckdb": "'\\\\a'",
                 "hive": "'\\\\\\\\a'",
                 "presto": "'\\\\a'",
@@ -383,7 +441,19 @@ class TestHive(Validator):
             },
         )
 
+    def test_interval(self):
+        self.validate_identity(
+            "SELECT INTERVAL 23 HOUR + 59 MINUTE AS result",
+            "SELECT INTERVAL '23' HOUR + INTERVAL '59' MINUTE AS result",
+        )
+        self.validate_identity(
+            "SELECT INTERVAL '23' HOUR + '59' MINUTE AS result",
+            "SELECT INTERVAL '23' HOUR + INTERVAL '59' MINUTE AS result",
+        )
+
     def test_time(self):
+        # A missing parse format falls back to plain CAST, instead of UNIX_TIMESTAMP(x, None)
+        self.validate_all("STR_TO_DATE(x)", write={"hive": "CAST(x AS DATE)"})
         self.validate_all(
             "(UNIX_TIMESTAMP(y) - UNIX_TIMESTAMP(x)) * 1000",
             read={
@@ -430,9 +500,9 @@ class TestHive(Validator):
         self.validate_all(
             "DATE_FORMAT('2020-01-01', 'yyyy-MM-dd HH:mm:ss')",
             write={
-                "bigquery": "FORMAT_DATE('%F %T', CAST('2020-01-01' AS DATETIME))",
+                "bigquery": "FORMAT_DATE('%Y-%m-%d %H:%M:%S', CAST('2020-01-01' AS DATETIME))",
                 "duckdb": "STRFTIME(CAST('2020-01-01' AS TIMESTAMP), '%Y-%m-%d %H:%M:%S')",
-                "presto": "DATE_FORMAT(CAST('2020-01-01' AS TIMESTAMP), '%Y-%m-%d %T')",
+                "presto": "DATE_FORMAT(CAST('2020-01-01' AS TIMESTAMP), '%Y-%m-%d %H:%i:%s')",
                 "hive": "DATE_FORMAT('2020-01-01', 'yyyy-MM-dd HH:mm:ss')",
                 "spark": "DATE_FORMAT('2020-01-01', 'yyyy-MM-dd HH:mm:ss')",
             },
@@ -484,10 +554,10 @@ class TestHive(Validator):
             "UNIX_TIMESTAMP(x)",
             write={
                 "duckdb": "EPOCH(STRPTIME(x, '%Y-%m-%d %H:%M:%S'))",
-                "presto": "TO_UNIXTIME(COALESCE(TRY(DATE_PARSE(CAST(x AS VARCHAR), '%Y-%m-%d %T')), PARSE_DATETIME(DATE_FORMAT(x, '%Y-%m-%d %T'), 'yyyy-MM-dd HH:mm:ss')))",
+                "presto": "TO_UNIXTIME(COALESCE(TRY(DATE_PARSE(CAST(x AS VARCHAR), '%Y-%m-%d %H:%i:%s')), PARSE_DATETIME(DATE_FORMAT(x, '%Y-%m-%d %H:%i:%s'), 'yyyy-MM-dd HH:mm:ss')))",
                 "hive": "UNIX_TIMESTAMP(x)",
                 "spark": "UNIX_TIMESTAMP(x)",
-                "": "STR_TO_UNIX(x, '%Y-%m-%d %H:%M:%S')",
+                "": "STR_TO_UNIX(x, '%Y-%mstrict-%dstrict %Hstrict:%Mstrict:%Sstrict')",
             },
         )
 
@@ -546,16 +616,17 @@ class TestHive(Validator):
             "INSERT OVERWRITE TABLE zipcodes PARTITION(state = 0) VALUES (896, 'US', 'TAMPA', 33607)"
         )
         self.validate_identity(
-            "INSERT OVERWRITE DIRECTORY 'x' ROW FORMAT DELIMITED FIELDS TERMINATED BY '\001' COLLECTION ITEMS TERMINATED BY ',' MAP KEYS TERMINATED BY ':' LINES TERMINATED BY '' STORED AS TEXTFILE SELECT * FROM `a`.`b`"
+            "INSERT OVERWRITE DIRECTORY 'x' ROW FORMAT DELIMITED FIELDS TERMINATED BY '\001' COLLECTION ITEMS TERMINATED BY ',' MAP KEYS TERMINATED BY ':' LINES TERMINATED BY '' STORED AS TEXTFILE SELECT * FROM `a`.`b`",
+            "INSERT OVERWRITE DIRECTORY 'x' ROW FORMAT DELIMITED FIELDS TERMINATED BY '\\001' COLLECTION ITEMS TERMINATED BY ',' MAP KEYS TERMINATED BY ':' LINES TERMINATED BY '' STORED AS TEXTFILE SELECT * FROM `a`.`b`",
         )
         self.validate_identity(
-            "SELECT a, b, SUM(c) FROM tabl AS t GROUP BY a, b, GROUPING SETS ((a, b), a)"
+            "SELECT a, b, SUM(c) FROM tabl AS t GROUP BY a, b GROUPING SETS ((a, b), a)"
         )
         self.validate_identity(
-            "SELECT a, b, SUM(c) FROM tabl AS t GROUP BY a, b, GROUPING SETS ((t.a, b), a)"
+            "SELECT a, b, SUM(c) FROM tabl AS t GROUP BY t.a, b GROUPING SETS ((t.a, b), t.a)"
         )
         self.validate_identity(
-            "SELECT a, b, SUM(c) FROM tabl AS t GROUP BY a, FOO(b), GROUPING SETS ((a, FOO(b)), a)"
+            "SELECT a, ABS(b) AS b, SUM(c) FROM tabl AS t GROUP BY a, ABS(b) GROUPING SETS ((a, ABS(b)), a)"
         )
         self.validate_identity(
             "SELECT key, value, GROUPING__ID, COUNT(*) FROM T1 GROUP BY key, value WITH CUBE"
@@ -728,19 +799,6 @@ class TestHive(Validator):
             },
         )
         self.validate_all(
-            "SELECT SORT_ARRAY(x, FALSE)",
-            read={
-                "duckdb": "SELECT ARRAY_REVERSE_SORT(x)",
-                "spark": "SELECT SORT_ARRAY(x, FALSE)",
-            },
-            write={
-                "duckdb": "SELECT ARRAY_REVERSE_SORT(x)",
-                "presto": "SELECT ARRAY_SORT(x, (a, b) -> CASE WHEN a < b THEN 1 WHEN a > b THEN -1 ELSE 0 END)",
-                "hive": "SELECT SORT_ARRAY(x, FALSE)",
-                "spark": "SELECT SORT_ARRAY(x, FALSE)",
-            },
-        )
-        self.validate_all(
             "GET_JSON_OBJECT(x, '$.name')",
             write={
                 "presto": "JSON_EXTRACT_SCALAR(x, '$.name')",
@@ -826,7 +884,7 @@ class TestHive(Validator):
             write={
                 "duckdb": "x // y",
                 "databricks": "x DIV y",
-                "presto": "CAST(CAST(x AS DOUBLE) / y AS INTEGER)",
+                "presto": "CAST(TRUNCATE(CAST(x AS DOUBLE) / y) AS BIGINT)",
                 "spark2": "x DIV y",
                 "spark": "x DIV y",
             },
@@ -872,9 +930,9 @@ class TestHive(Validator):
             },
         )
         self.validate_all(
-            "SELECT a, SUM(c) FROM t GROUP BY a, DATE_FORMAT(b, 'yyyy'), GROUPING SETS ((a, DATE_FORMAT(b, 'yyyy')), a)",
+            "SELECT a, SUM(c) FROM t GROUP BY a, DATE_FORMAT(b, 'yyyy') GROUPING SETS ((a, DATE_FORMAT(b, 'yyyy')), a)",
             write={
-                "hive": "SELECT a, SUM(c) FROM t GROUP BY a, DATE_FORMAT(b, 'yyyy'), GROUPING SETS ((a, DATE_FORMAT(b, 'yyyy')), a)",
+                "hive": "SELECT a, SUM(c) FROM t GROUP BY a, DATE_FORMAT(b, 'yyyy') GROUPING SETS ((a, DATE_FORMAT(b, 'yyyy')), a)",
             },
         )
         self.validate_all(
@@ -929,7 +987,21 @@ class TestHive(Validator):
             write={
                 "spark2": "SELECT EXISTS(ARRAY(2, 3), x -> x % 2 = 0)",
                 "spark": "SELECT EXISTS(ARRAY(2, 3), x -> x % 2 = 0)",
-                "databricks": "SELECT EXISTS(ARRAY(2, 3), x -> x % 2 = 0)",
+                "databricks": "SELECT EXISTS(ARRAY(2, 3), x -> x % NULLIF(2, 0) = 0)",
+            },
+        )
+        self.validate_all(
+            "SELECT EXISTS(arr, x -> x > 2)",
+            write={
+                "hive": "SELECT EXISTS(arr, x -> x > 2)",
+                "spark": "SELECT EXISTS(arr, x -> x > 2)",
+                "duckdb": "SELECT (ARRAY_LENGTH(LIST_FILTER(arr, LAMBDA x : x > 2)) <> 0)",
+                "postgres": "SELECT (CARDINALITY(ARRAY(SELECT x FROM UNNEST(arr) AS _t0(x) WHERE x > 2)) <> 0)",
+                "bigquery": "SELECT (ARRAY_LENGTH(ARRAY(SELECT x FROM UNNEST(arr) AS x WHERE x > 2)) <> 0)",
+                "presto": "SELECT ANY_MATCH(arr, x -> x > 2)",
+                "trino": "SELECT ANY_MATCH(arr, x -> x > 2)",
+                "snowflake": UnsupportedError,
+                "mysql": UnsupportedError,
             },
         )
 
@@ -1024,10 +1096,13 @@ class TestHive(Validator):
             },
         )
 
+        self.validate_identity("""SELECT PARSE_JSON('{"key": 123}')""")
+        self.validate_identity("""SELECT TO_JSON(PARSE_JSON('{"key": 123}'))""")
+
     def test_escapes(self) -> None:
         self.validate_identity("'\n'", "'\\n'")
         self.validate_identity("'\\n'")
-        self.validate_identity("'\\\n'", "'\\\\\\n'")
+        self.validate_identity("'\\\n'", "'\\n'")
         self.validate_identity("'\\\\n'")
         self.validate_identity("''")
         self.validate_identity("'\\\\'")
@@ -1165,4 +1240,73 @@ class TestHive(Validator):
         self.assertEqual(
             expr.sql(dialect="hive"),
             "CREATE FUNCTION my_func AS 'com.example.MyFunc' USING JAR 'hdfs://new/path.jar'",
+        )
+
+    def test_multitable_inserts(self):
+        self.validate_identity("FROM x INSERT OVERWRITE TABLE a SELECT k, v")
+        self.validate_identity(
+            "FROM x INSERT INTO TABLE a SELECT k", "FROM x INSERT INTO a SELECT k"
+        )
+        self.validate_identity(
+            "FROM x AS v "
+            "INSERT OVERWRITE TABLE a PARTITION(ds = '1') SELECT v.k, v.m['c'] AS c WHERE v.os = 'ios' "
+            "INSERT OVERWRITE TABLE b PARTITION(ds) SELECT v.k, v.ds WHERE v.os = 'android' "
+            "INSERT INTO c SELECT v.os, COUNT(DISTINCT v.k) AS uv GROUP BY v.os"
+        )
+        self.validate_identity(
+            "FROM x INSERT OVERWRITE LOCAL DIRECTORY '/tmp/a' SELECT k "
+            "INSERT OVERWRITE DIRECTORY '/tmp/b' ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' SELECT v"
+        )
+        self.validate_identity(
+            "FROM a JOIN b ON a.k = b.k LEFT JOIN c ON a.k = c.k INSERT OVERWRITE TABLE t SELECT a.k, c.v"
+        )
+        self.validate_identity(
+            "FROM (SELECT k, v FROM x WHERE v > 0) AS s INSERT OVERWRITE TABLE t SELECT s.k"
+        )
+        self.validate_identity(
+            "FROM x LATERAL VIEW EXPLODE(arr) a AS c LATERAL VIEW OUTER EXPLODE(m) b AS mk, mv "
+            "INSERT OVERWRITE TABLE t SELECT c, mk"
+        )
+        self.validate_identity(
+            "FROM x "
+            "INSERT OVERWRITE TABLE a SELECT k, COUNT(*) WHERE v > 1 GROUP BY k HAVING COUNT(*) > 2 ORDER BY k LIMIT 10 "
+            "INSERT INTO b SELECT DISTINCT k DISTRIBUTE BY k SORT BY k"
+        )
+        self.validate_identity(
+            "WITH c AS (SELECT 1 AS k) FROM c INSERT OVERWRITE TABLE a SELECT k INSERT INTO b SELECT k"
+        )
+        self.validate_identity(
+            "-- a\nFROM x\n-- b\nINSERT OVERWRITE TABLE t SELECT k\n-- c\nINSERT INTO u SELECT v",
+            "/* a */ FROM x /* b */ INSERT OVERWRITE TABLE t SELECT k /* c */ INSERT INTO u SELECT v",
+        )
+        self.validate_identity(
+            "FROM (FROM x LATERAL VIEW EXPLODE(arr) a AS c SELECT k, c) AS s INSERT INTO t SELECT s.c INSERT INTO u SELECT s.k",
+            "FROM (SELECT k, c FROM x LATERAL VIEW EXPLODE(arr) a AS c) AS s INSERT INTO t SELECT s.c INSERT INTO u SELECT s.k",
+        )
+        self.validate_all(
+            "FROM x INSERT INTO t SELECT v QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) = 1",
+            write={
+                "hive": UnsupportedError,
+                "spark": UnsupportedError,
+                "databricks": "FROM x INSERT INTO t SELECT v QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) = 1",
+            },
+        )
+
+        ast = self.validate_identity(
+            "FROM x INSERT OVERWRITE TABLE a SELECT k INSERT INTO b SELECT v WHERE k > 0"
+        ).assert_is(exp.MultitableInserts)
+        self.assertEqual(ast.args["source"].sql(), "x")
+        self.assertEqual(
+            [insert.expression.sql() for insert in ast.expressions],
+            ["SELECT k", "SELECT v WHERE k > 0"],
+        )
+
+        self.validate_all(
+            "FROM x INSERT OVERWRITE TABLE a SELECT k",
+            write={
+                "hive": "FROM x INSERT OVERWRITE TABLE a SELECT k",
+                "spark2": "FROM x INSERT OVERWRITE TABLE a SELECT k",
+                "spark": "FROM x INSERT OVERWRITE TABLE a SELECT k",
+                "databricks": "FROM x INSERT OVERWRITE TABLE a SELECT k",
+            },
         )

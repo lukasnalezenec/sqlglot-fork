@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import typing as t
+from collections import defaultdict
 
 from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
@@ -14,8 +15,10 @@ from sqlglot.dialects.dialect import (
     map_date_part,
     max_or_greatest,
     min_or_least,
+    no_filter_sql,
     no_make_interval_sql,
     no_timestamp_sql,
+    nth_value_from_sql,
     rename_func,
     strposition_sql,
     timestampdiff_sql,
@@ -34,7 +37,6 @@ from sqlglot.parsers.snowflake import (
     build_object_construct,
 )
 from sqlglot.tokens import TokenType
-from collections import defaultdict
 
 if t.TYPE_CHECKING:
     from sqlglot._typing import E
@@ -92,25 +94,6 @@ def _unqualify_pivot_columns(expression: exp.Expr) -> exp.Expr:
                 if isinstance(field_expr, exp.PivotAny):
                     unqualified_field_expr = transforms.unqualify_columns(field_expr)
                     t.cast(exp.Expr, field).set("expressions", unqualified_field_expr, 0)
-
-    return expression
-
-
-def _flatten_structured_types_unless_iceberg(expression: exp.Expr) -> exp.Expr:
-    assert isinstance(expression, exp.Create)
-
-    def _flatten_structured_type(expression: exp.Expr) -> exp.Expr:
-        if isinstance(expression, exp.DataType) and expression.this in exp.DataType.NESTED_TYPES:
-            expression.set("expressions", None)
-        return expression
-
-    props = expression.args.get("properties")
-    if isinstance(expression.this, exp.Schema) and not (props and props.find(exp.IcebergProperty)):
-        for schema_expression in expression.this.expressions:
-            if isinstance(schema_expression, exp.ColumnDef):
-                column_type = schema_expression.kind
-                if isinstance(column_type, exp.DataType):
-                    column_type.transform(_flatten_structured_type, copy=False)
 
     return expression
 
@@ -199,19 +182,33 @@ def _transform_generate_date_array(expression: exp.Expr) -> exp.Expr:
     return expression
 
 
+@unsupported_args(("expression", "Snowflake's ARRAY_SORT does not support a comparator."))
+def _array_sort_sql(self: SnowflakeGenerator, expression: exp.ArraySort) -> str:
+    # NULLs default to last when ascending and first when descending
+    asc = expression.args.get("asc")
+    nulls_first = expression.args.get("nulls_first")
+    if asc is None and nulls_first == exp.false():
+        nulls_first = None
+    elif asc is None and nulls_first is not None:
+        asc = exp.true()
+    elif asc == exp.false() and nulls_first == exp.true():
+        nulls_first = None
+    return self.func("ARRAY_SORT", expression.this, asc, nulls_first)
+
+
 def _regexpextract_sql(
     self: SnowflakeGenerator, expression: exp.RegexpExtract | exp.RegexpExtractAll
 ) -> str:
     # Other dialects don't support all of the following parameters, so we need to
     # generate default values as necessary to ensure the transpilation is correct
     group = expression.args.get("group")
+    parameters = expression.args.get("parameters")
 
-    # To avoid generating all these default values, we set group to None if
-    # it's 0 (also default value) which doesn't trigger the following chain
-    if group and group.name == "0":
+    has_e = parameters and parameters.is_string and "e" in parameters.name
+    if expression.args.get("inferred_group") or (group and not has_e and group.name == "0"):
         group = None
 
-    parameters = expression.args.get("parameters") or (group and exp.Literal.string("c"))
+    parameters = parameters or (group and exp.Literal.string("c"))
     occurrence = expression.args.get("occurrence") or (parameters and exp.Literal.number(1))
     position = expression.args.get("position") or (occurrence and exp.Literal.number(1))
 
@@ -258,6 +255,7 @@ def _qualify_unnested_columns(expression: exp.Expr) -> exp.Expr:
         unnest_to_identifier: dict[exp.Unnest, exp.Identifier] = {}
 
         unnest_identifier: exp.Identifier | None = None
+        offset_name = ""
         orig_expression = expression.copy()
 
         for unnest in unnests:
@@ -308,6 +306,9 @@ def _qualify_unnested_columns(expression: exp.Expr) -> exp.Expr:
             if not isinstance(unnest_identifier, exp.Identifier):
                 return orig_expression
 
+            # An offset alias takes precedence over an implicit struct field of the same name.
+            offset_name = unnest.text("offset").lower()
+            unnest_columns.discard(offset_name)
             unnest_to_identifier[unnest] = unnest_identifier
             column_source.update({c.lower(): unnest_identifier for c in unnest_columns})
 
@@ -315,12 +316,13 @@ def _qualify_unnested_columns(expression: exp.Expr) -> exp.Expr:
             if column.table:
                 continue
 
-            table = column_source.get(column.name.lower())
+            column_name = column.name.lower()
+            table = column_source.get(column_name)
             if (
                 unnest_identifier
                 and not table
                 and len(scope.sources) == 1
-                and column.name.lower() != unnest_identifier.name.lower()
+                and column_name not in (unnest_identifier.name.lower(), offset_name)
             ):
                 unnest_ancestor = column.find_ancestor(exp.Unnest, exp.Select)
                 if isinstance(unnest_ancestor, exp.Unnest):
@@ -357,7 +359,7 @@ def _eliminate_dot_variant_lookup(expression: exp.Expr) -> exp.Expr:
                 unnest_aliases.add(unnest_alias.columns[0].name)
 
         if unnest_aliases:
-            for c in find_all_in_scope(expression, exp.Column):
+            for c in find_all_in_scope(expression, exp.Column, include_udtfs=True):
                 if c.table in unnest_aliases:
                     bracket_lhs = c.args["table"]
                     bracket_rhs = exp.Literal.string(c.name)
@@ -373,14 +375,19 @@ def _eliminate_dot_variant_lookup(expression: exp.Expr) -> exp.Expr:
 
 
 class SnowflakeGenerator(generator.Generator):
-    SELECT_KINDS: tuple[str, ...] = ()
+    DAYOFWEEK_NAME = "DAYOFWEEK"
+    DAYOFWEEK_ZERO_BASED = True
+    BYTE_STRING_FUNCTION = "HEX_DECODE_BINARY"
+    SELECT_KINDS = ()
     PARAMETER_TOKEN = "$"
     MATCHED_BY_SOURCE = False
+    SUPPORTS_MULTI_ARG_CHR = False
+    MERGE_ALL_BY_NAME = True
     SINGLE_STRING_INTERVAL = True
+    CAST_TO_INT_ROUNDS = True
     JOIN_HINTS = False
     TABLE_HINTS = False
     QUERY_HINTS = False
-    AGGREGATE_FILTER_SUPPORTED = False
     SUPPORTS_TABLE_COPY = False
     COLLATE_IS_FUNC = True
     LIMIT_ONLY_LITERALS = True
@@ -396,12 +403,16 @@ class SnowflakeGenerator(generator.Generator):
     EXCEPT_INTERSECT_SUPPORT_ALL_CLAUSE = False
     SUPPORTS_MEDIAN = True
     ARRAY_SIZE_NAME = "ARRAY_SIZE"
+    NORMALIZE_EXTRACT_DATE_PARTS = True
     SUPPORTS_DECODE_CASE = True
+    ALTER_TABLE_INCLUDE_COLUMN_KEYWORD = False
+    ALTER_TABLE_ADD_COLUMNS_WRAPPED = False
 
     AFTER_HAVING_MODIFIER_TRANSFORMS = generator.AFTER_HAVING_MODIFIER_TRANSFORMS
 
     IS_BOOL_ALLOWED = False
     DIRECTED_JOINS = True
+    SUPPORTS_MATCH_CONDITION = True
     SUPPORTS_UESCAPE = False
     TRY_SUPPORTED = False
 
@@ -428,6 +439,7 @@ class SnowflakeGenerator(generator.Generator):
         ),
         exp.ArrayIntersect: rename_func("ARRAY_INTERSECTION"),
         exp.ArrayOverlaps: rename_func("ARRAYS_OVERLAP"),
+        exp.ArraySort: _array_sort_sql,
         exp.AtTimeZone: lambda self, e: self.func("CONVERT_TIMEZONE", e.args.get("zone"), e.this),
         exp.BitwiseOr: rename_func("BITOR"),
         exp.BitwiseXor: rename_func("BITXOR"),
@@ -438,7 +450,6 @@ class SnowflakeGenerator(generator.Generator):
         exp.BitwiseNot: rename_func("BITNOT"),
         exp.BitwiseLeftShift: rename_func("BITSHIFTLEFT"),
         exp.BitwiseRightShift: rename_func("BITSHIFTRIGHT"),
-        exp.Create: transforms.preprocess([_flatten_structured_types_unless_iceberg]),
         exp.CurrentTimestamp: lambda self, e: (
             self.func("SYSDATE") if e.args.get("sysdate") else self.function_fallback_sql(e)
         ),
@@ -471,15 +482,14 @@ class SnowflakeGenerator(generator.Generator):
             e.args.get("aead"),
         ),
         exp.DayOfMonth: rename_func("DAYOFMONTH"),
-        exp.DayOfWeek: rename_func("DAYOFWEEK"),
         exp.DayOfWeekIso: rename_func("DAYOFWEEKISO"),
         exp.DayOfYear: rename_func("DAYOFYEAR"),
         exp.DotProduct: rename_func("VECTOR_INNER_PRODUCT"),
-        exp.DynamicIdentifier: rename_func("IDENTIFIER"),
         exp.Explode: rename_func("FLATTEN"),
         exp.Extract: lambda self, e: self.func(
-            "DATE_PART", map_date_part(e.this, self.dialect), e.expression
+            "DATE_PART", self.extract_date_part(e.this), e.expression
         ),
+        exp.Filter: no_filter_sql,
         exp.CosineDistance: rename_func("VECTOR_COSINE_SIMILARITY"),
         exp.EuclideanDistance: rename_func("VECTOR_L2_DISTANCE"),
         exp.HandlerProperty: lambda self, e: f"HANDLER = {self.sql(e, 'this')}",
@@ -498,6 +508,7 @@ class SnowflakeGenerator(generator.Generator):
         exp.GetExtract: rename_func("GET"),
         exp.GroupConcat: lambda self, e: groupconcat_sql(self, e, sep=""),
         exp.If: if_sql(name="IFF", false_value="NULL"),
+        exp.InteractiveProperty: lambda *_: "INTERACTIVE",
         exp.JSONArray: lambda self, e: self.func(
             "TO_VARIANT", self.func("ARRAY_CONSTRUCT", *e.expressions)
         ),
@@ -520,6 +531,7 @@ class SnowflakeGenerator(generator.Generator):
         exp.MakeInterval: no_make_interval_sql,
         exp.Max: max_or_greatest,
         exp.Min: min_or_least,
+        exp.NthValue: nth_value_from_sql,
         exp.ParseJSON: lambda self, e: self.func(
             f"{'TRY_' if e.args.get('safe') else ''}PARSE_JSON", e.this
         ),
@@ -575,6 +587,9 @@ class SnowflakeGenerator(generator.Generator):
         exp.StrtokToArray: rename_func("STRTOK_TO_ARRAY"),
         exp.Stuff: rename_func("INSERT"),
         exp.StPoint: rename_func("ST_MAKEPOINT"),
+        exp.TemporaryProperty: lambda _, e: (
+            "SCOPED TEMPORARY" if e.args.get("scoped") else "TEMPORARY"
+        ),
         exp.TimeAdd: date_delta_sql("TIMEADD"),
         exp.TimeSlice: lambda self, e: self.func(
             "TIME_SLICE",
@@ -617,25 +632,12 @@ class SnowflakeGenerator(generator.Generator):
         ),
     }
 
-    def sortarray_sql(self, expression: exp.SortArray) -> str:
-        asc = expression.args.get("asc")
-        nulls_first = expression.args.get("nulls_first")
-        if asc == exp.false() and nulls_first == exp.true():
-            nulls_first = None
-        return self.func("ARRAY_SORT", expression.this, asc, nulls_first)
-
-    def nthvalue_sql(self, expression: exp.NthValue) -> str:
-        result = self.func("NTH_VALUE", expression.this, expression.args.get("offset"))
-
-        from_first = expression.args.get("from_first")
-
-        if from_first is not None:
-            if from_first:
-                result = result + " FROM FIRST"
-            else:
-                result = result + " FROM LAST"
-
-        return result
+    def dynamicidentifier_sql(self, expression: exp.DynamicIdentifier) -> str:
+        this = self.func("IDENTIFIER", expression.this)
+        if "expressions" in expression.args:
+            # `IDENTIFIER(...)` invoked as a function, e.g. `IDENTIFIER('my_func')(1, 2)`
+            return self.func(this, *expression.expressions, normalize=False)
+        return this
 
     SUPPORTED_JSON_PATH_PARTS = {
         exp.JSONPathKey,
@@ -659,6 +661,7 @@ class SnowflakeGenerator(generator.Generator):
     PROPERTIES_LOCATION = {
         **generator.Generator.PROPERTIES_LOCATION,
         exp.CredentialsProperty: exp.Properties.Location.POST_WITH,
+        exp.InteractiveProperty: exp.Properties.Location.POST_CREATE,
         exp.LocationProperty: exp.Properties.Location.POST_WITH,
         exp.PartitionedByProperty: exp.Properties.Location.POST_SCHEMA,
         exp.RowAccessProperty: exp.Properties.Location.POST_SCHEMA,
@@ -666,7 +669,7 @@ class SnowflakeGenerator(generator.Generator):
         exp.VolatileProperty: exp.Properties.Location.UNSUPPORTED,
     }
 
-    UNSUPPORTED_VALUES_EXPRESSIONS = {
+    UNSUPPORTED_VALUES_EXPRESSIONS: t.ClassVar = {
         exp.Map,
         exp.StarMap,
         exp.Struct,
@@ -674,6 +677,18 @@ class SnowflakeGenerator(generator.Generator):
     }
 
     RESPECT_IGNORE_NULLS_UNSUPPORTED_EXPRESSIONS = (exp.ArrayAgg,)
+
+    WINDOW_FUNCS_REQUIRING_ORDER = (
+        exp.CumeDist,
+        exp.DenseRank,
+        exp.FirstValue,
+        exp.LastValue,
+        exp.NthValue,
+        exp.Ntile,
+        exp.PercentRank,
+        exp.Rank,
+        exp.RowNumber,
+    )
 
     def with_properties(self, properties: exp.Properties) -> str:
         return self.properties(properties, wrapped=False, prefix=self.sep(""), sep=" ")
@@ -1013,29 +1028,28 @@ class SnowflakeGenerator(generator.Generator):
     def select_sql(self, expression: exp.Select) -> str:
         limit = expression.args.get("limit")
         offset = expression.args.get("offset")
-        if offset and not limit:
+        if offset and (not limit or (isinstance(limit, exp.Limit) and limit.is_limit_all)):
             expression.limit(exp.Null(), copy=False)
         return super().select_sql(expression)
 
     def createable_sql(self, expression: exp.Create, locations: defaultdict) -> str:
         is_materialized = expression.find(exp.MaterializedProperty)
-        copy_grants_property = expression.find(exp.CopyGrantsProperty)
+        grants_property = expression.find(exp.CopyGrantsProperty, exp.IgnoreGrantsProperty)
 
-        if expression.kind == "VIEW" and is_materialized and copy_grants_property:
-            # For materialized views, COPY GRANTS is located *before* the columns list
-            # This is in contrast to normal views where COPY GRANTS is located *after* the columns list
-            # We default CopyGrantsProperty to POST_SCHEMA which means we need to output it POST_NAME if a materialized view is detected
+        if expression.kind == "VIEW" and is_materialized and grants_property:
+            # Materialized views require COPY/IGNORE GRANTS before the column list,
+            # whereas normal views use the default POST_SCHEMA location.
             # ref: https://docs.snowflake.com/en/sql-reference/sql/create-materialized-view#syntax
             # ref: https://docs.snowflake.com/en/sql-reference/sql/create-view#syntax
             post_schema_properties = locations[exp.Properties.Location.POST_SCHEMA]
-            post_schema_properties.pop(post_schema_properties.index(copy_grants_property))
+            post_schema_properties.pop(post_schema_properties.index(grants_property))
 
             this_name = self.sql(expression.this, "this")
-            copy_grants = self.sql(copy_grants_property)
+            grants = self.sql(grants_property)
             this_schema = self.schema_columns_sql(expression.this)
             this_schema = f"{self.sep()}{this_schema}" if this_schema else ""
 
-            return f"{this_name}{self.sep()}{copy_grants}{this_schema}"
+            return f"{this_name}{self.sep()}{grants}{this_schema}"
 
         return super().createable_sql(expression, locations)
 
@@ -1116,6 +1130,9 @@ class SnowflakeGenerator(generator.Generator):
         return f"{self.sql(expression, 'this')}!{self.sql(expression, 'expression')}"
 
     def format_sql(self, expression: exp.Format) -> str:
+        if expression.args.get("is_fmt"):
+            return super().format_sql(expression)
+
         if expression.name.lower() == "%s" and len(expression.expressions) == 1:
             return self.func("TO_CHAR", expression.expressions[0])
 
@@ -1169,3 +1186,13 @@ class SnowflakeGenerator(generator.Generator):
             # omit the default window from window ranking functions
             expression.set("spec", None)
         return super().window_sql(expression)
+
+    def withingroup_sql(self, expression: exp.WithinGroup) -> str:
+        # Snowflake's MODE doesn't support the ordered-set syntax, i.e. it only
+        # accepts the value to aggregate as an argument: MODE(<expr>)
+        if isinstance(expression.this, exp.Mode) and not expression.this.this:
+            order = expression.expression
+            if isinstance(order, exp.Order) and len(order.expressions) == 1:
+                return self.sql(exp.Mode(this=order.expressions[0].this))
+
+        return super().withingroup_sql(expression)

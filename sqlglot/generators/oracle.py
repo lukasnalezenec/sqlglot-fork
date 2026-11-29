@@ -1,10 +1,13 @@
 from __future__ import annotations
 
-
 from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
+    approx_count_distinct_sql,
+    date_trunc_to_trunc_sql,
     groupconcat_sql,
+    mod_func_sql,
     no_ilike_sql,
+    nth_value_from_sql,
     rename_func,
     strposition_sql,
     trim_sql,
@@ -21,11 +24,13 @@ def _trim_sql(self: OracleGenerator, expression: exp.Trim) -> str:
 
 
 class OracleGenerator(generator.Generator):
-    SELECT_KINDS: tuple[str, ...] = ()
+    SELECT_KINDS = ()
     TRY_SUPPORTED = False
     SUPPORTS_UESCAPE = False
+    SUPPORTS_MULTI_ARG_CHR = False
     LOCKING_READS_SUPPORTED = True
     SUPPORTS_MERGE_WHERE = True
+    CAST_TO_INT_ROUNDS = True
     JOIN_HINTS = False
     TABLE_HINTS = False
     DATA_TYPE_SPECIFIERS_ALLOWED = True
@@ -38,6 +43,9 @@ class OracleGenerator(generator.Generator):
     SUPPORTS_WINDOW_EXCLUDE = True
     QUERY_HINT_SEP = " "
     SUPPORTS_DECODE_CASE = True
+    UNPIVOT_ALIASES_ARE_IDENTIFIERS = False
+    PIVOT_ALIAS_WITH_AS = False
+    VARIANCE_RETURNS_ZERO_ON_SINGLE_VALUE = True
 
     AFTER_HAVING_MODIFIER_TRANSFORMS = generator.AFTER_HAVING_MODIFIER_TRANSFORMS
 
@@ -64,28 +72,36 @@ class OracleGenerator(generator.Generator):
 
     TRANSFORMS = {
         **generator.Generator.TRANSFORMS,
+        exp.ApproxDistinct: approx_count_distinct_sql,
+        exp.Pivot: transforms.preprocess([transforms.unqualify_pivot_fields]),
         exp.GroupConcat: lambda self, e: groupconcat_sql(self, e, on_overflow=True),
         exp.DateStrToDate: lambda self, e: self.func(
             "TO_DATE", e.this, exp.Literal.string("YYYY-MM-DD")
         ),
-        exp.DateTrunc: lambda self, e: self.func("TRUNC", e.this, e.unit),
+        exp.DateTrunc: date_trunc_to_trunc_sql,
         exp.EuclideanDistance: rename_func("L2_DISTANCE"),
         exp.ILike: no_ilike_sql,
         exp.LogicalOr: rename_func("MAX"),
         exp.LogicalAnd: rename_func("MIN"),
-        exp.Mod: rename_func("MOD"),
+        exp.Mod: mod_func_sql,
+        exp.NthValue: nth_value_from_sql,
         exp.Rand: rename_func("DBMS_RANDOM.VALUE"),
         exp.Select: transforms.preprocess(
             [
                 transforms.eliminate_distinct_on,
                 transforms.eliminate_qualify,
+                transforms.eliminate_semi_and_anti_joins,
             ]
         ),
         exp.StrPosition: lambda self, e: strposition_sql(
             self, e, func_name="INSTR", supports_position=True, supports_occurrence=True
         ),
-        exp.StrToTime: lambda self, e: self.func("TO_TIMESTAMP", e.this, self.format_time(e)),
-        exp.StrToDate: lambda self, e: self.func("TO_DATE", e.this, self.format_time(e)),
+        exp.StrToTime: lambda self, e: self.func(
+            "TO_TIMESTAMP", e.this, self.format_time(e), e.args.get("nlsparam")
+        ),
+        exp.StrToDate: lambda self, e: self.func(
+            "TO_DATE", e.this, self.format_time(e), e.args.get("nlsparam")
+        ),
         exp.Subquery: lambda self, e: self.subquery_sql(e, sep=" "),
         exp.Substring: rename_func("SUBSTR"),
         exp.Table: lambda self, e: self.table_sql(e, sep=" "),
@@ -100,13 +116,32 @@ class OracleGenerator(generator.Generator):
         ),
         exp.UtcTimestamp: rename_func("UTC_TIMESTAMP"),
         exp.UtcTime: rename_func("UTC_TIME"),
+        exp.VariancePop: rename_func("VAR_POP"),
         exp.Systimestamp: lambda self, e: "SYSTIMESTAMP",
+        exp.TableSpaceProperty: lambda self, e: f"TABLESPACE {self.sql(e, 'this')}",
     }
 
     PROPERTIES_LOCATION = {
         **generator.Generator.PROPERTIES_LOCATION,
         exp.VolatileProperty: exp.Properties.Location.UNSUPPORTED,
+        exp.TableSpaceProperty: exp.Properties.Location.POST_SCHEMA,
+        exp.PhysicalProperty: exp.Properties.Location.POST_SCHEMA,
+        exp.StorageProperty: exp.Properties.Location.POST_SCHEMA,
     }
+
+    def variance_sql(self, expression: exp.Variance, window: exp.Window | None = None) -> str:
+        if expression.args.get("single_value_returns_zero"):
+            return self.func("VARIANCE", expression.this)
+        if isinstance(expression.this, exp.Distinct):
+            self.unsupported("Oracle's VAR_SAMP does not support DISTINCT")
+        return self.func("VAR_SAMP", expression.this)
+
+    def physicalproperty_sql(self, expression: exp.PhysicalProperty) -> str:
+        value = self.sql(expression, "value")
+        return f"{expression.name}{f' {value}' if value else ''}"
+
+    def storageproperty_sql(self, expression: exp.StorageProperty) -> str:
+        return f"STORAGE ({self.expressions(expression, sep=' ', flat=True)})"
 
     def currenttimestamp_sql(self, expression: exp.CurrentTimestamp) -> str:
         if expression.args.get("sysdate"):
@@ -115,11 +150,19 @@ class OracleGenerator(generator.Generator):
         this = expression.this
         return self.func("CURRENT_TIMESTAMP", this) if this else "CURRENT_TIMESTAMP"
 
+    def version_sql(self, expression: exp.Version) -> str:
+        if expression.text("kind") == "AS OF":
+            value = expression.expression
+            value_sql = (
+                self.func("TO_TIMESTAMP", value, exp.Literal.string("YYYY-MM-DD HH24:MI:SS.FF6"))
+                if expression.name == "TIMESTAMP" and value.is_string
+                else self.sql(value)
+            )
+            return f"AS OF {expression.name} {value_sql}"
+        return super().version_sql(expression)
+
     def offset_sql(self, expression: exp.Offset) -> str:
         return f"{super().offset_sql(expression)} ROWS"
-
-    def add_column_sql(self, expression: exp.Expr) -> str:
-        return f"ADD {self.sql(expression)}"
 
     def queryoption_sql(self, expression: exp.QueryOption) -> str:
         option = self.sql(expression, "this")

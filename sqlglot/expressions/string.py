@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlglot.expressions.core import Expression, Func, Binary
+from sqlglot.expressions.core import Expression, Func, Binary, Predicate
 
 
 # String basics
@@ -32,6 +32,7 @@ class Concat(Expression, Func):
 
 
 class ConcatWs(Concat):
+    arg_types = {**Concat.arg_types, "flatten": False}
     _sql_names = ["CONCAT_WS"]
 
 
@@ -44,13 +45,19 @@ class Elt(Expression, Func):
     is_var_len_args = True
 
 
+class FindInSet(Expression, Func):
+    arg_types = {"this": True, "expression": True}
+
+
 class EndsWith(Expression, Func):
     _sql_names = ["ENDS_WITH", "ENDSWITH"]
     arg_types = {"this": True, "expression": True}
 
 
 class Format(Expression, Func):
-    arg_types = {"this": True, "expressions": False}
+    """Formats values using printf syntax, or brace syntax when is_fmt is set."""
+
+    arg_types = {"this": True, "expressions": False, "is_fmt": False}
     is_var_len_args = True
 
 
@@ -67,7 +74,7 @@ class Left(Expression, Func):
 
 
 class Length(Expression, Func):
-    arg_types = {"this": True, "binary": False, "encoding": False}
+    arg_types = {"this": True, "binary": False, "encoding": False, "null_terminated": False}
     _sql_names = ["LENGTH", "LEN", "CHAR_LENGTH", "CHARACTER_LENGTH"]
 
 
@@ -138,6 +145,10 @@ class Search(Expression, Func):
 
 
 class SearchIp(Expression, Func):
+    arg_types = {"this": True, "expression": True}
+
+
+class Secret(Expression, Func):
     arg_types = {"this": True, "expression": True}
 
 
@@ -248,11 +259,15 @@ class Trim(Expression, Func):
 
 
 class Unicode(Expression, Func):
-    arg_types = {"this": True, "empty_is_zero": False}
+    arg_types = {"this": True, "empty_is_zero": False, "empty_is_null": False}
 
 
 class Upper(Expression, Func):
     _sql_names = ["UPPER", "UCASE"]
+
+
+class WeightString(Expression, Func):
+    arg_types = {"this": True, "to": False}
 
 
 # Encoding / base conversion
@@ -426,7 +441,10 @@ class RegexpExtract(Expression, Func):
         "occurrence": False,
         "parameters": False,
         "group": False,
-        "null_if_pos_overflow": False,  # for transpilation target behavior
+        "null_if_pos_overflow": False,
+        "null_if_no_match": False,
+        "empty_if_group_missing": False,
+        "inferred_group": False,
     }
 
 
@@ -438,14 +456,15 @@ class RegexpExtractAll(Expression, Func):
         "parameters": False,
         "position": False,
         "occurrence": False,
+        "inferred_group": False,
     }
 
 
-class RegexpFullMatch(Expression, Binary, Func):
+class RegexpFullMatch(Expression, Binary, Predicate, Func):
     arg_types = {"this": True, "expression": True, "options": False}
 
 
-class RegexpILike(Expression, Binary, Func):
+class RegexpILike(Expression, Binary, Predicate, Func):
     arg_types = {"this": True, "expression": True, "flag": False}
 
 
@@ -474,7 +493,19 @@ class RegexpReplace(Expression, Func):
 
 
 class RegexpSplit(Expression, Func):
-    arg_types = {"this": True, "expression": True, "limit": False}
+    # "mode" is Dremio-specific, appended after "limit" for from_arg_list compat
+    arg_types = {"this": True, "expression": True, "limit": False, "mode": False}
+
+
+class RegexpSubstr(Expression, Func):
+    arg_types = {
+        "this": True,
+        "expression": True,
+        "position": False,
+        "occurrence": False,
+        "parameters": False,
+        "group": False,
+    }
 
 
 # Hashing / cryptographic

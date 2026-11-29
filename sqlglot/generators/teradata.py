@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import typing as t
+from decimal import Decimal
 
 from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
+    date_trunc_to_trunc_sql,
     max_or_greatest,
     min_or_least,
     rename_func,
     strposition_sql,
     to_number_with_nls_param,
 )
+from sqlglot.parsers.teradata import is_window_aggregate
 from collections import defaultdict
 
 
@@ -37,14 +40,18 @@ def _date_add_sql(
 
 
 class TeradataGenerator(generator.Generator):
-    SELECT_KINDS: tuple[str, ...] = ()
+    DAYOFWEEK_NAME = "DAYOFWEEK"
+    SELECT_KINDS = ()
     TRY_SUPPORTED = False
     SUPPORTS_UESCAPE = False
     SUPPORTS_DECODE_CASE = False
 
     AFTER_HAVING_MODIFIER_TRANSFORMS = generator.AFTER_HAVING_MODIFIER_TRANSFORMS
+    MOD_OPERATOR = "MOD"
+    MOD_PAREN_PARENT_TYPES = (*generator.Generator.MOD_PAREN_PARENT_TYPES, exp.Pow)
 
     LIMIT_IS_TOP = True
+    SET_OP_LIMITS = True
     JOIN_HINTS = False
     TABLE_HINTS = False
     QUERY_HINTS = False
@@ -58,7 +65,9 @@ class TeradataGenerator(generator.Generator):
         **generator.Generator.TYPE_MAPPING,
         exp.DType.GEOMETRY: "ST_GEOMETRY",
         exp.DType.DOUBLE: "DOUBLE PRECISION",
+        exp.DType.TINYINT: "BYTEINT",
         exp.DType.TIMESTAMPTZ: "TIMESTAMP",
+        exp.DType.TIMETZ: "TIME",
     }
 
     PROPERTIES_LOCATION = {
@@ -88,14 +97,45 @@ class TeradataGenerator(generator.Generator):
         exp.ToChar: lambda self, e: self.function_fallback_sql(e),
         exp.ToNumber: to_number_with_nls_param,
         exp.Use: lambda self, e: f"DATABASE {self.sql(e, 'this')}",
+        exp.DateTrunc: date_trunc_to_trunc_sql,
         exp.DateAdd: _date_add_sql("+"),
         exp.DateSub: _date_add_sql("-"),
         exp.Quarter: lambda self, e: self.sql(exp.Extract(this="QUARTER", expression=e.this)),
     }
 
+    def hexstring_sql(
+        self, expression: exp.HexString, binary_function_repr: str | None = None
+    ) -> str:
+        if expression.args.get("is_character"):
+            return f"{self.sql(exp.Literal.string(expression.this))}XC"
+        return super().hexstring_sql(expression, binary_function_repr)
+
+    def execute_sql(self, expression: exp.Execute) -> str:
+        if expression.args.get("return_status"):
+            self.unsupported("Teradata EXECUTE does not support a return status")
+        this = self.sql(expression, "this")
+        arguments = f"({self.expressions(expression, flat=True)})" if expression.expressions else ""
+        return f"EXECUTE {this}{arguments}"
+
+    def currenttime_sql(self, expression: exp.CurrentTime) -> str:
+        prefix, suffix = ("(", ")") if expression.this else ("", "")
+        return self.func("CURRENT_TIME", expression.this, prefix=prefix, suffix=suffix)
+
     def currenttimestamp_sql(self, expression: exp.CurrentTimestamp) -> str:
         prefix, suffix = ("(", ")") if expression.this else ("", "")
         return self.func("CURRENT_TIMESTAMP", expression.this, prefix=prefix, suffix=suffix)
+
+    def teradataconversion_sql(self, expression: exp.TeradataConversion) -> str:
+        to = self.sql(expression, "to")
+        fmt = self.sql(expression, "format")
+        fmt = f", FORMAT {fmt}" if fmt else ""
+        return f"{self.sql(expression, 'this')} ({to}{fmt})"
+
+    def teradatatitle_sql(self, expression: exp.TeradataTitle) -> str:
+        return f"{self.sql(expression, 'this')} (TITLE {self.sql(expression, 'title')})"
+
+    def teradatanamed_sql(self, expression: exp.TeradataNamed) -> str:
+        return f"{self.sql(expression, 'this')} (NAMED {self.sql(expression, 'alias')})"
 
     def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
         if expression.to.this == exp.DType.UNKNOWN and expression.args.get("format"):
@@ -112,7 +152,34 @@ class TeradataGenerator(generator.Generator):
         expression: exp.TableSample,
         tablesample_keyword: str | None = None,
     ) -> str:
-        return f"{self.sql(expression, 'this')} SAMPLE {self.expressions(expression)}"
+        sample = expression.args.get("size")
+        percent = expression.args.get("percent")
+        if percent and percent.is_number:
+            fraction = Decimal(percent.to_py()).scaleb(-2)
+            # 100 percent keeps its decimal point, otherwise it'd be read back as a row count
+            sample = exp.Literal.number(
+                format(fraction.normalize() if fraction < 1 else fraction, "f")
+            )
+
+        return f" SAMPLE {self.sql(sample) or self.expressions(expression)}"
+
+    def window_sql(self, expression: exp.Window) -> str:
+        spec = expression.args.get("spec")
+
+        if (
+            spec
+            and expression.args.get("order")
+            and is_window_aggregate(expression)
+            and spec.text("kind").upper() == "ROWS"
+            and spec.text("start").upper() == "UNBOUNDED"
+            and spec.text("start_side").upper() == "PRECEDING"
+            and spec.text("end").upper() == "UNBOUNDED"
+            and spec.text("end_side").upper() == "FOLLOWING"
+        ):
+            # This is the default frame of window aggregates with ORDER BY in Teradata
+            expression.set("spec", None)
+
+        return super().window_sql(expression)
 
     def partitionedbyproperty_sql(self, expression: exp.PartitionedByProperty) -> str:
         return f"PARTITION BY {self.sql(expression, 'this')}"
@@ -120,15 +187,13 @@ class TeradataGenerator(generator.Generator):
     # FROM before SET in Teradata UPDATE syntax
     # https://docs.teradata.com/r/Enterprise_IntelliFlex_VMware/Teradata-VantageTM-SQL-Data-Manipulation-Language-17.20/Statement-Syntax/UPDATE/UPDATE-Syntax-Basic-Form-FROM-Clause
     def update_sql(self, expression: exp.Update) -> str:
+        self._warn_unsupported_arg(expression, "alternative")
         this = self.sql(expression, "this")
         from_sql = self.sql(expression, "from_")
         set_sql = self.expressions(expression, flat=True)
         where_sql = self.sql(expression, "where")
         sql = f"UPDATE {this}{from_sql} SET {set_sql}{where_sql}"
         return self.prepend_ctes(expression, sql)
-
-    def mod_sql(self, expression: exp.Mod) -> str:
-        return self.binary(expression, "MOD")
 
     def rangen_sql(self, expression: exp.RangeN) -> str:
         this = self.sql(expression, "this")

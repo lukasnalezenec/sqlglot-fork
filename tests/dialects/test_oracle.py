@@ -1,4 +1,4 @@
-from sqlglot import exp, UnsupportedError, ParseError, parse, parse_one
+from sqlglot import exp, ErrorLevel, UnsupportedError, ParseError, parse, parse_one
 from tests.dialects.test_dialect import Validator
 from sqlglot.optimizer.qualify import qualify
 
@@ -6,7 +6,231 @@ from sqlglot.optimizer.qualify import qualify
 class TestOracle(Validator):
     dialect = "oracle"
 
+    def test_create_table_tablespace(self):
+        sql = "CREATE TABLE t (id NUMBER) TABLESPACE ts"
+        create = self.validate_identity(sql).assert_is(exp.Create)
+        self.assertEqual(create.kind, "TABLE")
+        self.assertIsInstance(create.this, exp.Schema)
+        self.assertIsInstance(create.this.expressions[0], exp.ColumnDef)
+        self.validate_identity('CREATE TABLE t (id NUMBER) TABLESPACE "Mixed Ts"')
+        self.assertEqual(
+            create.sql("postgres", unsupported_level=ErrorLevel.RAISE),
+            "CREATE TABLE t (id DECIMAL) TABLESPACE ts",
+        )
+
+    def test_create_table_physical_properties(self):
+        for clause in (
+            "PCTFREE 10",
+            "PCTUSED 40",
+            "INITRANS 2",
+            "MAXTRANS 255",
+            "LOGGING",
+            "NOLOGGING",
+            "PCTFREE 10 PCTUSED 40 INITRANS 2 MAXTRANS 255 NOLOGGING",
+            "LOGGING TABLESPACE users PCTFREE 10",
+        ):
+            with self.subTest(clause=clause):
+                create = self.validate_identity(f"CREATE TABLE t (id NUMBER) {clause}").assert_is(
+                    exp.Create
+                )
+                self.assertIsInstance(create.this, exp.Schema)
+                self.assertIsInstance(create.this.expressions[0], exp.ColumnDef)
+                self.assertIsInstance(
+                    create.args["properties"].expressions[0], exp.PhysicalProperty
+                )
+                with self.assertRaisesRegex(UnsupportedError, "physicalproperty"):
+                    create.sql("postgres", unsupported_level=ErrorLevel.RAISE)
+
+        self.validate_identity(
+            "create table t (id number) pctfree 10 nologging",
+            "CREATE TABLE t (id NUMBER) PCTFREE 10 NOLOGGING",
+        )
+        self.validate_identity('CREATE TABLE "t" ("id" NUMBER) PCTFREE 10 NOLOGGING', identify=True)
+        create = self.validate_identity(
+            "CREATE TABLE t PCTFREE 10 NOLOGGING AS SELECT 1 AS id FROM dual"
+        ).assert_is(exp.Create)
+        self.assertIsInstance(create.expression, exp.Select)
+
+    def test_create_table_storage(self):
+        create = self.validate_identity(
+            "CREATE TABLE t (id NUMBER) TABLESPACE ts PCTFREE 10 STORAGE (INITIAL 64K)"
+        ).assert_is(exp.Create)
+        self.assertEqual(create.kind, "TABLE")
+        self.assertIsInstance(create.this, exp.Schema)
+        self.assertIsInstance(create.this.expressions[0], exp.ColumnDef)
+        tablespace, pctfree, storage = create.args["properties"].expressions
+        self.assertIsInstance(tablespace, exp.TableSpaceProperty)
+        self.assertEqual(pctfree.name, "PCTFREE")
+        self.assertEqual(pctfree.args["value"], exp.Literal.number(10))
+        self.assertIsInstance(storage, exp.StorageProperty)
+        self.assertEqual(storage.expressions[0].name, "INITIAL")
+        self.assertEqual(storage.expressions[0].args["value"], exp.var("64K"))
+
+        for options in (
+            "INITIAL 65536 NEXT 1048576",
+            "INITIAL 64K NEXT 1M MINEXTENTS 1 MAXEXTENTS UNLIMITED MAXSIZE 2M "
+            "PCTINCREASE 0 FREELISTS 1 FREELIST GROUPS 1 BUFFER_POOL DEFAULT "
+            "FLASH_CACHE DEFAULT CELL_FLASH_CACHE DEFAULT",
+            "MAXEXTENTS 100 MAXSIZE UNLIMITED BUFFER_POOL KEEP FLASH_CACHE NONE CELL_FLASH_CACHE KEEP",
+            "BUFFER_POOL RECYCLE FLASH_CACHE KEEP CELL_FLASH_CACHE NONE",
+        ):
+            with self.subTest(options=options):
+                create = self.validate_identity(
+                    f"CREATE TABLE t (id NUMBER) STORAGE ({options}) TABLESPACE users LOGGING"
+                ).assert_is(exp.Create)
+                with self.assertRaisesRegex(UnsupportedError, "storageproperty"):
+                    create.sql("postgres", unsupported_level=ErrorLevel.RAISE)
+
+        self.validate_identity(
+            "CREATE TABLE t (id NUMBER) storage (initial 64 k next 1 m) nologging",
+            "CREATE TABLE t (id NUMBER) STORAGE (INITIAL 64K NEXT 1M) NOLOGGING",
+        )
+        create = self.validate_identity(
+            "CREATE TABLE t STORAGE (INITIAL 64K) NOLOGGING AS SELECT 1 AS id FROM dual"
+        ).assert_is(exp.Create)
+        self.assertIsInstance(create.expression, exp.Select)
+        self.validate_identity(
+            "CREATE TABLE t (\n  id NUMBER\n)\nPCTFREE 10\nSTORAGE (INITIAL 64K NEXT 1M)\nLOGGING",
+            pretty=True,
+        )
+
+        for clause in (
+            "PCTFREE",
+            "STORAGE ()",
+            "STORAGE (INITIAL)",
+            "STORAGE (FREELIST 1)",
+            "STORAGE (INITIAL 64K",
+            "STORAGE (INITIAL 64K UNKNOWN 1)",
+        ):
+            with self.subTest(clause=clause), self.assertRaises(ParseError):
+                self.parse_one(f"CREATE TABLE t (id NUMBER) {clause}")
+
+    def test_partition_selection(self):
+        for keyword in ("PARTITION", "SUBPARTITION"):
+            for name in ("p1", '"P1"'):
+                for alias in ("", " s"):
+                    with self.subTest(keyword=keyword, name=name, alias=alias):
+                        sql = f'SELECT * FROM "SH"."SALES" {keyword}({name}){alias}'
+                        table = self.validate_identity(sql).find(exp.Table)
+                        partition = table.args["partition"]
+                        self.assertIsInstance(partition, exp.Partition)
+                        self.assertEqual(partition.args["subpartition"], keyword == "SUBPARTITION")
+                        self.assertEqual(partition.expressions[0].sql("oracle"), name)
+                        self.assertEqual(table.alias, alias.strip())
+
+        self.validate_identity(
+            'SELECT * FROM "SH"."SALES" PARTITION ("P1") s',
+            'SELECT * FROM "SH"."SALES" PARTITION("P1") s',
+        )
+        self.validate_identity(
+            "SELECT s.col1 FROM sales PARTITION(p1) s JOIN sales SUBPARTITION(sp1) t ON s.id = t.id"
+        )
+
+    def test_insert_partition(self):
+        for keyword in ("PARTITION", "SUBPARTITION"):
+            for alias in ("", " s"):
+                for columns in ("", " (col1)"):
+                    with self.subTest(keyword=keyword, alias=alias, columns=columns):
+                        sql = f"INSERT INTO sales {keyword}(p1){alias}{columns} VALUES (1)"
+                        insert = self.validate_identity(sql)
+                        table = insert.find(exp.Table)
+                        self.assertIsInstance(table.args["partition"], exp.Partition)
+                        self.assertEqual(
+                            table.args["partition"].args["subpartition"], keyword == "SUBPARTITION"
+                        )
+                        self.assertEqual(table.alias, alias.strip())
+                        if columns:
+                            self.assertIsInstance(insert.this, exp.Schema)
+                            self.assertEqual(insert.this.expressions[0].name, "col1")
+
+        self.validate_identity(
+            "INSERT INTO sales PARTITION (p1) (col1) VALUES (1)",
+            "INSERT INTO sales PARTITION(p1) (col1) VALUES (1)",
+        )
+        self.validate_identity('INSERT INTO "SH"."SALES" SUBPARTITION("P1") s (col1) VALUES (1)')
+        self.validate_identity("INSERT INTO sales s (col1) VALUES (1)")
+        self.validate_identity('INSERT INTO sales "PARTITION" (col1) VALUES (1)')
+        self.validate_identity("INSERT INTO sales PARTITION(p1) (col1) SELECT col1 FROM source")
+
+    def test_flashback(self):
+        for kind, value in (
+            ("SCN", "123456"),
+            ("SCN", ":scn"),
+            ("SCN", "(123456 + 1)"),
+            ("SCN", "123456 + 1"),
+            ("TIMESTAMP", "SYSTIMESTAMP"),
+            ("TIMESTAMP", "SYSDATE - 1 / 24"),
+            ("TIMESTAMP", "SYSTIMESTAMP - INTERVAL '1' HOUR"),
+            (
+                "TIMESTAMP",
+                "TO_TIMESTAMP('2026-10-10 12:00:00', 'YYYY-MM-DD HH24:MI:SS')",
+            ),
+        ):
+            for alias in ("", " s"):
+                with self.subTest(kind=kind, value=value, alias=alias):
+                    sql = f'SELECT * FROM "SH"."SALES" AS OF {kind} {value}{alias}'
+                    table = self.validate_identity(sql).find(exp.Table)
+                    version = table.args["version"]
+                    self.assertIsInstance(version, exp.Version)
+                    self.assertEqual(version.this, kind)
+                    self.assertEqual(version.text("kind"), "AS OF")
+                    self.assertEqual(version.expression.sql("oracle"), value)
+                    self.assertEqual(table.alias, alias.strip())
+
+        self.validate_identity("SELECT * FROM sales PARTITION(p1) AS OF SCN 123456 s")
+        self.validate_identity("SELECT * FROM sales SAMPLE (10) AS OF SCN 123456 s")
+        self.validate_identity(
+            "SELECT * FROM sales SUBPARTITION(sp1) SAMPLE (10) AS OF TIMESTAMP SYSDATE - 1 s WHERE s.id = 1"
+        )
+        self.validate_all(
+            "SELECT * FROM sales SAMPLE (10) AS OF TIMESTAMP TO_TIMESTAMP('2026-10-10 12:00:00', 'YYYY-MM-DD HH24:MI:SS.FF6') s",
+            read={
+                "spark": "SELECT * FROM sales TIMESTAMP AS OF '2026-10-10 12:00:00' TABLESAMPLE (10 PERCENT) AS s",
+            },
+        )
+        self.validate_identity(
+            "SELECT s.col1 FROM sales AS OF SCN 123456 s JOIN sales AS OF SCN 123457 t ON s.id = t.id"
+        )
+        self.validate_identity("SELECT * FROM sales AS s", "SELECT * FROM sales s")
+        self.validate_all(
+            "SELECT * FROM sales AS OF TIMESTAMP TO_TIMESTAMP('2026-10-10 12:00:00', 'YYYY-MM-DD HH24:MI:SS.FF6') s",
+            read={
+                "bigquery": "SELECT * FROM sales AS s FOR SYSTEM_TIME AS OF '2026-10-10 12:00:00'",
+            },
+            write={
+                "bigquery": "SELECT * FROM sales AS s FOR SYSTEM_TIME AS OF PARSE_TIMESTAMP('%F %H:%M:%E6S', '2026-10-10 12:00:00')",
+            },
+        )
+        self.validate_all(
+            "SELECT * FROM sales AS OF TIMESTAMP TO_TIMESTAMP('2026-10-10 12:00:00.123456', 'YYYY-MM-DD HH24:MI:SS.FF6') s",
+            read={
+                "bigquery": "SELECT * FROM sales AS s FOR SYSTEM_TIME AS OF '2026-10-10 12:00:00.123456'",
+                "spark": "SELECT * FROM sales TIMESTAMP AS OF '2026-10-10 12:00:00.123456' AS s",
+            },
+        )
+        self.assertEqual(
+            exp.Version(this="SCN", kind="AS OF", expression=exp.Literal.number(123456)).sql(
+                "oracle"
+            ),
+            "AS OF SCN 123456",
+        )
+
+    def test_regexp_replace(self):
+        for sql, expected in (
+            ("REGEXP_REPLACE('abcb', 'b')", "REGEXP_REPLACE('abcb', 'b', '')"),
+            ("REGEXP_REPLACE(subject, pattern)", "REGEXP_REPLACE(subject, pattern, '')"),
+            ("REGEXP_REPLACE(subject, pattern, NULL)", "REGEXP_REPLACE(subject, pattern, NULL)"),
+        ):
+            self.validate_all(
+                sql,
+                write=dict.fromkeys(
+                    ("bigquery", "hive", "spark2", "spark", "databricks"), expected
+                ),
+            )
+
     def test_oracle(self):
+        self.validate_identity("SELECT top, x FROM t")
+        self.validate_identity("SELECT TOP(5), x FROM t")
         self.validate_identity("1 /* /* */", "1 /* / * */")
         self.validate_all(
             "SELECT CONNECT_BY_ROOT x y",
@@ -17,6 +241,13 @@ class TestOracle(Validator):
         )
         self.parse_one("ALTER TABLE tbl_name DROP FOREIGN KEY fk_symbol").assert_is(exp.Alter)
 
+        self.validate_identity("SELECT NTH_VALUE(x, 2) FROM FIRST OVER (ORDER BY y) AS c FROM t")
+        self.validate_identity(
+            "SELECT NTH_VALUE(x, 2) FROM LAST IGNORE NULLS OVER (ORDER BY y) AS c FROM t"
+        )
+        self.validate_identity(
+            "SELECT NTH_VALUE(x, 2) FROM FIRST RESPECT NULLS OVER (ORDER BY y) AS c FROM t"
+        )
         self.validate_identity("XMLELEMENT(EVALNAME foo + bar)")
         self.validate_identity("SELECT BITMAP_BUCKET_NUMBER(32769)")
         self.validate_identity("SELECT BITMAP_CONSTRUCT_AGG(value)")
@@ -55,6 +286,12 @@ class TestOracle(Validator):
         self.validate_identity("SELECT COUNT(*) * 10 FROM orders SAMPLE (10) SEED (1)")
         self.validate_identity("SELECT * FROM V$SESSION")
         self.validate_identity("SELECT TO_DATE('January 15, 1989, 11:00 A.M.')")
+        self.validate_identity(
+            "SELECT TO_DATE(c, 'DD-MON-YYYY', 'NLS_DATE_LANGUAGE = AMERICAN') FROM t"
+        )
+        self.validate_identity(
+            "SELECT TO_TIMESTAMP(c, 'DD-MON-YYYY', 'NLS_DATE_LANGUAGE = AMERICAN') FROM t"
+        )
         self.validate_identity("SELECT INSTR(haystack, needle)")
         self.validate_all(
             "SELECT fred FROM barney WHERE dino ^= 'wilma'",
@@ -75,6 +312,10 @@ class TestOracle(Validator):
         self.validate_identity(
             "SELECT * FROM test UNPIVOT INCLUDE NULLS (value FOR Description IN (col AS 'PREFIX ' || CHR(38) || ' SUFFIX'))"
         )
+        self.validate_identity(
+            "SELECT * FROM sales UNPIVOT(q FOR p IN (q1 AS 'Prod1', q2 AS 'Prod2'))"
+        )
+        self.validate_identity("SELECT * FROM sales UNPIVOT(q FOR p IN (q1 AS 1, q2 AS 2))")
         self.validate_identity(
             "SELECT last_name, employee_id, manager_id, LEVEL FROM employees START WITH employee_id = 100 CONNECT BY PRIOR employee_id = manager_id ORDER SIBLINGS BY last_name"
         )
@@ -148,7 +389,21 @@ class TestOracle(Validator):
         self.validate_identity(
             "SELECT * FROM t START WITH col CONNECT BY NOCYCLE PRIOR col1 = col2"
         )
+        self.validate_identity(
+            "SELECT id FROM t START WITH (parent_id IS NULL) CONNECT BY PRIOR id = parent_id"
+        )
+        self.validate_identity("SELECT id FROM t START WITH (x) CONNECT BY PRIOR id = parent_id")
 
+        self.validate_all(
+            "SELECT NTH_VALUE(x, 2) FROM LAST OVER (ORDER BY y) AS c FROM t",
+            write={
+                "oracle": "SELECT NTH_VALUE(x, 2) FROM LAST OVER (ORDER BY y) AS c FROM t",
+                "snowflake": "SELECT NTH_VALUE(x, 2) FROM LAST OVER (ORDER BY y) AS c FROM t",
+                # FROM LAST is lossy in dialects that don't support it
+                "duckdb": "SELECT NTH_VALUE(x, 2) OVER (ORDER BY y) AS c FROM t",
+                "postgres": UnsupportedError,
+            },
+        )
         self.validate_all(
             "SELECT DBMS_RANDOM.VALUE()",
             read={
@@ -284,6 +539,18 @@ class TestOracle(Validator):
                 "postgres": "CAST('2022-01-01' AS DATE)",
             },
         )
+        self.validate_all(
+            "SELECT TO_CHAR(x, 'IYYY-IW')",
+            read={
+                "duckdb": "SELECT STRFTIME(x, '%G-%V')",
+            },
+        )
+        self.validate_all(
+            "SELECT TO_CHAR(CAST(x AS DATE), 'IYYY-IW')",
+            read={
+                "bigquery": "SELECT FORMAT_DATE('%G-%V', x)",
+            },
+        )
 
         self.validate_all(
             "x::binary_double",
@@ -387,6 +654,35 @@ class TestOracle(Validator):
         )
         self.validate_identity("L2_DISTANCE(x, y)")
         self.validate_identity("BITMAP_OR_AGG(x)")
+        self.validate_identity("SELECT VAR_POP(a) FROM t")
+        self.validate_identity("SELECT APPROX_COUNT_DISTINCT(a) FROM t")
+
+    def test_pivot_syntax_restrictions(self):
+        """Oracle only accepts simple column names in a (UN)PIVOT's FOR clause and IN-list
+        (ORA-01748), and rejects AS before the operator's alias (ORA-03048). The aggregate
+        itself may stay qualified. All of these were executed against Oracle Free.
+        """
+        self.validate_all(
+            "SELECT * FROM t UNPIVOT(revenue FOR month IN (t.jan, t.feb)) AS u",
+            write={"oracle": "SELECT * FROM t UNPIVOT(revenue FOR month IN (jan, feb)) u"},
+        )
+        self.validate_all(
+            "SELECT * FROM t PIVOT(SUM(t.val) FOR t.cat IN ('a' AS a)) AS p",
+            write={"oracle": "SELECT * FROM t PIVOT(SUM(t.val) FOR cat IN ('a' AS a)) p"},
+        )
+
+        # qualify qualifies the IN-list in the AST, which must not reach the generated SQL
+        self.assertEqual(
+            qualify(
+                parse_one(
+                    "SELECT * FROM t UNPIVOT(revenue FOR month IN (jan, feb))", dialect="oracle"
+                ),
+                schema={"t": {"id": "int", "jan": "int", "feb": "int"}},
+                dialect="oracle",
+            ).sql(dialect="oracle"),
+            'SELECT "T"."ID" AS "ID", "T"."MONTH" AS "MONTH", "T"."REVENUE" AS "REVENUE" '
+            'FROM "T" "T" UNPIVOT("REVENUE" FOR "MONTH" IN ("JAN", "FEB")) "T"',
+        )
 
     def test_join_marker(self):
         self.validate_identity("SELECT e1.x, e2.x FROM e e1, e e2 WHERE e1.y (+) = e2.y")
@@ -567,6 +863,26 @@ MATCH_RECOGNIZE (
             pretty=True,
         )
 
+    def test_nonreserved_keywords_as_identifiers(self):
+        for keyword in ("SAMPLE", "TABLESAMPLE", "MATCH_RECOGNIZE"):
+            with self.subTest(keyword):
+                self.validate_identity(
+                    f"SELECT 1 {keyword} FROM DUAL", f"SELECT 1 AS {keyword} FROM DUAL"
+                )
+                self.validate_identity(f"SELECT {keyword} FROM t WHERE {keyword} > 0")
+                self.validate_identity(
+                    f"SELECT {keyword}, COUNT(*) FROM t GROUP BY {keyword} ORDER BY {keyword}"
+                )
+                self.validate_identity(
+                    f"WITH {keyword} AS (SELECT 1 FROM DUAL) SELECT * FROM {keyword}"
+                )
+
+        self.validate_identity(
+            "SELECT SUBSTR(MIN(SQL_ID || SQL_TEXT), 14, 120) SAMPLE FROM V$SQLAREA",
+            "SELECT SUBSTR(MIN(SQL_ID || SQL_TEXT), 14, 120) AS SAMPLE FROM V$SQLAREA",
+        )
+        self.validate_identity("SELECT 1 FETCH FIRST 1 ROWS ONLY")
+
     def test_json_table(self):
         self.validate_identity(
             "SELECT * FROM JSON_TABLE(foo FORMAT JSON, 'bla' ERROR ON ERROR NULL ON EMPTY COLUMNS(foo PATH 'bar'))"
@@ -621,6 +937,23 @@ CONNECT BY PRIOR employee_id = manager_id AND LEVEL <= 4"""
         for query in (f"{body}{start}{connect}", f"{body}{connect}{start}"):
             self.validate_identity(query, pretty, pretty=True)
 
+    def test_recursive_cte(self):
+        cte = "WITH dup_hiredate(eid, emp_last, mgr_id, reportLevel, hire_date, job_id) AS (SELECT employee_id, last_name, manager_id, 0 AS reportLevel, hire_date, job_id FROM employees WHERE manager_id IS NULL UNION ALL SELECT e.employee_id, e.last_name, e.manager_id, r.reportLevel + 1 AS reportLevel, e.hire_date, e.job_id FROM dup_hiredate r, employees e WHERE r.eid = e.manager_id)"
+        select = "SELECT LPAD(' ', 2 * reportLevel) || emp_last AS emp_name, eid, mgr_id, hire_date, job_id"
+        search = "SEARCH DEPTH FIRST BY hire_date SET order1"
+        cycle = "CYCLE hire_date SET is_cycle TO 'Y' DEFAULT 'N'"
+
+        self.validate_identity(f"{cte} {search} {select} FROM dup_hiredate ORDER BY order1")
+        self.validate_identity(f"{cte} {cycle} {select}, is_cycle FROM dup_hiredate")
+
+        with_ = self.validate_identity(
+            f"{cte} {search} {cycle} {select}, is_cycle FROM dup_hiredate ORDER BY order1"
+        ).args["with_"]
+        self.assertEqual(with_.args["search"].args["kind"], "DEPTH")
+        self.assertEqual(with_.args["cycle"].args["kind"], "CYCLE")
+        self.assertEqual(with_.args["cycle"].args["to"], exp.Literal.string("Y"))
+        self.assertEqual(with_.args["cycle"].args["default"], exp.Literal.string("N"))
+
     def test_query_restrictions(self):
         for restriction in ("READ ONLY", "CHECK OPTION"):
             for constraint_name in (" CONSTRAINT name", ""):
@@ -629,6 +962,24 @@ CONNECT BY PRIOR employee_id = manager_id AND LEVEL <= 4"""
                     self.validate_identity(
                         f"CREATE VIEW view AS SELECT * FROM tbl WITH {restriction}{constraint_name}"
                     )
+
+    def test_unrecognized_query_restriction(self):
+        """An unrecognized WITH must error, not spin in _parse_query_modifiers.
+
+        _parse_query_restrictions returns None when WITH isn't followed by a
+        recognized restriction. Wrapping that in a list literal made it the
+        truthy [None], which passed the modifier loop's `if expression:` guard
+        without ever consuming the WITH token.
+        """
+        for sql in (
+            "SELECT * FROM tbl WITH",
+            "SELECT * FROM tbl WITH READ",
+            "SELECT * FROM tbl WITH GRANT OPTION",
+            "SELECT * FROM t WITH x AS (SELECT 1) SELECT * FROM x",
+        ):
+            with self.subTest(sql):
+                with self.assertRaises(ParseError):
+                    parse_one(sql, read="oracle", error_level=ErrorLevel.RAISE)
 
     def test_multitable_inserts(self):
         self.maxDiff = None
@@ -706,6 +1057,14 @@ CONNECT BY PRIOR employee_id = manager_id AND LEVEL <= 4"""
             "SELECT salary FROM employees"
         )
 
+        self.validate_all(
+            "INSERT WHEN k > 1 THEN INTO t VALUES (k) ELSE INTO u VALUES (k) SELECT k FROM x",
+            write={
+                "oracle": "INSERT ALL WHEN k > 1 THEN INTO t VALUES (k) ELSE INTO u VALUES (k) SELECT k FROM x",
+                "snowflake": "INSERT ALL WHEN k > 1 THEN INTO t VALUES (k) ELSE INTO u VALUES (k) SELECT k FROM x",
+            },
+        )
+
     def test_json_functions(self):
         for format_json in ("", " FORMAT JSON"):
             for on_cond in (
@@ -719,6 +1078,16 @@ CONNECT BY PRIOR employee_id = manager_id AND LEVEL <= 4"""
                         self.validate_identity(
                             f"SELECT * FROM t WHERE JSON_EXISTS(name{format_json}, '$[1].middle'{passing}{on_cond})"
                         )
+
+        self.validate_identity("SELECT JSON_VALUE(doc, '$.a') FROM t")
+        self.validate_identity("SELECT JSON_VALUE(doc, '$.a' RETURNING NUMBER) FROM t")
+        self.validate_identity("SELECT JSON_VALUE(doc, '$.a' RETURNING VARCHAR2(10)) FROM t")
+        self.validate_identity(
+            "SELECT JSON_VALUE(doc, '$.a' RETURNING NUMBER NULL ON ERROR) FROM t"
+        )
+        self.validate_identity(
+            "SELECT JSON_VALUE(doc, '$.a' RETURNING NUMBER DEFAULT 0 ON ERROR NULL ON EMPTY) FROM t"
+        )
 
     def test_grant(self):
         grant_cmds = [
@@ -756,6 +1125,16 @@ CONNECT BY PRIOR employee_id = manager_id AND LEVEL <= 4"""
         self.validate_identity("REVOKE EXECUTE ON PROCEDURE p FROM george")
         self.validate_identity("REVOKE USAGE ON SEQUENCE order_id FROM sales_role")
 
+    def test_add_months(self):
+        self.validate_all(
+            "SELECT ADD_MONTHS(DATE '2024-02-29', 1)",
+            write={
+                "duckdb": "SELECT CAST(CASE WHEN LAST_DAY(CAST('2024-02-29' AS DATE)) = CAST('2024-02-29' AS DATE) THEN LAST_DAY(CAST('2024-02-29' AS DATE) + INTERVAL 1 MONTH) ELSE CAST('2024-02-29' AS DATE) + INTERVAL 1 MONTH END AS DATE)",
+                "oracle": "SELECT ADD_MONTHS(TO_DATE('2024-02-29', 'YYYY-MM-DD'), 1)",
+                "snowflake": "SELECT ADD_MONTHS(CAST('2024-02-29' AS DATE), 1)",
+            },
+        )
+
     def test_datetrunc(self):
         self.validate_all(
             "TRUNC(SYSDATE, 'YEAR')",
@@ -765,13 +1144,26 @@ CONNECT BY PRIOR employee_id = manager_id AND LEVEL <= 4"""
             },
         )
 
-        # Make sure units are not normalized e.g 'Q' -> 'QUARTER' and 'W' -> 'WEEK'
+        # Preserve Oracle format models when generating normalized units.
         # https://docs.oracle.com/en/database/oracle/oracle-database/21/sqlrf/ROUND-and-TRUNC-Date-Functions.html
         for unit in (
             "'Q'",
             "'W'",
         ):
             self.validate_identity(f"TRUNC(x, {unit})")
+
+    def test_trunc_century(self):
+        for fmt in ("CC", "SCC"):
+            self.validate_all(
+                f"TRUNC(CAST('2024-05-15' AS DATE), '{fmt}')",
+                write={
+                    "oracle": "TRUNC(CAST('2024-05-15' AS DATE), 'CC')",
+                    "teradata": "TRUNC(CAST('2024-05-15' AS DATE), 'CC')",
+                    "exasol": "TRUNC(CAST('2024-05-15' AS DATE), 'CC')",
+                    "postgres": "DATE_TRUNC('CENTURY', CAST('2024-05-15' AS DATE))",
+                    "duckdb": UnsupportedError,
+                },
+            )
 
     def test_trunc_type_inference(self):
         # Tests for build_trunc discrimination logic (shared across Oracle, Exasol, Snowflake)
@@ -801,7 +1193,7 @@ CONNECT BY PRIOR employee_id = manager_id AND LEVEL <= 4"""
             write={
                 "oracle": "TRUNC(3.14159)",
                 "postgres": "TRUNC(3.14159)",
-                "mysql": "TRUNCATE(3.14159)",
+                "mysql": "TRUNCATE(3.14159, 0)",
                 "tsql": "ROUND(3.14159, 0, 1)",
             },
         )
@@ -828,36 +1220,52 @@ CONNECT BY PRIOR employee_id = manager_id AND LEVEL <= 4"""
             },
         )
 
-        # Date truncation with various units
-        for unit in ("DAY", "WEEK", "MONTH", "QUARTER", "YEAR"):
-            with self.subTest(f"Date TRUNC with {unit}"):
+        for fmt, unit in (("DD", "DAY"), ("MONTH", "MONTH"), ("Q", "QUARTER"), ("YEAR", "YEAR")):
+            with self.subTest(fmt=fmt):
                 self.validate_all(
-                    f"TRUNC(CAST(x AS DATE), '{unit}')",
+                    f"TRUNC(CAST(x AS DATE), '{fmt}')",
                     write={
-                        "oracle": f"TRUNC(CAST(x AS DATE), '{unit}')",
+                        "oracle": f"TRUNC(CAST(x AS DATE), '{fmt}')",
+                        "teradata": f"TRUNC(CAST(x AS DATE), '{fmt}')",
                         "snowflake": f"DATE_TRUNC('{unit}', CAST(x AS DATE))",
                         "postgres": f"DATE_TRUNC('{unit}', CAST(x AS DATE))",
                         "bigquery": f"DATE_TRUNC(CAST(x AS DATE), {unit})",
                         "duckdb": f"DATE_TRUNC('{unit}', CAST(x AS DATE))",
-                        "tsql": f"DATE_TRUNC('{unit}', CAST(x AS DATE))",
-                        "spark": f"TRUNC(CAST(x AS DATE), '{unit}')",
+                        "tsql": f"DATETRUNC({unit}, CAST(x AS DATE))",
                     },
                 )
 
-        # Timestamp truncation with various units
-        for unit in ("HOUR", "MINUTE", "SECOND", "DAY", "MONTH", "YEAR"):
-            with self.subTest(f"Timestamp TRUNC with {unit}"):
+        for fmt, unit in (("HH", "HOUR"), ("MI", "MINUTE"), ("DD", "DAY")):
+            with self.subTest(fmt=fmt):
                 self.validate_all(
-                    f"TRUNC(CAST(x AS TIMESTAMP), '{unit}')",
+                    f"TRUNC(CAST(x AS TIMESTAMP), '{fmt}')",
                     write={
-                        "oracle": f"TRUNC(CAST(x AS TIMESTAMP), '{unit}')",
-                        "snowflake": f"DATE_TRUNC('{unit}', CAST(x AS TIMESTAMP))",
-                        "postgres": f"DATE_TRUNC('{unit}', CAST(x AS TIMESTAMP))",
+                        "oracle": f"TRUNC(CAST(x AS TIMESTAMP), '{fmt}')",
                         "duckdb": f"DATE_TRUNC('{unit}', CAST(x AS TIMESTAMP))",
-                        "tsql": f"DATE_TRUNC('{unit}', CAST(x AS DATETIME2))",
-                        "spark": f"TRUNC(CAST(x AS TIMESTAMP), '{unit}')",
+                        "tsql": f"DATETRUNC({unit}, CAST(x AS DATETIME2))",
                     },
                 )
+
+        self.validate_all(
+            "TRUNC(CAST('2024-05-15' AS DATE), 'IW')",
+            write={
+                "oracle": "TRUNC(CAST('2024-05-15' AS DATE), 'IW')",
+                "teradata": "TRUNC(CAST('2024-05-15' AS DATE), 'IW')",
+                "bigquery": "DATE_TRUNC(CAST('2024-05-15' AS DATE), WEEK(MONDAY))",
+                "tsql": "DATETRUNC(ISO_WEEK, CAST('2024-05-15' AS DATE))",
+            },
+        )
+        for fmt in ("W", "WW"):
+            self.validate_all(
+                f"TRUNC(CAST(x AS DATE), '{fmt}')",
+                write={
+                    "oracle": f"TRUNC(CAST(x AS DATE), '{fmt}')",
+                    "teradata": f"TRUNC(CAST(x AS DATE), '{fmt}')",
+                    "duckdb": UnsupportedError,
+                    "spark": UnsupportedError,
+                    "exasol": f"TRUNC(CAST(x AS DATE), '{fmt}')",
+                },
+            )
 
     def test_analyze(self):
         self.validate_identity("ANALYZE TABLE tbl")
@@ -954,6 +1362,64 @@ CONNECT BY PRIOR employee_id = manager_id AND LEVEL <= 4"""
         self.validate_identity("SELECT CHR(187 USING NCHAR_CS)")
         self.validate_identity("SELECT CHR(187)")
 
+    def test_alternative_quoting(self):
+        for sql in (
+            "SELECT q'[it's]' FROM dual",
+            "SELECT q'{it's}' FROM dual",
+            "SELECT q'(it's)' FROM dual",
+            "SELECT q'<it's>' FROM dual",
+            "SELECT q'!it's!' FROM dual",
+            "SELECT Q'#it's#' FROM dual",
+            "SELECT q']it's]' FROM dual",
+            "SELECT q'}it's}' FROM dual",
+            "SELECT q')it's)' FROM dual",
+            "SELECT q'>it's>' FROM dual",
+            "SELECT q''it's'' FROM dual",
+            "SELECT q'ait'sa' FROM dual",
+            "SELECT Q'Ait'sA' FROM dual",
+            "SELECT q'0it's0' FROM dual",
+        ):
+            with self.subTest(sql):
+                self.validate_identity(sql, "SELECT 'it''s' FROM dual")
+
+        self.validate_identity("SELECT q'[a''b]' FROM dual", "SELECT 'a''''b' FROM dual")
+        self.validate_identity("SELECT q'[a]b]' FROM dual", "SELECT 'a]b' FROM dual")
+        self.validate_identity("SELECT q'|\\n|' FROM dual", "SELECT '\\n' FROM dual")
+
+        expressions = parse(
+            "INSERT INTO t VALUES (q'[a;b]'); CREATE TABLE u (id NUMBER)", read="oracle"
+        )
+        self.assertEqual(
+            [e.sql("oracle") for e in expressions],
+            ["INSERT INTO t VALUES ('a;b')", "CREATE TABLE u (id NUMBER)"],
+        )
+
+    def test_national_alternative_quoting(self):
+        for prefix in ("nq", "nQ", "Nq", "NQ"):
+            for quoted, expected in (
+                ("'[it's]'", "N'it''s'"),
+                ("'{it's}'", "N'it''s'"),
+                ("'(it's)'", "N'it''s'"),
+                ("'<it's>'", "N'it''s'"),
+                ("'!it's!'", "N'it''s'"),
+                ("']it's]'", "N'it''s'"),
+                ("''it's''", "N'it''s'"),
+                ("'Ait'sA'", "N'it''s'"),
+                ("'0it's0'", "N'it''s'"),
+                ("'[a''b]'", "N'a''''b'"),
+                ("'[a]b]'", "N'a]b'"),
+                ("'|\\n|'", "N'\\n'"),
+                ("'[a\nb]'", "N'a\nb'"),
+                ("'[é漢]'", "N'é漢'"),
+                ("'[]'", "N''"),
+                ("'[a;b]'", "N'a;b'"),
+            ):
+                with self.subTest(prefix=prefix, quoted=quoted):
+                    expression = self.validate_identity(
+                        f"SELECT {prefix}{quoted} FROM dual", f"SELECT {expected} FROM dual"
+                    )
+                    self.assertIsInstance(expression.expressions[0], exp.National)
+
     def test_full_procedure(self):
         sql = """
         CREATE OR REPLACE PROCEDURE query_emp(
@@ -1012,3 +1478,71 @@ CONNECT BY PRIOR employee_id = manager_id AND LEVEL <= 4"""
             "CREATE TRIGGER view_insert INSTEAD OF INSERT ON employee_view FOR EACH ROW BEGIN INSERT INTO employees (id, name, dept_id) VALUES (:NEW.id, :NEW.name, :NEW.dept_id) END",
             check_command_warning=True,
         )
+
+    def test_variance(self):
+        self.validate_identity("SELECT VARIANCE(x) OVER (PARTITION BY y) FROM t")
+        self.validate_all(
+            "SELECT VARIANCE(x) FROM t",
+            write={
+                "duckdb": "SELECT CASE COUNT(x) WHEN 0 THEN NULL WHEN 1 THEN 0 ELSE VARIANCE(x) END FROM t",
+                "oracle": "SELECT VARIANCE(x) FROM t",
+                "postgres": "SELECT CASE COUNT(x) WHEN 0 THEN NULL WHEN 1 THEN 0 ELSE VAR_SAMP(x) END FROM t",
+            },
+        )
+        self.validate_all(
+            "SELECT VARIANCE(DISTINCT x) FROM t",
+            write={
+                "oracle": "SELECT VARIANCE(DISTINCT x) FROM t",
+                "postgres": "SELECT CASE COUNT(DISTINCT x) WHEN 0 THEN NULL WHEN 1 THEN 0 ELSE VAR_SAMP(DISTINCT x) END FROM t",
+            },
+        )
+        self.validate_all(
+            "SELECT VAR_SAMP(x) FROM t",
+            read={
+                "duckdb": "SELECT VARIANCE(x) FROM t",
+                "postgres": "SELECT VARIANCE(x) FROM t",
+            },
+            write={
+                "duckdb": "SELECT VARIANCE(x) FROM t",
+                "oracle": "SELECT VAR_SAMP(x) FROM t",
+                "postgres": "SELECT VAR_SAMP(x) FROM t",
+            },
+        )
+
+        for over in (
+            "OVER ()",
+            "OVER (PARTITION BY y)",
+            "OVER (PARTITION BY y ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
+            "OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)",
+        ):
+            with self.subTest(over=over):
+                self.validate_all(
+                    f"SELECT VARIANCE(x) {over} FROM t",
+                    write={
+                        "oracle": f"SELECT VARIANCE(x) {over} FROM t",
+                        "postgres": f"SELECT CASE COUNT(x) {over} WHEN 0 THEN NULL WHEN 1 THEN 0 ELSE VAR_SAMP(x) {over} END FROM t",
+                        "duckdb": f"SELECT CASE COUNT(x) {over} WHEN 0 THEN NULL WHEN 1 THEN 0 ELSE VARIANCE(x) {over} END FROM t",
+                    },
+                )
+        self.validate_all(
+            "SELECT VARIANCE(DISTINCT x) OVER (PARTITION BY y) FROM t",
+            write={
+                "duckdb": "SELECT CASE COUNT(DISTINCT x) OVER (PARTITION BY y) WHEN 0 THEN NULL WHEN 1 THEN 0 ELSE VARIANCE(DISTINCT x) OVER (PARTITION BY y) END FROM t",
+            },
+        )
+        self.validate_all(
+            "SELECT SUM(VARIANCE(x)) OVER () FROM t GROUP BY y",
+            write={
+                "postgres": "SELECT SUM(CASE COUNT(x) WHEN 0 THEN NULL WHEN 1 THEN 0 ELSE VAR_SAMP(x) END) OVER () FROM t GROUP BY y",
+            },
+        )
+        self.validate_all(
+            "SELECT VARIANCE(x) FROM (SELECT 1 AS x) t WHERE 1 = 0",
+            write={
+                "clickhouse": "SELECT CASE COUNT(x) WHEN 0 THEN NULL WHEN 1 THEN 0 ELSE varSamp(x) END FROM (SELECT 1 AS x) AS t WHERE 1 = 0",
+            },
+        )
+        with self.assertRaises(UnsupportedError):
+            parse_one("SELECT VAR_SAMP(DISTINCT x) FROM t", read="postgres").sql(
+                "oracle", unsupported_level=ErrorLevel.RAISE
+            )

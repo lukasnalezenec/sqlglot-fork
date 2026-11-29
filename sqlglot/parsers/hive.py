@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import typing as t
+from decimal import Decimal
 
 from sqlglot import exp, parser
 from sqlglot.dialects.dialect import build_formatted_time, build_regexp_extract
 from sqlglot.helper import seq_get
+from sqlglot.parser import IsPredicatePrecedence
 from sqlglot.tokens import TokenType
 
 if t.TYPE_CHECKING:
-    from sqlglot._typing import F
     from sqlglot.dialects.dialect import Dialect
 
 
@@ -51,20 +52,29 @@ def _build_date_add(args: list) -> exp.TsOrDsAdd:
 
 
 class HiveParser(parser.Parser):
+    IS_PREDICATE_PRECEDENCE = IsPredicatePrecedence.EQUALITY
+
     LOG_DEFAULTS_TO_LN = True
     STRICT_CAST = False
     VALUES_FOLLOWED_BY_PAREN = False
     JOINS_HAVE_EQUAL_PRECEDENCE = True
     ADD_JOIN_ON_TRUE = True
     ALTER_TABLE_PARTITIONS = True
+    SUPPORTS_MULTI_PART_INTERVAL_ADD = True
 
-    CHANGE_COLUMN_ALTER_SYNTAX = False
+    # Strip trailing fractional zeros and normalize zero when inferring BD literal types.
+    NORMALIZE_DECIMAL_LITERALS = True
+
+    # Allow negative scales for BD exponent literals, e.g. 1E3BD as DECIMAL(1, -3).
+    DECIMAL_LITERALS_ALLOW_NEGATIVE_SCALE = False
+
     # Whether the dialect supports using ALTER COLUMN syntax with CHANGE COLUMN.
+    CHANGE_COLUMN_ALTER_SYNTAX = False
 
     FUNCTION_PARSERS = {
         **parser.Parser.FUNCTION_PARSERS,
-        "PERCENTILE": lambda self: self._parse_quantile_function(exp.Quantile),
-        "PERCENTILE_APPROX": lambda self: self._parse_quantile_function(exp.ApproxQuantile),
+        "PERCENTILE": lambda self: self._parse_distinct_arg_function(exp.Quantile),
+        "PERCENTILE_APPROX": lambda self: self._parse_distinct_arg_function(exp.ApproxQuantile),
     }
 
     FUNCTIONS = {
@@ -72,6 +82,12 @@ class HiveParser(parser.Parser):
         "BASE64": exp.ToBase64.from_arg_list,
         "COLLECT_LIST": lambda args: exp.ArrayAgg(this=seq_get(args, 0), nulls_excluded=True),
         "COLLECT_SET": exp.ArrayUniqueAgg.from_arg_list,
+        "CONCAT_WS": lambda args, dialect: exp.ConcatWs(
+            expressions=args,
+            safe=not dialect.STRICT_STRING_CONCAT,
+            coalesce=dialect.CONCAT_WS_COALESCE,
+            flatten=True,
+        ),
         "DATE_ADD": lambda args: exp.TsOrDsAdd(
             this=seq_get(args, 0), expression=seq_get(args, 1), unit=exp.Literal.string("DAY")
         ),
@@ -139,7 +155,37 @@ class HiveParser(parser.Parser):
     ALTER_PARSERS = {
         **parser.Parser.ALTER_PARSERS,
         "CHANGE": lambda self: self._parse_alter_table_change(),
+        "REPLACE": lambda self: self._parse_alter_table_replace_columns(),
     }
+
+    def build_cast(self, strict: bool, **kwargs) -> exp.Expr:
+        if self._prev.text.upper() == "BD":
+            this = kwargs["this"]
+            _, digits, exponent = Decimal(this.name).as_tuple()
+            precision, scale = len(digits), -int(exponent)
+
+            if self.NORMALIZE_DECIMAL_LITERALS:
+                if not any(digits):
+                    precision, scale = 1, 0
+                else:
+                    while scale > 0 and digits[precision - 1] == 0:
+                        precision -= 1
+                        scale -= 1
+
+            if scale < 0 and not self.DECIMAL_LITERALS_ALLOW_NEGATIVE_SCALE:
+                precision -= scale
+                scale = 0
+
+            # Unsuffixed exponent literals can be DOUBLE, so cast from text to avoid rounding.
+            kwargs["this"] = this if scale < 0 else exp.Literal.string(this.name)
+            kwargs["to"] = exp.DataType(
+                this=exp.DType.DECIMAL,
+                expressions=[
+                    exp.DataTypeParam(this=exp.Literal.number(value))
+                    for value in (max(precision, scale), scale)
+                ],
+            )
+        return super().build_cast(strict, **kwargs)
 
     def _parse_transform(self) -> exp.Transform | exp.QueryTransform | None:
         if not self._match(TokenType.L_PAREN, advance=False):
@@ -178,21 +224,6 @@ class HiveParser(parser.Parser):
             )
         )
 
-    def _parse_quantile_function(self, func: type[F]) -> F:
-        if self._match(TokenType.DISTINCT):
-            first_arg: exp.Expr | None = self.expression(
-                exp.Distinct(expressions=[self._parse_lambda()])
-            )
-        else:
-            self._match(TokenType.ALL)
-            first_arg = self._parse_lambda()
-
-        args = [first_arg]
-        if self._match(TokenType.COMMA):
-            args.extend(self._parse_function_args())
-
-        return func.from_arg_list(args)
-
     def _parse_types(
         self,
         check_func: bool = False,
@@ -228,7 +259,9 @@ class HiveParser(parser.Parser):
         if this and not schema:
 
             def _to_text(node: exp.Expr) -> exp.Expr:
-                if isinstance(node, exp.DataType) and node.is_type("char", "varchar"):
+                if isinstance(node, exp.DataType) and node.is_type(
+                    exp.DType.CHAR, exp.DType.VARCHAR
+                ):
                     node.set("this", exp.DType.TEXT)
                     node.set("expressions", None)
                 return node
@@ -258,6 +291,15 @@ class HiveParser(parser.Parser):
             exp.AlterColumn(this=this, rename_to=column_new, dtype=dtype, comment=comment)
         )
 
+    def _parse_alter_table_replace_columns(self) -> exp.ReplaceColumns | None:
+        if not self._match_text_seq("COLUMNS"):
+            return None
+
+        expressions = self._try_parse(
+            lambda: self._parse_wrapped_csv(self._parse_field_def, optional=True)
+        )
+        return self.expression(exp.ReplaceColumns(expressions=expressions)) if expressions else None
+
     def _parse_using_property(self) -> exp.Property:
         if self._match_texts(("JAR", "FILE", "ARCHIVE")):
             kind = self._prev.text.upper()
@@ -268,14 +310,12 @@ class HiveParser(parser.Parser):
     def _parse_partition_and_order(
         self,
     ) -> tuple[list[exp.Expr], exp.Expr | None]:
-        return (
-            (
-                self._parse_csv(self._parse_assignment)
-                if self._match_set({TokenType.PARTITION_BY, TokenType.DISTRIBUTE_BY})
-                else []
-            ),
-            super()._parse_order(skip_order_token=self._match(TokenType.SORT_BY)),
+        partition = (
+            self._parse_csv(self._parse_assignment)
+            if self._match(TokenType.DISTRIBUTE_BY)
+            else self._parse_partition_by()
         )
+        return partition, super()._parse_order(skip_order_token=self._match(TokenType.SORT_BY))
 
     def _parse_parameter(self) -> exp.Parameter:
         self._match(TokenType.L_BRACE)

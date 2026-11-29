@@ -3,7 +3,7 @@ from __future__ import annotations
 import typing as t
 
 from sqlglot import exp
-from sqlglot.helper import name_sequence
+from sqlglot.helper import name_sequence, seq_get
 from sqlglot.optimizer.scope import Scope, find_all_in_scope, traverse_scope
 
 if t.TYPE_CHECKING:
@@ -30,19 +30,23 @@ def canonicalize_internal_names(expression: E) -> E:
         >>> canonicalize_internal_names(qualify(sqlglot.parse_one("WITH t AS (SELECT c1, c2 FROM c.db.src) SELECT * FROM t"), schema=schema)).sql()
         'WITH "_t1" AS (SELECT "_t0"."c1" AS "_c0", "_t0"."c2" AS "_c1" FROM "c"."db"."src" AS "_t0") SELECT "_t1"."_c0" AS "c1", "_t1"."_c1" AS "c2" FROM "_t1" AS "_t1"'
     """
+    # Skip non-queries for now (e.g., UPDATE ... SET x = s.x FROM (SELECT ...) AS s)
+    if not isinstance(expression, exp.Query):
+        return expression
 
-    # Top-level output scopes: their aliases are the query's data contract.
-    # Regular UNION takes names from the left branch; UNION BY NAME takes names
-    # from the union of all branches, so both sides of a by_name SetOperation
-    # contribute.
+    # Top-level output scopes: their aliases are the query's data contract. Regular UNION takes names
+    # from the left branch; UNION BY NAME takes names from the union of all branches, so both sides of
+    # a by_name SetOperation contribute.
     output_scope_exprs: set[int] = set()
     stack: list[exp.Expr] = [expression]
     while stack:
         node = stack.pop()
         if isinstance(node, exp.SetOperation):
-            stack.append(node.left.unnest())
+            # Access the args directly instead of the left/right properties, because set operation
+            # operands aren't guaranteed to be Query nodes, e.g. in VALUES (1) UNION ALL SELECT 1
+            stack.append(node.this.unnest())
             if node.args.get("by_name"):
-                stack.append(node.right.unnest())
+                stack.append(node.expression.unnest())
         else:
             output_scope_exprs.add(id(node))
 
@@ -59,6 +63,9 @@ def canonicalize_internal_names(expression: E) -> E:
     # Shared across scopes so a Table referenced from multiple scopes (LATERAL/UNNEST) gets consistent column names
     table_columns: dict[int, dict[str, str]] = {}
 
+    # Shared across UDTF sources so chained correlated UNNESTs get consistent names for their alias columns
+    udtf_columns: dict[int, dict[str, str]] = {}
+
     for scope in traverse_scope(expression):
         scope_expr = scope.expression
         is_output_scope = id(scope_expr) in output_scope_exprs
@@ -68,6 +75,11 @@ def canonicalize_internal_names(expression: E) -> E:
             columns_by_source.setdefault(col.table, []).append(col)
         for table_col in scope.table_columns:
             columns_by_source.setdefault(table_col.name, []).append(table_col)
+
+        # Include qualified stars (e.g. `t.*`)
+        for star in scope.stars:
+            if isinstance(star, exp.Column) and star.table:
+                columns_by_source.setdefault(star.table, []).append(star)
 
         # source_canon: source's canonical name (used in WITH "_tN" AS, and as
         #   the physical table name in `Table.this`). Shared across every reference
@@ -113,16 +125,19 @@ def canonicalize_internal_names(expression: E) -> E:
                 elif source.is_udtf:
                     alias_holder = src_expr
 
+                # A UDTF (unlike a CTE/subquery) can be a source in multiple scopes, so keep its alias_holder and share its column map across them
+                is_udtf_source = alias_holder is src_expr
+
                 table_key = id(alias_holder) if alias_holder else id(source)
                 canon_t = scope_table.get(table_key, "")
 
                 if not canon_t:
                     canon_t = next_table()
                     scope_table[table_key] = canon_t
-                else:
+                elif not is_udtf_source:
                     alias_holder = None  # already renamed on a previous encounter
 
-                name_map = {}
+                name_map = udtf_columns.setdefault(id(src_expr), {}) if is_udtf_source else {}
             else:
                 continue
 
@@ -134,6 +149,18 @@ def canonicalize_internal_names(expression: E) -> E:
 
             table_map[source_name] = (canon_t, ref_alias)
 
+            # UNNEST struct fields are physical columns (preserve); the element alias is not
+            struct_field_names: set[str] = set()
+            src = source.expression
+            if (
+                isinstance(src, exp.Unnest)
+                and src.expressions
+                and src.expressions[0].type
+                and (element_type := seq_get(src.expressions[0].type.expressions, 0))
+                and element_type.is_type(exp.DataType.Type.STRUCT)
+            ):
+                struct_field_names = {cd.name for cd in element_type.expressions}
+
             for src_col in source_cols:
                 # BigQuery whole-row struct ref (`SELECT t FROM t`): the identifier
                 # IS the table alias, so rename it to this reference's alias.
@@ -142,20 +169,21 @@ def canonicalize_internal_names(expression: E) -> E:
                     continue
 
                 old_name = src_col.name
+                preserve_col = is_base_source or old_name in struct_field_names
                 canon_col = name_map.get(old_name)
 
                 if canon_col is None:
-                    if is_base_source:
+                    if preserve_col:
                         canon_col = old_name
                     else:
                         canon_col = child_output.get(old_name) or next_column()
 
                     name_map[old_name] = canon_col
 
-                # Base-table column refs are part of the data contract => preserve verbatim (including quote state).
-                # Scope-sourced column refs are internal handles pointing at CTE/subquery aliases (injected unquoted
-                # via exp.to_identifier); they must match, so _canon
-                if not is_base_source:
+                # Base-table and UNNEST struct-field column refs name physical columns => preserve
+                # verbatim (including quote state). Scope-sourced refs are internal handles pointing
+                # at CTE/subquery aliases (injected unquoted via exp.to_identifier), so _canon them.
+                if not preserve_col:
                     _canon(src_col.this, canon_col)
 
                 table_id = src_col.args.get("table")
@@ -177,10 +205,12 @@ def canonicalize_internal_names(expression: E) -> E:
                             ],
                         )
 
-                # BigQuery UNNEST ... WITH OFFSET AS <id> declares a pseudo-column via
-                # the offset arg (not the alias).
-                if isinstance(alias_holder, exp.Unnest):
-                    offset_id = alias_holder.args.get("offset")
+                # UNNEST stores its offset column outside the alias, including under LATERAL.
+                unnest = (
+                    alias_holder.this if isinstance(alias_holder, exp.Lateral) else alias_holder
+                )
+                if isinstance(unnest, exp.Unnest):
+                    offset_id = unnest.args.get("offset")
                     if isinstance(offset_id, exp.Identifier) and offset_id.name in name_map:
                         _canon(offset_id, name_map[offset_id.name])
 
@@ -232,7 +262,8 @@ def canonicalize_internal_names(expression: E) -> E:
         output_map: dict[str, str] = {}
         if isinstance(scope_expr, exp.Select):
             for sel in scope_expr.selects:
-                if isinstance(sel, exp.Alias):
+                # Sets default name for subquery projections, both aliased and unaliased
+                if isinstance(sel, (exp.Alias, exp.Subquery)) and sel.alias:
                     old_alias = sel.alias
                     if is_output_scope:
                         new_name = old_alias
@@ -241,13 +272,13 @@ def canonicalize_internal_names(expression: E) -> E:
                         sel.set("alias", exp.to_identifier(new_name, quoted=True))
 
                     output_map[old_alias] = new_name
-        elif isinstance(scope_expr, exp.SetOperation) and scope.union_scopes:
+        elif isinstance(scope_expr, exp.SetOperation) and scope.set_operation_scopes:
             # Regular UNION names come from the left branch. UNION BY NAME folds
             # in right-branch names too (any column unique to the right still
             # appears in the output).
-            output_map = scope_outputs.get(id(scope.union_scopes[0].expression), {}).copy()
+            output_map = scope_outputs.get(id(scope.set_operation_scopes[0].expression), {}).copy()
             if scope_expr.args.get("by_name"):
-                right_out = scope_outputs.get(id(scope.union_scopes[1].expression), {})
+                right_out = scope_outputs.get(id(scope.set_operation_scopes[1].expression), {})
                 for k, v in right_out.items():
                     output_map.setdefault(k, v)
         elif scope.is_udtf and scope.subquery_scopes:
@@ -266,7 +297,7 @@ def canonicalize_internal_names(expression: E) -> E:
         # the right branch's canonicals to the left's. No-op when both branches
         # preserved their aliases (top-level UBN).
         if isinstance(scope_expr, exp.SetOperation) and scope_expr.args.get("by_name"):
-            left_scope, right_scope = scope.union_scopes
+            left_scope, right_scope = scope.set_operation_scopes
             left_out = scope_outputs.get(id(left_scope.expression), {})
             right_out = scope_outputs.get(id(right_scope.expression), {})
 
@@ -280,17 +311,18 @@ def canonicalize_internal_names(expression: E) -> E:
                 rename_stack: list[exp.Expr] = [right_scope.expression]
                 while rename_stack:
                     node = rename_stack.pop()
-                    if isinstance(node, exp.SetOperation):
-                        rename_stack.append(node.left)
-                        rename_stack.append(node.right)
+                    if isinstance(node, exp.Select):
+                        for sel in node.selects:
+                            if isinstance(sel, exp.Alias):
+                                aid = sel.args.get("alias")
+                                if isinstance(aid, exp.Identifier) and aid.name in rename:
+                                    _canon(aid, rename[aid.name])
+                    elif isinstance(node, exp.SetOperation):
+                        rename_stack.append(node.this.unnest())
+                        rename_stack.append(node.expression.unnest())
+                    else:
                         continue
-                    if not isinstance(node, exp.Select):
-                        continue
-                    for sel in node.selects:
-                        if isinstance(sel, exp.Alias):
-                            aid = sel.args.get("alias")
-                            if isinstance(aid, exp.Identifier) and aid.name in rename:
-                                _canon(aid, rename[aid.name])
+
                     for col in find_all_in_scope(node, exp.Column):
                         if not col.table and col.name in rename:
                             _canon(col.this, rename[col.name])

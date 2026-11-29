@@ -129,6 +129,38 @@ class TestTranspile(unittest.TestCase):
             "SELECT c AS (a, b, c) /* foo */ FROM t",
         )
         self.validate(
+            "SELECT a FROM t GROUP /* c */ BY a ORDER -- d\nBY a",
+            "SELECT a FROM t /* c */ GROUP BY a /* d */ ORDER BY a",
+        )
+        self.validate(
+            "SELECT ROW_NUMBER() OVER (PARTITION /* c */ BY a) FROM t",
+            "SELECT ROW_NUMBER() OVER (PARTITION BY a /* c */) FROM t",
+        )
+        self.validate(
+            "SELECT ROW_NUMBER() OVER (PARTITION BY /* c */ a) FROM t",
+            "SELECT ROW_NUMBER() OVER (PARTITION BY a /* c */) FROM t",
+        )
+        self.validate(
+            "SELECT CAST(x AS TIMESTAMP WITH /* c */ LOCAL TIME ZONE)",
+            "SELECT CAST(x AS TIMESTAMPLTZ) /* c */",
+        )
+        self.validate(
+            "SELECT CAST(x AS TIMESTAMP WITH /* a */ LOCAL /* b */ TIME ZONE)",
+            "SELECT CAST(x AS TIMESTAMPLTZ) /* a */ /* b */",
+        )
+        self.validate(
+            "SELECT CAST(x AS TIMESTAMP WITH TIME /* c */ ZONE)",
+            "SELECT CAST(x AS TIMESTAMPTZ) /* c */",
+        )
+        self.validate(
+            "SELECT CAST(x AS TIMESTAMP WITH TIME ZONE /* c */)",
+            "SELECT CAST(x AS TIMESTAMPTZ) /* c */",
+        )
+        self.validate(
+            "SELECT * FROM t ORDER BY a /* c */ NULLS LAST",
+            "SELECT * FROM t ORDER BY a /* c */ NULLS LAST",
+        )
+        self.validate(
             "SELECT * FROM t1\n/*x*/\nUNION ALL SELECT * FROM t2",
             "SELECT * FROM t1 /* x */ UNION ALL SELECT * FROM t2",
         )
@@ -806,6 +838,26 @@ WHERE
             read="presto",
         )
         self.validate(
+            "SELECT 1 UNION ALL VALUES (2)",
+            "SELECT 1 UNION ALL SELECT * FROM (VALUES (2)) AS _values",
+        )
+        self.validate(
+            "VALUES (1) AS v(a) UNION ALL SELECT 2",
+            "SELECT * FROM (VALUES (1)) AS v(a) UNION ALL SELECT 2",
+        )
+        self.validate(
+            "VALUES (1) UNION SELECT * FROM x",
+            "SELECT * FROM (VALUES (1)) AS _values UNION SELECT * FROM x",
+        )
+        self.validate(
+            "WITH RECURSIVE T(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t WHERE n < 100) SELECT SUM(n) FROM t",
+            "WITH RECURSIVE T(n) AS (SELECT * FROM (VALUES (1)) AS _values UNION ALL SELECT n + 1 FROM t WHERE n < 100) SELECT SUM(n) FROM t",
+        )
+        self.validate(
+            "WITH c AS (VALUES (2), (3) ORDER BY 1 DESC LIMIT 1) SELECT * FROM c",
+            "WITH c AS (SELECT * FROM (VALUES (2), (3)) AS _values ORDER BY 1 DESC LIMIT 1) SELECT * FROM c",
+        )
+        self.validate(
             "SELECT BOOL_OR(a > 10) FROM (VALUES 1, 2, 15) AS T(a)",
             "SELECT BOOL_OR(a > 10) FROM (VALUES (1), (2), (15)) AS T(a)",
             read="presto",
@@ -1021,6 +1073,9 @@ WHERE
             "LOAD foo",
             "OPTIMIZE TABLE y",
             "PREPARE statement",
+            "RELEASE SAVEPOINT foo",
+            "RELEASE foo",
+            "SAVEPOINT foo",
             "SET -v",
             "SET @user OFF",
             "SHOW TABLES",

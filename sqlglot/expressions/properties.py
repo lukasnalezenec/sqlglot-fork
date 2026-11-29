@@ -5,8 +5,8 @@ from __future__ import annotations
 import typing as t
 from enum import auto
 
+from sqlglot.expressions.core import ColumnConstraintKind, Expression, Literal, convert
 from sqlglot.helper import AutoName
-from sqlglot.expressions.core import Expression, ColumnConstraintKind, Literal, convert
 
 
 class Property(Expression):
@@ -22,6 +22,10 @@ class GrantPrincipal(Expression):
 
 
 class AllowedValuesProperty(Expression):
+    arg_types = {"expressions": True}
+
+
+class AggregateKeyProperty(Property):
     arg_types = {"expressions": True}
 
 
@@ -42,7 +46,15 @@ class AutoIncrementProperty(Property):
 
 
 class AutoRefreshProperty(Property):
-    arg_types = {"this": True}
+    arg_types = {
+        "this": False,
+        "cadence": False,
+        "offset": False,
+        "randomize": False,
+        "expressions": False,
+        "settings": False,
+        "append": False,
+    }
 
 
 class BackupProperty(Property):
@@ -61,6 +73,10 @@ class BlockCompressionProperty(Property):
         "manual": False,
         "never": False,
     }
+
+
+class CalledOnNullInputProperty(Property):
+    arg_types = {}
 
 
 class CatalogProperty(Property):
@@ -91,6 +107,10 @@ class CopyGrantsProperty(Property):
     arg_types = {}
 
 
+class CopyTagsProperty(Property):
+    arg_types = {}
+
+
 class DataBlocksizeProperty(Property):
     arg_types = {
         "size": False,
@@ -111,6 +131,7 @@ class DatabaseProperty(Property):
 
 class DefinerProperty(Property):
     arg_types = {"this": True}
+    _hash_raw_args = True
 
 
 class DistKeyProperty(Property):
@@ -189,6 +210,10 @@ class IcebergProperty(Property):
     arg_types = {}
 
 
+class IgnoreGrantsProperty(Property):
+    arg_types = {}
+
+
 class InheritsProperty(Property):
     arg_types = {"expressions": True}
 
@@ -199,6 +224,10 @@ class InputModelProperty(Property):
 
 class OutputModelProperty(Property):
     arg_types = {"this": True}
+
+
+class InteractiveProperty(Property):
+    arg_types = {}
 
 
 class IsolatedLoadingProperty(Property):
@@ -309,6 +338,10 @@ class OnCommitProperty(Property):
     arg_types = {"delete": False}
 
 
+class OptionsProperty(Property):
+    arg_types = {"expressions": True}
+
+
 class PartitionedByProperty(Property):
     arg_types = {"this": True}
 
@@ -378,6 +411,10 @@ class PartitionedOfProperty(Property):
     arg_types = {"this": True, "expression": True}
 
 
+class PhysicalProperty(Property):
+    arg_types = {"this": True, "value": False}
+
+
 class StreamingTableProperty(Property):
     arg_types = {}
 
@@ -391,6 +428,10 @@ class ReturnsProperty(Property):
 
 
 class StrictProperty(Property):
+    arg_types = {}
+
+
+class WithoutRowidProperty(Property):
     arg_types = {}
 
 
@@ -485,13 +526,17 @@ class StorageHandlerProperty(Property):
     arg_types = {"this": True}
 
 
+class StorageProperty(Property):
+    arg_types = {"expressions": True}
+
+
 class UsingProperty(Property):
     # kind: JAR, FILE, or ARCHIVE; this: the resource path (string literal)
     arg_types = {"this": True, "kind": True}
 
 
 class TemporaryProperty(Property):
-    arg_types = {"this": False}
+    arg_types = {"this": False, "scoped": False}
 
 
 class VirtualProperty(Property):
@@ -508,6 +553,10 @@ class SecurityIntegrationProperty(Property):
 
 class Tags(Property, ColumnConstraintKind):
     arg_types = {"expressions": True}
+
+
+class TableSpaceProperty(Property):
+    arg_types = {"this": True}
 
 
 class PropertiesLocation(AutoName):
@@ -612,7 +661,9 @@ class Properties(Expression):
         "INCLUDE": IncludeProperty,
     }
 
-    PROPERTY_TO_NAME: t.ClassVar[dict[type[Property], str]] = {}
+    PROPERTY_TO_NAME: t.ClassVar[dict[type[Property], str]] = {
+        v: k for k, v in NAME_TO_PROPERTY.items()
+    }
 
     # CREATE property locations
     # Form: schema specified
@@ -640,7 +691,3 @@ class Properties(Expression):
                 expressions.append(Property(this=Literal.string(key), value=convert(value)))
 
         return cls(expressions=expressions)
-
-
-# TODO (mypyc)
-Properties.PROPERTY_TO_NAME = {v: k for k, v in Properties.NAME_TO_PROPERTY.items()}

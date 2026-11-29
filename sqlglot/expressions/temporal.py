@@ -106,7 +106,7 @@ class DatetimeAdd(Expression, Func, IntervalOp):
 
 
 class DatetimeDiff(Expression, Func, TimeUnit):
-    arg_types = {"this": True, "expression": True, "unit": False}
+    arg_types = {"this": True, "expression": True, "unit": False, "date_part_boundary": False}
 
 
 class DatetimeSub(Expression, Func, IntervalOp):
@@ -135,7 +135,7 @@ class TimestampAdd(Expression, Func, TimeUnit):
 
 class TimestampDiff(Expression, Func, TimeUnit):
     _sql_names = ["TIMESTAMPDIFF", "TIMESTAMP_DIFF"]
-    arg_types = {"this": True, "expression": True, "unit": False}
+    arg_types = {"this": True, "expression": True, "unit": False, "boundary_for_date": False}
 
 
 class TimestampSub(Expression, Func, TimeUnit):
@@ -163,7 +163,13 @@ class DatetimeTrunc(Expression, Func, TimeUnit):
 
 
 class DateTrunc(Expression, Func):
-    arg_types = {"unit": True, "this": True, "zone": False, "input_type_preserved": False}
+    arg_types = {
+        "unit": True,
+        "this": True,
+        "zone": False,
+        "input_type_preserved": False,
+        "century_from_zero": False,
+    }
 
     def __init__(self, **args):
         # Across most dialects it's safe to unabbreviate the unit (e.g. 'Q' -> 'QUARTER') except Oracle
@@ -188,11 +194,17 @@ class DateTrunc(Expression, Func):
 
 
 class TimestampTrunc(Expression, Func, TimeUnit):
-    arg_types = {"this": True, "unit": True, "zone": False, "input_type_preserved": False}
+    arg_types = {
+        "this": True,
+        "unit": True,
+        "zone": False,
+        "input_type_preserved": False,
+        "century_from_zero": False,
+    }
 
 
 class TimeSlice(Expression, Func, TimeUnit):
-    arg_types = {"this": True, "expression": True, "unit": True, "kind": False}
+    arg_types = {"this": True, "expression": True, "unit": True, "kind": False, "origin": False}
 
 
 class TimeTrunc(Expression, Func, TimeUnit):
@@ -211,6 +223,9 @@ class DayOfMonth(Expression, Func):
 
 
 class DayOfWeek(Expression, Func):
+    """Sunday is 1 by default, or 0 when zero_based is set."""
+
+    arg_types = {"this": True, "zero_based": False}
     _sql_names = ["DAY_OF_WEEK", "DAYOFWEEK"]
 
 
@@ -227,7 +242,13 @@ class Dayname(Expression, Func):
 
 
 class Extract(Expression, Func):
-    arg_types = {"this": True, "expression": True}
+    arg_types = {
+        "this": True,
+        "expression": True,
+        "date_part": False,
+        "zero_based_dow": False,
+        "uses_session_timezone": False,
+    }
 
 
 class GetExtract(Expression, Func):
@@ -437,6 +458,14 @@ class FromISO8601Timestamp(Expression, Func):
     _sql_names = ["FROM_ISO8601_TIMESTAMP"]
 
 
+class FromISO8601Date(Expression, Func):
+    _sql_names = ["FROM_ISO8601_DATE"]
+
+
+class FromISO8601TimestampNanos(Expression, Func):
+    _sql_names = ["FROM_ISO8601_TIMESTAMP_NANOS"]
+
+
 class ParseDatetime(Expression, Func):
     arg_types = {"this": True, "format": False, "zone": False, "default_year": False}
 
@@ -446,11 +475,25 @@ class ParseTime(Expression, Func):
 
 
 class StrToDate(Expression, Func):
-    arg_types = {"this": True, "format": False, "safe": False}
+    arg_types = {
+        "this": True,
+        "format": False,
+        "safe": False,
+        "default_year": False,
+        "nlsparam": False,
+    }
 
 
 class StrToTime(Expression, Func):
-    arg_types = {"this": True, "format": True, "zone": False, "safe": False, "target_type": False}
+    arg_types = {
+        "this": True,
+        "format": True,
+        "zone": False,
+        "safe": False,
+        "target_type": False,
+        "default_year": False,
+        "nlsparam": False,
+    }
 
 
 class StrToUnix(Expression, Func):
@@ -470,7 +513,8 @@ class TimeStrToUnix(Expression, Func):
 
 
 class TimeToStr(Expression, Func):
-    arg_types = {"this": True, "format": True, "culture": False, "zone": False}
+    # joda: parsed from Presto/Trino's FORMAT_DATETIME, which DATE_FORMAT can't always express
+    arg_types = {"this": True, "format": True, "culture": False, "zone": False, "joda": False}
 
 
 class TimeToTimeStr(Expression, Func):
@@ -486,7 +530,7 @@ class TsOrDiToDi(Expression, Func):
 
 
 class TsOrDsToDate(Expression, Func):
-    arg_types = {"this": True, "format": False, "safe": False}
+    arg_types = {"this": True, "format": False, "safe": False, "default_date": False}
 
 
 class TsOrDsToDateStr(Expression, Func):

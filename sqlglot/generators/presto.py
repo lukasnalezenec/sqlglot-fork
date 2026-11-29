@@ -4,6 +4,8 @@ import typing as t
 
 from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
+    array_sort_order,
+    array_slice_to_slice_sql,
     bool_xor_sql,
     bracket_to_element_at_sql,
     datestrtodate_sql,
@@ -16,23 +18,36 @@ from sqlglot.dialects.dialect import (
     regexp_extract_sql,
     rename_func,
     right_to_substring_sql,
-    sha256_sql,
     strposition_sql,
     struct_extract_sql,
     timestamptrunc_sql,
     timestrtotime_sql,
     ts_or_ds_add_cast,
     unit_to_str,
+    week_unit_to_dow,
     sequence_sql,
     explode_to_unnest_sql,
-    sha2_digest_sql,
 )
 from sqlglot.dialects.hive import Hive
 from sqlglot.generator import unsupported_args
+from sqlglot.helper import is_float
 from sqlglot.optimizer.scope import find_all_in_scope
 from sqlglot.transforms import unqualify_columns
 
 DATE_ADD_OR_SUB = t.Union[exp.DateAdd, exp.TimestampAdd, exp.DateSub]
+
+
+def _sha2_digest_sql(self: PrestoGenerator, expression: exp.SHA2Digest) -> str:
+    length = expression.text("length") or "256"
+    if length not in ("256", "512"):
+        self.unsupported(f"SHA{length} is not supported in Presto")
+
+    this = expression.this
+    if this.is_type(*exp.DataType.TEXT_TYPES):
+        # the native digest takes VARBINARY, so a text-typed argument needs encoding
+        this = exp.Encode(this=this, charset=exp.Literal.string("utf-8"))
+
+    return self.func(f"SHA{length}", this)
 
 
 def _initcap_sql(self: PrestoGenerator, expression: exp.Initcap) -> str:
@@ -46,12 +61,18 @@ def _initcap_sql(self: PrestoGenerator, expression: exp.Initcap) -> str:
     return f"REGEXP_REPLACE({self.sql(expression, 'this')}, '{regex}', x -> UPPER(x[1]) || LOWER(x[2]))"
 
 
-def _no_sort_array(self: PrestoGenerator, expression: exp.SortArray) -> str:
-    if expression.args.get("asc") == exp.false():
-        comparator = "(a, b) -> CASE WHEN a < b THEN 1 WHEN a > b THEN -1 ELSE 0 END"
-    else:
-        comparator = None
-    return self.func("ARRAY_SORT", expression.this, comparator)
+def _array_sort_sql(self: PrestoGenerator, expression: exp.ArraySort) -> str:
+    if expression.expression:
+        return self.func("ARRAY_SORT", expression.this, expression.expression)
+
+    # ARRAY_SORT puts NULLs last, so reversing it sorts descending with NULLs first
+    asc, nulls_first = array_sort_order(expression) or (True, True)
+    if nulls_first == asc:
+        self.unsupported(
+            "ARRAY_SORT can't sort ascending with NULLs first or descending with NULLs last"
+        )
+    sort = self.func("ARRAY_SORT", expression.this)
+    return sort if asc else self.func("REVERSE", sort)
 
 
 def _schema_sql(self: PrestoGenerator, expression: exp.Schema) -> str:
@@ -157,6 +178,40 @@ def _date_delta_sql(
     return _delta_sql
 
 
+def _date_diff_sql(
+    self: PrestoGenerator, expression: exp.DateDiff | exp.DatetimeDiff | exp.TimestampDiff
+) -> str:
+    # Presto/Trino only expose date_diff(unit, ts1, ts2); it returns ts2 - ts1, so the
+    # operands are emitted as (expression, this) to preserve `this - expression` semantics.
+    this: exp.Expr = expression.this
+    expr: exp.Expr = expression.expression
+    unit = unit_to_str(expression)
+
+    # DATE_DIFF counts complete units between its operands, whereas dialects that set
+    # date_part_boundary count unit boundary crossings, so the operands are truncated
+    # down to the unit to make the two coincide
+    if unit and expression.args.get("date_part_boundary"):
+        raw_unit = expression.args.get("unit")
+        dow = week_unit_to_dow(raw_unit)
+
+        if dow is not None:
+            unit = exp.Literal.string("WEEK")
+
+            # DATE_TRUNC('WEEK', ...) is Monday-based; shifting both operands by the same
+            # delta realigns it to the requested week start without changing the diff
+            shift_days = 1 if dow == 7 else 1 - dow
+            if shift_days:
+                delta = exp.Interval(this=exp.Literal.string(str(shift_days)), unit=exp.var("DAY"))
+                this = exp.Add(this=this, expression=delta)
+                expr = exp.Add(this=expr, expression=delta.copy())
+
+        if not isinstance(raw_unit, exp.WeekStart) or dow is not None:
+            this = exp.DateTrunc(unit=unit.copy(), this=this)
+            expr = exp.DateTrunc(unit=unit.copy(), this=expr)
+
+    return self.func("DATE_DIFF", unit, expr, this)
+
+
 def _explode_to_unnest_sql(self: PrestoGenerator, expression: exp.Lateral) -> str:
     explode = expression.this
     if isinstance(explode, exp.Explode):
@@ -176,7 +231,9 @@ def _explode_to_unnest_sql(self: PrestoGenerator, expression: exp.Lateral) -> st
     elif isinstance(explode, exp.Inline):
         explode.replace(exp.Explode(this=explode.this.copy()))
 
-    return explode_to_unnest_sql(self, expression)
+    return explode_to_unnest_sql(
+        self, expression, supports_left_join_unnest=self.SUPPORTS_LEFT_JOIN_UNNEST
+    )
 
 
 def amend_exploded_column_table(expression: exp.Expr) -> exp.Expr:
@@ -196,7 +253,7 @@ def amend_exploded_column_table(expression: exp.Expr) -> exp.Expr:
 
             # When transpiling a LATERAL VIEW EXPLODE Spark query, the exploded fields may be qualified
             # with the struct column, resulting in invalid Presto references that need to be amended
-            for column in find_all_in_scope(expression, exp.Column):
+            for column in find_all_in_scope(expression, exp.Column, include_udtfs=True):
                 if column.db.lower() == old_table:
                     column.set("table", column.args["db"].pop())
                 elif column.table.lower() == old_table:
@@ -208,13 +265,20 @@ def amend_exploded_column_table(expression: exp.Expr) -> exp.Expr:
 
 
 class PrestoGenerator(generator.Generator):
-    SELECT_KINDS: tuple[str, ...] = ()
+    DAYOFWEEK_ZERO_BASED = True
+    SELECT_KINDS = ()
+    SUPPORTS_EXECUTE_IMMEDIATE = False
     SUPPORTS_DECODE_CASE = False
+    SUPPORTS_MULTI_ARG_CHR = False
+    SUPPORTS_TEMPORAL_PRECISION = False
+    # https://github.com/prestodb/presto/issues/8200
+    SUPPORTS_LEFT_JOIN_UNNEST = False
 
     AFTER_HAVING_MODIFIER_TRANSFORMS = generator.AFTER_HAVING_MODIFIER_TRANSFORMS
 
     INTERVAL_ALLOWS_PLURAL_FORM = False
     JOIN_HINTS = False
+    CAST_TO_INT_ROUNDS = True
     TABLE_HINTS = False
     QUERY_HINTS = False
     IS_BOOL_ALLOWED = False
@@ -274,9 +338,10 @@ class PrestoGenerator(generator.Generator):
         exp.ArrayAny: rename_func("ANY_MATCH"),
         exp.ArrayConcat: rename_func("CONCAT"),
         exp.ArrayContains: rename_func("CONTAINS"),
+        exp.ArraySort: _array_sort_sql,
         exp.ArrayToString: rename_func("ARRAY_JOIN"),
         exp.ArrayUniqueAgg: rename_func("SET_AGG"),
-        exp.ArraySlice: rename_func("SLICE"),
+        exp.ArraySlice: array_slice_to_slice_sql,
         exp.AtTimeZone: rename_func("AT_TIMEZONE"),
         exp.BitwiseAnd: lambda self, e: self.func("BITWISE_AND", e.this, e.expression),
         exp.BitwiseLeftShift: rename_func("BITWISE_LEFT_SHIFT"),
@@ -289,13 +354,14 @@ class PrestoGenerator(generator.Generator):
         exp.CurrentTimestamp: lambda *_: "CURRENT_TIMESTAMP",
         exp.CurrentUser: lambda *_: "CURRENT_USER",
         exp.DateAdd: _date_delta_sql("DATE_ADD"),
-        exp.DateDiff: lambda self, e: self.func("DATE_DIFF", unit_to_str(e), e.expression, e.this),
+        exp.DateDiff: _date_diff_sql,
+        exp.DatetimeDiff: _date_diff_sql,
+        exp.TimestampDiff: _date_diff_sql,
         exp.DateStrToDate: datestrtodate_sql,
         exp.DateToDi: lambda self, e: (
             f"CAST(DATE_FORMAT({self.sql(e, 'this')}, {type(self.dialect).DATEINT_FORMAT}) AS INT)"
         ),
         exp.DateSub: _date_delta_sql("DATE_ADD", negate_interval=True),
-        exp.DayOfWeek: lambda self, e: f"(({self.func('DAY_OF_WEEK', e.this)} % 7) + 1)",
         exp.DayOfWeekIso: rename_func("DAY_OF_WEEK"),
         exp.Decode: lambda self, e: encode_decode_sql(self, e, "FROM_UTF8"),
         exp.DiToDate: lambda self, e: (
@@ -304,6 +370,8 @@ class PrestoGenerator(generator.Generator):
         exp.Encode: lambda self, e: encode_decode_sql(self, e, "TO_UTF8"),
         exp.FileFormatProperty: lambda self, e: f"format={self.sql(exp.Literal.string(e.name))}",
         exp.First: _first_last_sql,
+        exp.FromISO8601Date: rename_func("FROM_ISO8601_DATE"),
+        exp.FromISO8601Timestamp: rename_func("FROM_ISO8601_TIMESTAMP"),
         exp.FromTimeZone: lambda self, e: (
             f"WITH_TIMEZONE({self.sql(e, 'this')}, {self.sql(e, 'zone')}) AT TIME ZONE 'UTC'"
         ),
@@ -333,12 +401,11 @@ class PrestoGenerator(generator.Generator):
                 transforms.eliminate_window_clause,
                 transforms.eliminate_qualify,
                 transforms.eliminate_distinct_on,
-                transforms.explode_projection_to_unnest(1),
+                transforms.explode_projection_to_unnest(1, unnest_map=True),
                 transforms.eliminate_semi_and_anti_joins,
                 amend_exploded_column_table,
             ]
         ),
-        exp.SortArray: _no_sort_array,
         exp.SqlSecurityProperty: lambda self, e: f"SECURITY {self.sql(e.this)}",
         exp.StrPosition: lambda self, e: strposition_sql(self, e, supports_occurrence=True),
         exp.StrToDate: lambda self, e: f"CAST({_str_to_time_sql(self, e)} AS DATE)",
@@ -354,7 +421,6 @@ class PrestoGenerator(generator.Generator):
         exp.TimeStrToUnix: lambda self, e: self.func(
             "TO_UNIXTIME", self.func("DATE_PARSE", e.this, type(self.dialect).TIME_FORMAT)
         ),
-        exp.TimeToStr: lambda self, e: self.func("DATE_FORMAT", e.this, self.format_time(e)),
         exp.TimeToUnix: rename_func("TO_UNIXTIME"),
         exp.ToChar: lambda self, e: self.func("DATE_FORMAT", e.this, self.format_time(e)),
         exp.TryCast: transforms.preprocess([transforms.epoch_cast_to_ts]),
@@ -383,8 +449,7 @@ class PrestoGenerator(generator.Generator):
         exp.MD5Digest: rename_func("MD5"),
         exp.SHA: rename_func("SHA1"),
         exp.SHA1Digest: rename_func("SHA1"),
-        exp.SHA2: sha256_sql,
-        exp.SHA2Digest: sha2_digest_sql,
+        exp.SHA2Digest: _sha2_digest_sql,
         exp.Substring: rename_func("SUBSTR"),
     }
 
@@ -449,6 +514,23 @@ class PrestoGenerator(generator.Generator):
         "with",
     }
 
+    def datatype_sql(self, expression: exp.DataType) -> str:
+        if not self.SUPPORTS_TEMPORAL_PRECISION and expression.this in exp.DataType.TEMPORAL_TYPES:
+            if expression.expressions and expression.expressions[0].name != "3":
+                self.unsupported("Presto only supports millisecond precision for temporal types")
+            expression.set("expressions", None)
+        return super().datatype_sql(expression)
+
+    def exists_sql(self, expression: exp.Exists) -> str:
+        if expression.expression:
+            return self.func("ANY_MATCH", expression.this, expression.expression)
+
+        return super().exists_sql(expression)
+
+    def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
+        # ISO Sunday is 7, so modulo 7 gives Sunday = 0.
+        return self.sql(exp.paren(exp.DayOfWeekIso(this=expression.this) % 7, copy=False))
+
     def extract_sql(self, expression: exp.Extract) -> str:
         date_part = expression.name
 
@@ -473,6 +555,29 @@ class PrestoGenerator(generator.Generator):
             to_unix = exp.Mul(this=to_unix, expression=exp.Literal.number(scale))
 
         return self.sql(to_unix)
+
+    def addmonths_sql(self, expression: exp.AddMonths) -> str:
+        this = expression.this
+        if this.is_string or this.is_type(*exp.DataType.TEXT_TYPES):
+            this = exp.TimeStrToTime(this=this)
+        if expression.is_type(exp.DType.DATE) and not this.is_type(exp.DType.DATE):
+            this = exp.cast(this, exp.DType.DATE)
+
+        added = exp.DateAdd(this=this, expression=expression.expression, unit=exp.var("MONTH"))
+
+        if not expression.args.get("preserve_end_of_month"):
+            return self.sql(added)
+
+        # Shift the original value by whole days to preserve its time of day.
+        eom_shift = exp.DateDiff(
+            this=exp.LastDay(this=added.copy()),
+            expression=exp.cast(this, exp.DType.DATE),
+            unit=exp.var("DAY"),
+        )
+        to_eom = exp.DateAdd(this=this.copy(), expression=eom_shift, unit=exp.var("DAY"))
+        is_eom = exp.Day(this=this.copy()).eq(exp.Day(this=exp.LastDay(this=this.copy())))
+
+        return self.sql(exp.case().when(is_eom, to_eom).else_(added))
 
     def jsonformat_sql(self, expression: exp.JSONFormat) -> str:
         this = expression.this
@@ -500,6 +605,32 @@ class PrestoGenerator(generator.Generator):
             this = exp.Encode(this=this, charset=exp.Literal.string("utf-8"))
 
         return self.func("LOWER", self.func("TO_HEX", self.func("MD5", self.sql(this))))
+
+    def sha2_sql(self, expression: exp.SHA2) -> str:
+        length = expression.text("length") or "256"
+        if length not in ("256", "512"):
+            self.unsupported(f"SHA{length} is not supported in Presto")
+
+        this = expression.this
+
+        if this.is_type(*exp.DataType.TEXT_TYPES):
+            this = exp.Encode(this=this, charset=exp.Literal.string("utf-8"))
+
+        return self.func("LOWER", self.func("TO_HEX", self.func(f"SHA{length}", self.sql(this))))
+
+    def timetostr_sql(self, expression: exp.TimeToStr) -> str:
+        if expression.args.get("joda"):
+            from sqlglot.dialects.presto import Presto
+
+            return self.func(
+                "FORMAT_DATETIME",
+                expression.this,
+                self.format_time(
+                    expression, Presto.INVERSE_JODA_TIME_MAPPING, Presto.INVERSE_JODA_TIME_TRIE
+                ),
+            )
+
+        return self.func("DATE_FORMAT", expression.this, self.format_time(expression))
 
     def strtounix_sql(self, expression: exp.StrToUnix) -> str:
         # Since `TO_UNIXTIME` requires a `TIMESTAMP`, we need to parse the argument into one.
@@ -558,8 +689,12 @@ class PrestoGenerator(generator.Generator):
         return f"CAST(ROW({', '.join(values)}) AS ROW({', '.join(schema)}))"
 
     def interval_sql(self, expression: exp.Interval) -> str:
-        if expression.this and expression.text("unit").upper().startswith("WEEK"):
-            return f"({expression.this.name} * INTERVAL '7' DAY)"
+        this = expression.this
+        if this and expression.text("unit").upper().startswith("WEEK"):
+            if not this.is_string:
+                return f"({self.sql(this)} * INTERVAL '7' DAY)"
+            if is_float(this.name):
+                return f"({this.name} * INTERVAL '7' DAY)"
         return super().interval_sql(expression)
 
     def transaction_sql(self, expression: exp.Transaction) -> str:

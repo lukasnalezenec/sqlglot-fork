@@ -2,8 +2,10 @@ import datetime
 import math
 import sys
 import unittest
+from decimal import MAX_EMAX
 
 from sqlglot import ParseError, alias, exp, parse_one
+from sqlglot.parser import logger as parser_logger
 
 
 class TestExprs(unittest.TestCase):
@@ -78,6 +80,45 @@ class TestExprs(unittest.TestCase):
             exp.Identifier(this="a"),
         )
 
+    def test_eq_case_sensitive_text(self):
+        for read, sql in (
+            ("postgres", "E'{}'"),
+            ("postgres", "$${}$$"),
+            ("postgres", "CREATE FUNCTION f() AS $${}$$"),
+            ("postgres", "U&'{}'"),
+            (None, "N'{}'"),
+            (None, "x -> '{}'"),
+            (None, "JSON_EXTRACT(x, '$..{}')"),
+            (None, "JSON_EXTRACT(x, '$[?(@.{})]')"),
+            (None, "JSON_EXTRACT(x, '$[(@.{})]')"),
+            (None, """JSON_EXTRACT(x, '$["{}", "b"]')"""),
+            ("singlestore", "x::?{}"),
+            (None, ":{}"),
+            ("mysql", "CREATE DEFINER=`{}`@`%` VIEW v AS SELECT 1"),
+        ):
+            with self.subTest(sql):
+                self.assertNotEqual(
+                    parse_one(sql.format("a"), read=read), parse_one(sql.format("A"), read=read)
+                )
+
+        # ClickHouse only builds these for exact-case names, so construct them directly
+        for agg in (exp.AnonymousAggFunc, exp.CombinedAggFunc):
+            self.assertNotEqual(
+                agg(this="sumMap", expressions=[]), agg(this="summap", expressions=[])
+            )
+        for agg in (exp.ParameterizedAgg, exp.CombinedParameterizedAgg):
+            self.assertNotEqual(
+                agg(this="quantileGK", expressions=[], params=[]),
+                agg(this="quantilegk", expressions=[], params=[]),
+            )
+
+        self.assertEqual(parse_one("x'FF'", read="postgres"), parse_one("x'ff'", read="postgres"))
+
+        # Command fallback: payload keeps its case, the keyword doesn't
+        with self.assertLogs(parser_logger):
+            self.assertNotEqual(parse_one("GRANT a"), parse_one("GRANT A"))
+            self.assertEqual(parse_one("VACUUM a"), parse_one("vacuum a"))
+
     def test_eq_on_same_instance_short_circuits(self):
         expr = parse_one("1")
         expr == expr
@@ -140,6 +181,11 @@ class TestExprs(unittest.TestCase):
         self.assertIsNone(column.find_ancestor(exp.Join))
 
     def test_to_dot(self):
+        column = parse_one("a.$1", dialect="snowflake")
+        self.assertEqual(column.to_dot().sql("snowflake"), "a.$1")
+        column.set("table", None)
+        self.assertEqual(column.to_dot(), column.this)
+
         orig = parse_one('a.b.c."d".e.f')
         self.assertEqual(".".join(str(p) for p in orig.parts), 'a.b.c."d".e.f')
 
@@ -289,6 +335,82 @@ class TestExprs(unittest.TestCase):
             "SELECT * FROM example.table /* sqlglot.meta replace=false */",
         )
 
+    def test_replace_tables_keeps_function_arguments(self):
+        def replace(sql, mapping, dialect):
+            return exp.replace_tables(
+                parse_one(sql, dialect=dialect), mapping, dialect=dialect
+            ).sql(dialect)
+
+        self.assertEqual(
+            replace(
+                "SELECT * FROM db1.pv1(sim_id = 1, d = '2026-01-01') AS p",
+                {"db1.pv1": "db2.pv2"},
+                "clickhouse",
+            ),
+            "SELECT * FROM db2.pv2(sim_id = 1, d = '2026-01-01') AS p /* db1.pv1 */",
+        )
+        self.assertEqual(
+            replace("SELECT * FROM ds.tvf(1, 'a')", {"ds.tvf": "proj.ds2.tvf2"}, "bigquery"),
+            "SELECT * FROM proj.ds2.tvf2(1, 'a') /* ds.tvf */",
+        )
+        self.assertEqual(
+            replace("SELECT * FROM f(1)", {"f": "db.g"}, "bigquery"),
+            "SELECT * FROM db.g(1) /* f */",
+        )
+        self.assertEqual(
+            replace(
+                "SELECT * FROM ds.tvf(1)", {"ds.tvf": '"my-project"."ds2"."tvf2"'}, "clickhouse"
+            ),
+            'SELECT * FROM "my-project"."ds2"."tvf2"(1) /* ds.tvf */',
+        )
+        self.assertEqual(
+            replace(
+                "SELECT * FROM numbers(10) JOIN pv.pv(a = 1) USING (x)",
+                {"pv.pv": "db.other"},
+                "clickhouse",
+            ),
+            "SELECT * FROM numbers(10) JOIN db.other(a = 1) /* pv.pv */ USING (x)",
+        )
+        # known functions get parsed into dedicated expressions, they shouldn't get mangled
+        self.assertEqual(
+            replace("SELECT * FROM generate_series(1, 3)", {"generate_series": "c.d"}, "postgres"),
+            "SELECT * FROM GENERATE_SERIES(1, 3)",
+        )
+        self.assertEqual(
+            replace("SELECT * FROM read_csv('foo') AS r", {"foo": "c.d"}, "duckdb"),
+            "SELECT * FROM READ_CSV('foo') AS r",
+        )
+
+    def test_replace_tables_function_copy(self):
+        for copy in (True, False):
+            with self.subTest(copy=copy):
+                original = parse_one("SELECT * FROM f(1) AS t", dialect="clickhouse")
+                before = original.copy()
+                call = original.find(exp.Anonymous)
+                result = exp.replace_tables(
+                    original, {"f": "db.g"}, dialect="clickhouse", copy=copy
+                )
+                self.assertEqual(result.sql("clickhouse"), "SELECT * FROM db.g(1) AS t /* f */")
+                if copy:
+                    self.assertEqual(original, before)
+                    self.assertIsNot(result.find(exp.Anonymous), call)
+                else:
+                    self.assertIs(result, original)
+                    self.assertIs(result.find(exp.Anonymous), call)
+                for node in result.walk():
+                    for child in node.iter_expressions():
+                        self.assertIs(child.parent, node)
+
+    def test_replace_tables_builtin_parent(self):
+        for copy in (True, False):
+            with self.subTest(copy=copy):
+                original = parse_one("SELECT * FROM read_csv('foo') AS r", dialect="duckdb")
+                result = exp.replace_tables(original, {"foo": "c.d"}, dialect="duckdb", copy=copy)
+                self.assertEqual(result, original)
+                for node in result.walk():
+                    for child in node.iter_expressions():
+                        self.assertIs(child.parent, node)
+
     def test_expand(self):
         self.assertEqual(
             exp.expand(
@@ -373,6 +495,77 @@ class TestExprs(unittest.TestCase):
             "SELECT * FROM foo WHERE x > 0 AND y IS FALSE",
         )
 
+        for sql, replacement, expected in (
+            (":x * 2", "a + b", "(a + b) * 2"),
+            ("(:x) * 2", "a + b", "(a + b) * 2"),
+            ("NOT :x", "a = 1 OR b = 2", "NOT (a = 1 OR b = 2)"),
+            ("-:x", "a + b", "-(a + b)"),
+            ("~:x", "a + b", "~(a + b)"),
+            (":x AND c", "a OR b", "(a OR b) AND c"),
+            ("? - c", "a - b", "(a - b) - c"),
+            ("c - ?", "a - b", "c - (a - b)"),
+            (":x + 1", "a * b", "(a * b) + 1"),
+            (":x[1]", "a + b", "(a + b)[1]"),
+            (":x AT TIME ZONE 'UTC'", "a + b", "(a + b) AT TIME ZONE 'UTC'"),
+            (":x + 1", "SELECT 1", "(SELECT 1) + 1"),
+            ("ABS(:x)", "a - b", "ABS(a - b)"),
+            ("SELECT :x", "a + b", "SELECT a + b"),
+            ("SELECT :x AS y", "a OR b", "SELECT a OR b AS y"),
+            ("x IN (:x, 1)", "a + b", "x IN (a + b, 1)"),
+            ("COALESCE(:x, 1)", "a + b", "COALESCE(a + b, 1)"),
+            (":x[1]", "a", "a[1]"),
+            (":x * 2", "ABS(a)", "ABS(a) * 2"),
+            (":x * 2", "a.b.c.d.e", "a.b.c.d.e * 2"),
+            (
+                "SELECT * FROM t WHERE EXISTS(:x)",
+                "SELECT 1",
+                "SELECT * FROM t WHERE EXISTS(SELECT 1)",
+            ),
+            (":x", "a OR b", "a OR b"),
+            ("x IN :x", "(1, 2)", "x IN (1, 2)"),
+            ("x IN :x", "(SELECT 1)", "x IN (SELECT 1)"),
+            (":x BETWEEN 1 AND 2", "a OR b", "(a OR b) BETWEEN 1 AND 2"),
+            ("c = :x", "a IN (1, 2)", "c = (a IN (1, 2))"),
+            ("SELECT * FROM :x", exp.to_table("db.t"), "SELECT * FROM db.t"),
+            ("x IS :x", exp.null(), "x IS NULL"),
+            (
+                "SELECT * FROM :x",
+                exp.values([(1, 2)], alias="v", columns=["a", "b"]),
+                "SELECT * FROM (VALUES (1, 2)) AS v(a, b)",
+            ),
+            (
+                "SELECT * FROM t ORDER BY :x",
+                exp.column("x").desc(),
+                "SELECT * FROM t ORDER BY x DESC",
+            ),
+            ("x = ANY(:x)", "SELECT 1", "x = ANY(SELECT 1)"),
+            ("d + :x", "INTERVAL 1 DAY", "d + INTERVAL '1' DAY"),
+            (":x", "SELECT 1", "SELECT 1"),
+            ("x IN :x", "SELECT 1", "x IN (SELECT 1)"),
+            ("x IN (:x)", "SELECT 1", "x IN (SELECT 1)"),
+            (":x IN (1)", "SELECT 1", "(SELECT 1) IN (1)"),
+            ("x >= ALL(:x)", "SELECT 1", "x >= ALL(SELECT 1)"),
+            ("x IN (:x, 3)", "SELECT 1", "x IN ((SELECT 1), 3)"),
+            ("SELECT * FROM :x", "SELECT 1", "SELECT * FROM (SELECT 1)"),
+            ("SELECT * FROM (:x) AS s", "SELECT 1", "SELECT * FROM (SELECT 1) AS s"),
+            ("SELECT :x AS y", "SELECT 1", "SELECT (SELECT 1) AS y"),
+            ("COALESCE(:x, 1)", "SELECT 1", "COALESCE((SELECT 1), 1)"),
+            ("WITH a AS (:x) SELECT * FROM a", "SELECT 1", "WITH a AS (SELECT 1) SELECT * FROM a"),
+            (":x UNION SELECT 2", "SELECT 1", "SELECT 1 UNION SELECT 2"),
+            ("CREATE TABLE t AS :x", "SELECT 1", "CREATE TABLE t AS SELECT 1"),
+        ):
+            with self.subTest(sql=sql, replacement=replacement):
+                replacement = exp.maybe_parse(replacement)
+                self.assertEqual(
+                    exp.replace_placeholders(parse_one(sql), replacement, x=replacement).sql(),
+                    expected,
+                )
+
+        self.assertIsInstance(
+            exp.replace_placeholders(parse_one(":x + 1"), x=parse_one("SELECT 1")).this,
+            exp.Subquery,
+        )
+
     def test_function_building(self):
         self.assertEqual(exp.func("max", 1).sql(), "MAX(1)")
         self.assertEqual(exp.func("max", 1, 2).sql(), "MAX(1, 2)")
@@ -417,6 +610,27 @@ class TestExprs(unittest.TestCase):
             "expression of interest or parse the function call.",
         )
 
+    def test_var_len_args_spill_into_var_len_arg_key(self):
+        # Variadic args spill into var_len_arg_key, not into trailing flag args
+        chr_ = exp.Chr.from_arg_list([exp.convert(65), exp.convert(66)])
+        self.assertEqual(chr_.expressions, [exp.convert(65), exp.convert(66)])
+        self.assertIsNone(chr_.args.get("charset"))
+        self.assertEqual(chr_.sql(), "CHR(65, 66)")
+        self.assertEqual(exp.func("CHR", 65, 66).sql(), "CHR(65, 66)")
+
+        count = exp.Count.from_arg_list([exp.column("a"), exp.column("b"), exp.column("c")])
+        self.assertEqual(count.expressions, [exp.column("b"), exp.column("c")])
+        self.assertIsNone(count.args.get("big_int"))
+
+        greatest = exp.Greatest.from_arg_list([exp.column("a"), exp.column("b")])
+        self.assertEqual(greatest.expressions, [exp.column("b")])
+        self.assertIsNone(greatest.args.get("ignore_nulls"))
+
+        # VarMap overrides var_len_arg_key so the spill lands in "values"
+        var_map = exp.VarMap.from_arg_list([exp.column("k"), exp.column("v1"), exp.column("v2")])
+        self.assertEqual(var_map.args["keys"], exp.column("k"))
+        self.assertEqual(var_map.args["values"], [exp.column("v1"), exp.column("v2")])
+
     def test_named_selects(self):
         expression = parse_one(
             "SELECT a, b AS B, c + d AS e, *, 'zz', 'zz' AS z FROM foo as bar, baz"
@@ -439,6 +653,53 @@ class TestExprs(unittest.TestCase):
         """
         )
         self.assertEqual(expression.named_selects, ["foo", "bar"])
+
+        expression = parse_one("SELECT a, b FROM x UNION BY NAME SELECT c, b FROM y", read="duckdb")
+        self.assertEqual(expression.named_selects, ["a", "b", "c"])
+
+        expression = parse_one(
+            "SELECT a FROM x UNION SELECT b FROM y UNION BY NAME SELECT c FROM z",
+            read="duckdb",
+        )
+        self.assertEqual(expression.named_selects, ["a", "c"])
+
+        expression = parse_one(
+            "(SELECT a FROM x UNION BY NAME SELECT c FROM z) UNION SELECT a, c FROM w",
+            read="duckdb",
+        )
+        self.assertEqual(expression.named_selects, ["a", "c"])
+
+    def test_named_selects_set_operations(self):
+        for sql, expected in (
+            ("SELECT a, a UNION ALL SELECT b, c", ["a", "a"]),
+            ("SELECT a UNION ALL BY NAME SELECT a", ["a"]),
+            ("SELECT SUM(a) UNION ALL SELECT SUM(b)", [""]),
+            ("SELECT SUM(a) UNION ALL BY NAME SELECT SUM(b)", []),
+            (
+                "SELECT SUM(a) UNION ALL SELECT SUM(b) UNION ALL BY NAME SELECT COUNT(c)",
+                [""],
+            ),
+            (
+                "SELECT a UNION ALL BY NAME (SELECT b UNION ALL SELECT c)",
+                ["a", "b"],
+            ),
+            (
+                "SELECT a UNION ALL BY NAME ((SELECT c UNION ALL BY NAME SELECT b))",
+                ["a", "c", "b"],
+            ),
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(parse_one(sql, dialect="duckdb").named_selects, expected)
+
+    def test_named_selects_long_by_name_chain(self):
+        for unique in (False, True):
+            with self.subTest(unique=unique):
+                names = [f"a{i}" if unique else "a" for i in range(2000)]
+                expression = parse_one(
+                    " UNION ALL BY NAME ".join(f"SELECT 1 AS {name}" for name in names),
+                    dialect="duckdb",
+                )
+                self.assertEqual(expression.named_selects, names if unique else ["a"])
 
     def test_selects(self):
         expression = parse_one("SELECT FROM x")
@@ -499,6 +760,12 @@ class TestExprs(unittest.TestCase):
         self.assertNotEqual(recast, cast)
         self.assertEqual(len(list(recast.find_all(exp.Cast))), 2)
         self.assertEqual(recast.sql(), "CAST(CAST(x AS DATE) AS VARCHAR)")
+
+        # a cast to a complex type (e.g. INTERVAL) nests an expression in `to.this`,
+        # which the equivalence check must not treat as a plain type enum
+        interval_cast = parse_one("CAST(-1 AS INTERVAL HOUR)")
+        recast = exp.cast(interval_cast, to=exp.DataType.Type.BIGINT)
+        self.assertEqual(recast.sql(), "CAST(CAST(-1 AS INTERVAL HOUR) AS BIGINT)")
 
         # check that dialect is used when casting strings
         self.assertEqual(
@@ -824,6 +1091,22 @@ class TestExprs(unittest.TestCase):
         dot = exp.column("d", "c", "b", "a", fields=["e", "f"], quoted=True)
         self.assertEqual(dot.sql(), '"a"."b"."c"."d"."e"."f"')
 
+    def test_column_expression(self):
+        for sql in ("a.$1", "a.:name", "a.1", "a.*"):
+            with self.subTest(sql=sql):
+                expected = parse_one(sql, dialect="snowflake")
+                part = expected.this
+                column = exp.column(part, table="a")
+                self.assertEqual(column, expected)
+                self.assertIsNot(column.this, part)
+                self.assertIs(part.parent, expected)
+                self.assertIs(exp.column(part, table="a", copy=False).this, part)
+
+        parameter = parse_one("$1", dialect="snowflake")
+        dot = exp.column(parameter, table="a", fields=["b"])
+        self.assertIsInstance(dot, exp.Dot)
+        self.assertEqual(dot.sql("snowflake"), "a.$1.b")
+
     def test_text(self):
         column = parse_one("a.b.c.d.e")
         self.assertEqual(column.text("expression"), "e")
@@ -1087,6 +1370,23 @@ FROM foo""",
         with self.assertRaises(ValueError):
             exp.values([(1, 2), (3, 4)], columns=["a"])
 
+    def test_ref_type_builder(self) -> None:
+        target = exp.Table(
+            this=exp.Identifier(this="Customer", quoted=True),
+            db=exp.Identifier(this="Sales", quoted=True),
+        )
+        datatype = exp.DType.REF.into_expr(expressions=[target])
+
+        self.assertEqual(datatype, exp.DataType.build('REF("Sales"."Customer")'))
+        self.assertEqual(datatype.sql("snowflake"), 'REF("Sales"."Customer")')
+        self.assertEqual(datatype.sql("bigquery"), "REF(`Sales`.`Customer`)")
+        self.assertEqual(datatype.sql("tsql"), "REF([Sales].[Customer])")
+        self.assertTrue(datatype.is_type(exp.DType.REF))
+        self.assertTrue(datatype.is_type('REF("Sales"."Customer")'))
+        self.assertFalse(datatype.is_type('REF("Sales"."Employee")'))
+        self.assertFalse(datatype.is_type(exp.DType.OBJECT, exp.DType.STRUCT))
+        self.assertEqual(exp.Expr.load(datatype.dump()), datatype)
+
     def test_data_type_builder(self):
         self.assertEqual(exp.DataType.build("TEXT").sql(), "TEXT")
         self.assertEqual(exp.DataType.build("DECIMAL(10, 2)").sql(), "DECIMAL(10, 2)")
@@ -1161,8 +1461,13 @@ FROM foo""",
         with self.assertRaises(ValueError):
             parse_one("x").to_py()
 
+        with self.assertRaises(ValueError):
+            exp.Literal.number("0.1.2").to_py()
+
     def test_is_int(self):
         self.assertTrue(parse_one("- -1").is_int)
+        self.assertFalse(exp.Literal.number(f"1E{MAX_EMAX + 1}").is_int)
+        self.assertFalse(exp.Literal.number("0.1.2").is_int)
 
     def test_is_star(self):
         assert parse_one("*").is_star
@@ -1180,6 +1485,18 @@ FROM foo""",
         assert parse_one("SELECT * FROM bla UNION SELECT 1 AS x").is_star
         assert parse_one("SELECT 1 AS x UNION SELECT * FROM bla").is_star
         assert parse_one("SELECT 1 AS x UNION SELECT 1 AS x UNION SELECT * FROM foo").is_star
+
+        # Deeply nested set operations / subqueries must not hit the recursion limit
+        deep_union = exp.select("1")
+        deep_subquery = exp.select("1")
+        for _ in range(5000):
+            deep_union = exp.Union(this=deep_union, expression=exp.select("1"))
+            deep_subquery = exp.Subquery(this=deep_subquery)
+
+        assert not deep_union.is_star
+        assert not deep_subquery.is_star
+        assert exp.Union(this=deep_union, expression=exp.select("*")).is_star
+        assert exp.Subquery(this=exp.Union(this=deep_union, expression=exp.select("*"))).is_star
 
     def test_set_metadata(self):
         ast = parse_one("SELECT foo.col FROM foo")

@@ -46,7 +46,7 @@ DATE_DELTA_INTERVAL = {
     "d": "day",
 }
 
-DATE_FMT_RE = re.compile("([dD]{1,2})|([mM]{1,2})|([yY]{1,4})|([hH]{1,2})|([sS]{1,2})")
+DATE_FMT_RE = re.compile("([dD]{1,2})|([mM]{1,2})|([yY]{1,4})|([hH]{1,2})|([sS]{1,2})|([fF]{2,7})")
 
 # N = Numeric, C=Currency
 TRANSPILE_SAFE_NUMBER_FMT = {"N", "C"}
@@ -196,11 +196,11 @@ def _build_hashbytes(args: list) -> exp.Expr:
         return exp.MD5(this=data)
     if kind in ("SHA", "SHA1"):
         args.pop(0)
-        return exp.SHA(this=data)
+        return exp.SHA1Digest(this=data)
     if kind == "SHA2_256":
-        return exp.SHA2(this=data, length=exp.Literal.number(256))
+        return exp.SHA2Digest(this=data, length=exp.Literal.number(256))
     if kind == "SHA2_512":
-        return exp.SHA2(this=data, length=exp.Literal.number(512))
+        return exp.SHA2Digest(this=data, length=exp.Literal.number(512))
 
     return exp.func("HASHBYTES", *args)
 
@@ -305,7 +305,9 @@ def _build_json_query(args: list, dialect: Dialect) -> exp.JSONExtract:
         # value for path, JSON_QUERY returns the input expression.
         args.append(exp.Literal.string("$"))
 
-    return parser.build_extract_json_with_path(exp.JSONExtract)(args, dialect)
+    json_extract = parser.build_extract_json_with_path(exp.JSONExtract)(args, dialect)
+    json_extract.set("json_query", True)
+    return json_extract
 
 
 def _build_datetrunc(args: list) -> exp.TimestampTrunc:
@@ -319,10 +321,29 @@ def _build_datetrunc(args: list) -> exp.TimestampTrunc:
 
 
 class TSQLParser(parser.Parser):
+    BARE_TABLE_HINTS = {
+        "NOLOCK",
+        "READUNCOMMITTED",
+        "UPDLOCK",
+        "REPEATABLEREAD",
+        "SERIALIZABLE",
+        "READCOMMITTED",
+        "TABLOCK",
+        "TABLOCKX",
+        "PAGLOCK",
+        "ROWLOCK",
+        "NOWAIT",
+        "READPAST",
+        "XLOCK",
+        "SNAPSHOT",
+        "NOEXPAND",
+    }
+
     SET_REQUIRES_ASSIGNMENT_DELIMITER = False
     LOG_DEFAULTS_TO_LN = True
     STRING_ALIASES = True
     NO_PAREN_IF_COMMANDS = False
+    UNPIVOT_VALUE_COLUMNS_FIRST = True
 
     NO_PAREN_FUNCTIONS = {
         **parser.Parser.NO_PAREN_FUNCTIONS,
@@ -336,8 +357,8 @@ class TSQLParser(parser.Parser):
     }
 
     # T-SQL does not allow BEGIN to be used as an identifier
-    ID_VAR_TOKENS = parser.Parser.ID_VAR_TOKENS - {TokenType.BEGIN}
-    ALIAS_TOKENS = parser.Parser.ALIAS_TOKENS - {TokenType.BEGIN}
+    ID_VAR_TOKENS = (parser.Parser.ID_VAR_TOKENS | {TokenType.RETURNING}) - {TokenType.BEGIN}
+    ALIAS_TOKENS = (parser.Parser.ALIAS_TOKENS | {TokenType.RETURNING}) - {TokenType.BEGIN}
     TABLE_ALIAS_TOKENS = (parser.Parser.TABLE_ALIAS_TOKENS | {TokenType.ANTI, TokenType.SEMI}) - {
         TokenType.BEGIN
     }
@@ -363,6 +384,11 @@ class TSQLParser(parser.Parser):
         ),
         "DATENAME": _build_formatted_time(exp.TimeToStr, full_format_mapping=True),
         "DATETIMEFROMPARTS": _build_datetimefromparts,
+        "DAY": lambda args: exp.Day(
+            this=exp.TsOrDsToDate(
+                this=seq_get(args, 0), default_date=exp.Literal.string("1900-01-01")
+            )
+        ),
         "EOMONTH": _build_eomonth,
         "FORMAT": _build_format,
         "GETDATE": exp.CurrentTimestamp.from_arg_list,
@@ -372,6 +398,11 @@ class TSQLParser(parser.Parser):
         "JSON_VALUE": parser.build_extract_json_with_path(exp.JSONExtractScalar),
         "LEN": _build_with_arg_as_text(exp.Length),
         "LEFT": _build_with_arg_as_text(exp.Left),
+        "MONTH": lambda args: exp.Month(
+            this=exp.TsOrDsToDate(
+                this=seq_get(args, 0), default_date=exp.Literal.string("1900-01-01")
+            )
+        ),
         "NEWID": exp.Uuid.from_arg_list,
         "RIGHT": _build_with_arg_as_text(exp.Right),
         "PARSENAME": _build_parsename,
@@ -385,6 +416,11 @@ class TSQLParser(parser.Parser):
         "SYSTEM_USER": exp.CurrentUser.from_arg_list,
         "TIMEFROMPARTS": _build_timefromparts,
         "DATETRUNC": _build_datetrunc,
+        "YEAR": lambda args: exp.Year(
+            this=exp.TsOrDsToDate(
+                this=seq_get(args, 0), default_date=exp.Literal.string("1900-01-01")
+            )
+        ),
     }
 
     JOIN_HINTS = {"LOOP", "HASH", "MERGE", "REMOTE"}
@@ -393,16 +429,15 @@ class TSQLParser(parser.Parser):
         ("ENCRYPTION", "RECOMPILE", "SCHEMABINDING", "NATIVE_COMPILATION", "EXECUTE"), tuple()
     )
 
-    COLUMN_DEFINITION_MODES = {"OUT", "OUTPUT", "READONLY"}
+    COLUMN_DEFINITION_MODES: t.ClassVar = {"OUT", "OUTPUT", "READONLY"}
 
-    RETURNS_TABLE_TOKENS = parser.Parser.ID_VAR_TOKENS - {
+    RETURNS_TABLE_TOKENS: t.ClassVar = parser.Parser.ID_VAR_TOKENS - {
         TokenType.TABLE,
         *parser.Parser.TYPE_TOKENS,
     }
 
     STATEMENT_PARSERS = {
         **parser.Parser.STATEMENT_PARSERS,
-        TokenType.DECLARE: lambda self: self._parse_declare(),
         TokenType.EXECUTE: lambda self: self._parse_execute(),
     }
 
@@ -442,7 +477,7 @@ class TSQLParser(parser.Parser):
         ),
     }
 
-    SET_OP_MODIFIERS = {"offset"}
+    SET_OP_MODIFIERS = {"order", "limit", "offset", "options", "for_"}
 
     ODBC_DATETIME_LITERALS = {
         "d": exp.Date,
@@ -451,10 +486,20 @@ class TSQLParser(parser.Parser):
     }
 
     def _parse_execute(self) -> exp.Execute:
+        return_status = None
+        index = self._index
+        if self._match(TokenType.PARAMETER):
+            param = self._parse_parameter()
+            if self._match(TokenType.EQ):
+                return_status = param
+            else:
+                self._retreat(index)
+
         execute = self.expression(
             exp.Execute(
                 this=self._parse_table(schema=True),
                 expressions=self._parse_csv(self._parse_expression),
+                return_status=return_status,
             )
         )
 
@@ -696,6 +741,58 @@ class TSQLParser(parser.Parser):
 
         return this
 
+    def _parse_table_part(self, schema: bool = False) -> exp.Expr | None:
+        # Schema mode already skips function parsing; otherwise, '(' may start a bare table hint.
+        if not schema and self._next.token_type == TokenType.L_PAREN:
+            index = self._index
+            self._advance(2)
+            is_hint = self._match_texts(self.BARE_TABLE_HINTS) and self._match(TokenType.R_PAREN)
+            self._retreat(index)
+
+            if is_hint and (this := self._parse_id_var(any_token=False)):
+                return this
+
+        return super()._parse_table_part(schema=schema)
+
+    def _parse_table(
+        self,
+        schema: bool = False,
+        joins: bool = False,
+        alias_tokens: Collection[TokenType] | None = None,
+        parse_bracket: bool = False,
+        is_db_reference: bool = False,
+        parse_partition: bool = False,
+        consume_pipe: bool = False,
+    ) -> exp.Expr | None:
+        table = super()._parse_table(
+            schema=schema,
+            joins=joins,
+            alias_tokens=alias_tokens,
+            parse_bracket=parse_bracket,
+            is_db_reference=is_db_reference,
+            parse_partition=parse_partition,
+            consume_pipe=consume_pipe,
+        )
+        if (
+            isinstance(table, exp.Table)
+            and not table.args.get("hints")
+            and (alias := table.args.get("alias"))
+            and len(alias.columns) == 1
+            and isinstance(hint := alias.columns[0], exp.Identifier)
+            and not hint.quoted
+            and hint.name.upper() in self.BARE_TABLE_HINTS
+            and all(isinstance(part, exp.Identifier) for part in table.parts)
+        ):
+            var = exp.var(hint.name)
+            var.add_comments(hint.pop_comments())
+            alias.set("columns", None)
+            if not alias.this:
+                table.add_comments(alias.pop_comments())
+                table.set("alias", self._parse_table_alias(alias_tokens=alias_tokens))
+            table.set("hints", [exp.WithTableHint(expressions=[var])])
+
+        return table
+
     def _parse_table_parts(
         self,
         schema: bool = False,
@@ -781,6 +878,12 @@ class TSQLParser(parser.Parser):
             if isinstance(collation, exp.Column) and isinstance(collation.this, exp.Identifier):
                 identifier = collation.this
                 collation.set("this", exp.Var(this=identifier.name))
+
+            if expression.args.get("dtype"):
+                if self._match_pair(TokenType.NOT, TokenType.NULL):
+                    expression.set("allow_null", False)
+                elif self._match(TokenType.NULL):
+                    expression.set("allow_null", True)
 
         return expression
 

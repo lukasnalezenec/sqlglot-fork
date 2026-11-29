@@ -6,16 +6,19 @@ from sqlglot import exp, generator
 from sqlglot.dialects.dialect import (
     DATE_ADD_OR_SUB,
     Dialect,
+    date_trunc_to_trunc_sql,
     groupconcat_sql,
+    mod_func_sql,
     no_last_day_sql,
     rename_func,
     strposition_sql,
     timestrtotime_sql,
     timestamptrunc_sql,
+    weekstart_unit_to_str,
 )
 from sqlglot.errors import UnsupportedError
 from sqlglot.generator import unsupported_args
-from sqlglot.optimizer.scope import build_scope
+from sqlglot.optimizer.scope import build_scope, find_in_scope
 from sqlglot.parsers.exasol import DATE_UNITS
 
 
@@ -91,20 +94,13 @@ def _add_local_prefix_for_aliases(expression: exp.Expr, dialect: Dialect) -> exp
 def _trunc_sql(
     self: ExasolGenerator, kind: str, expression: exp.DateTrunc | exp.TimestampTrunc
 ) -> str:
-    unit = expression.text("unit")
+    unit = weekstart_unit_to_str(self, expression)
     node = expression.this.this if isinstance(expression.this, exp.Cast) else expression.this
     expr_sql = self.sql(node)
     if isinstance(node, exp.Literal) and node.is_string:
-        expr_sql = (
-            f"{kind} '{node.this.replace('T', ' ')}'"
-            if kind == "TIMESTAMP"
-            else f"DATE '{node.this}'"
-        )
-    return f"DATE_TRUNC('{unit}', {expr_sql})"
-
-
-def _date_trunc_sql(self: ExasolGenerator, expression: exp.DateTrunc) -> str:
-    return _trunc_sql(self, "DATE", expression)
+        text = node.this.replace("T", " ") if kind == "TIMESTAMP" else node.this
+        expr_sql = f"{kind} {self.sql(exp.Literal.string(text))}"
+    return f"DATE_TRUNC({self.sql(unit)}, {expr_sql})"
 
 
 def _timestamp_trunc_sql(
@@ -245,7 +241,7 @@ def _group_by_all(expression: exp.Expr) -> exp.Expr:
         return expression
 
     if expression.is_star:
-        if any(proj.find(exp.AggFunc) for proj in expression.expressions):
+        if any(find_in_scope(proj, exp.AggFunc) for proj in expression.expressions):
             raise UnsupportedError(
                 "GROUP BY ALL with star projection and aggregates is not supported by Exasol"
             )
@@ -256,7 +252,7 @@ def _group_by_all(expression: exp.Expr) -> exp.Expr:
     group_positions = [
         exp.Literal.number(i)
         for i, proj in enumerate(expression.expressions, start=1)
-        if not proj.find(exp.AggFunc)
+        if not find_in_scope(proj, exp.AggFunc)
     ]
 
     if not group_positions:
@@ -270,7 +266,8 @@ def _group_by_all(expression: exp.Expr) -> exp.Expr:
 
 
 class ExasolGenerator(generator.Generator):
-    SELECT_KINDS: tuple[str, ...] = ()
+    DATA_TYPE_SPECIFIERS_ALLOWED = True
+    SELECT_KINDS = ()
     TRY_SUPPORTED = False
     SUPPORTS_UESCAPE = False
     SUPPORTS_DECODE_CASE = False
@@ -307,11 +304,24 @@ class ExasolGenerator(generator.Generator):
         exp.DType.TIMESTAMPNTZ: "TIMESTAMP",
     }
 
+    def datetrunc_sql(self, expression: exp.DateTrunc) -> str:
+        if isinstance(expression.unit, exp.WeekStart) or expression.unit.name in (
+            "CENTURY",
+            "WEEK_OF_MONTH",
+            "WEEK_OF_YEAR",
+            "ISOYEAR",
+        ):
+            return date_trunc_to_trunc_sql(self, expression)
+        return _trunc_sql(self, "DATE", expression)
+
     def select_sql(self, expression: exp.Select) -> str:
         processed = _qualify_unscoped_star(expression)
         processed = _add_local_prefix_for_aliases(processed, self.dialect)
         processed = _group_by_all(processed)
         return super().select_sql(t.cast(exp.Select, processed))
+
+    def _native_dayofweek_sql(self, expression: exp.DayOfWeek) -> str:
+        return f"CAST(TO_CHAR({self.sql(expression, 'this')}, 'D') AS INTEGER)"
 
     def datatype_sql(self, expression: exp.DataType) -> str:
         # Exasol supports a fixed default precision of 3 for TIMESTAMP WITH LOCAL TIME ZONE
@@ -345,18 +355,14 @@ class ExasolGenerator(generator.Generator):
         # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/div.htm#DIV
         exp.IntDiv: rename_func("DIV"),
         exp.TsOrDsDiff: _date_diff_sql,
-        exp.DateTrunc: _date_trunc_sql,
-        exp.DayOfWeek: lambda self, e: f"CAST(TO_CHAR({self.sql(e, 'this')}, 'D') AS INTEGER)",
         exp.DatetimeTrunc: timestamptrunc_sql(),
-        exp.GroupConcat: lambda self, e: groupconcat_sql(
-            self, e, func_name="LISTAGG", within_group=True
-        ),
+        exp.GroupConcat: lambda self, e: groupconcat_sql(self, e, on_overflow=True),
         # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/edit_distance.htm#EDIT_DISTANCE
         exp.Levenshtein: unsupported_args("ins_cost", "del_cost", "sub_cost", "max_dist")(
             rename_func("EDIT_DISTANCE")
         ),
         # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/mod.htm
-        exp.Mod: rename_func("MOD"),
+        exp.Mod: mod_func_sql,
         # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/from_posix_time.htm
         exp.UnixToTime: lambda self, e: self.func("FROM_POSIX_TIME", e.this),
         # https://docs.exasol.com/db/latest/sql_references/functions/alphabeticallistfunctions/rank.htm

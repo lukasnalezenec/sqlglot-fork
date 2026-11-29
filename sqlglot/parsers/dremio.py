@@ -10,6 +10,7 @@ from sqlglot.dialects.dialect import (
     build_timetostr_or_tochar,
 )
 from sqlglot.helper import seq_get
+from sqlglot.parser import IsPredicatePrecedence
 from sqlglot.tokens import TokenType
 
 if t.TYPE_CHECKING:
@@ -83,6 +84,8 @@ def datetype_handler(args: list[exp.Expr], dialect: DialectType) -> exp.Expr:
 
 
 class DremioParser(parser.Parser):
+    IS_PREDICATE_PRECEDENCE = IsPredicatePrecedence.COMPARISON
+
     LOG_DEFAULTS_TO_LN = True
 
     TABLE_ALIAS_TOKENS = parser.Parser.TABLE_ALIAS_TOKENS | {
@@ -104,11 +107,23 @@ class DremioParser(parser.Parser):
         "DATE_FORMAT": build_formatted_time(exp.TimeToStr),
         "DATE_SUB": build_date_delta_with_cast_interval(exp.DateSub),
         "REGEXP_MATCHES": exp.RegexpLike.from_arg_list,
+        "REGEXP_SPLIT": lambda args: exp.RegexpSplit(
+            this=seq_get(args, 0),
+            expression=seq_get(args, 1),
+            mode=seq_get(args, 2),
+            limit=seq_get(args, 3),
+        ),
         "REPEATSTR": exp.Repeat.from_arg_list,
         "TO_CHAR": to_char_is_numeric_handler,
         "TO_DATE": build_formatted_time(exp.TsOrDsToDate),
         "DATE_PART": exp.Extract.from_arg_list,
         "DATETYPE": datetype_handler,
+    }
+
+    VERSION_PHRASES = {
+        **parser.Parser.VERSION_PHRASES,
+        ("AT", "TIMESTAMP"): "TIMESTAMP",
+        ("AT", "SNAPSHOT"): "VERSION",
     }
 
     def _parse_current_date_utc(self) -> exp.Cast:

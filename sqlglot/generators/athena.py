@@ -4,6 +4,7 @@ import typing as t
 
 from sqlglot import exp, generator
 from sqlglot.generators.hive import HiveGenerator
+from sqlglot.generators.presto import PrestoGenerator
 from sqlglot.generators.trino import TrinoGenerator
 
 
@@ -54,7 +55,11 @@ def _generate_as_hive(expression: exp.Expr) -> bool:
 
             # Any CREATE TABLE other than CREATE TABLE ... As <query> is Hive
             if not isinstance(expression.expression, exp.Query):
-                return True
+                # CTAS with a leading USING EXTERNAL FUNCTION clause is Trino
+                return not (
+                    isinstance(expression.expression, exp.Command)
+                    and expression.expression.text("this").upper() == "USING"
+                )
         else:
             # CREATE VIEW is Trino, but CREATE SCHEMA, CREATE DATABASE, etc, is Hive
             return expression.kind != "VIEW"
@@ -110,6 +115,8 @@ class _HiveGenerator(HiveGenerator):
 
 
 class AthenaTrinoGenerator(TrinoGenerator):
+    SUPPORTS_EXECUTE_IMMEDIATE = False
+    RESERVED_KEYWORDS = PrestoGenerator.RESERVED_KEYWORDS | {"current_schema"}
     PROPERTIES_LOCATION = {
         **TrinoGenerator.PROPERTIES_LOCATION,
         exp.LocationProperty: exp.Properties.Location.POST_WITH,
@@ -122,8 +129,8 @@ class AthenaTrinoGenerator(TrinoGenerator):
     }
 
 
-class AthenaGenerator(generator.Generator):
-    SELECT_KINDS: tuple[str, ...] = ()
+class AthenaGenerator(AthenaTrinoGenerator):
+    SELECT_KINDS = ()
     SUPPORTS_DECODE_CASE = False
 
     AFTER_HAVING_MODIFIER_TRANSFORMS = generator.AFTER_HAVING_MODIFIER_TRANSFORMS

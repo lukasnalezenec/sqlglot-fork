@@ -131,6 +131,14 @@ class Describe(Expression):
     }
 
 
+class ConnectTo(Expression):
+    pass
+
+
+class Disconnect(Expression):
+    arg_types = {}
+
+
 class Attach(Expression):
     arg_types = {"this": True, "exists": False, "expressions": False}
 
@@ -176,6 +184,7 @@ class Set(Expression):
 
 class Heredoc(Expression):
     arg_types = {"this": True, "tag": False}
+    _hash_raw_args = True
 
 
 class SetItem(Expression):
@@ -250,6 +259,7 @@ class AlterColumn(Expression):
         "allow_null": False,
         "visible": False,
         "rename_to": False,
+        "exists": False,
     }
 
 
@@ -344,8 +354,8 @@ class MergeTreeTTL(Expression):
 
 class Drop(Expression):
     arg_types = {
-        "this": False,
         "kind": False,
+        "tables": False,
         "expressions": False,
         "exists": False,
         "temporary": False,
@@ -358,6 +368,7 @@ class Drop(Expression):
         "concurrently": False,
         "sync": False,
         "iceberg": False,
+        "force": False,
     }
 
     @property
@@ -380,6 +391,7 @@ class Undrop(Expression):
 
 class Command(Expression):
     arg_types = {"this": True, "expression": False}
+    _hash_raw_args = True
 
 
 class Transaction(Expression):
@@ -398,7 +410,7 @@ class Alter(Expression):
     arg_types = {
         "this": False,
         "kind": True,
-        "actions": True,
+        "actions": False,
         "exists": False,
         "only": False,
         "options": False,
@@ -432,7 +444,7 @@ class NextValueFor(Expression, Func):
 
 
 class Execute(Expression):
-    arg_types = {"this": True, "expressions": False}
+    arg_types = {"this": True, "expressions": False, "return_status": False}
 
     @property
     def name(self) -> str:
@@ -441,3 +453,7 @@ class Execute(Expression):
 
 class ExecuteSql(Execute):
     pass
+
+
+class ExecuteImmediate(Execute):
+    arg_types = {"this": True, "expressions": False}

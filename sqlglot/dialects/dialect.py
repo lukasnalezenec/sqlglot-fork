@@ -2,20 +2,24 @@ from __future__ import annotations
 
 import importlib
 import logging
+import re
+import string
 import typing as t
 import sys
 from collections.abc import Iterable, MutableSequence
+from decimal import Decimal
 from enum import Enum, auto
 from functools import reduce
 from builtins import type as Type
 
 from sqlglot import exp
 from sqlglot.dialects import DIALECT_MODULE_NAMES
-from sqlglot.errors import ParseError
+from sqlglot.errors import ParseError, TokenError
 from sqlglot.generator import Generator, unsupported_args
 from sqlglot.expressions import apply_index_offset
 from sqlglot.helper import (
     AutoName,
+    find_new_name,
     flatten,
     is_int,
     seq_get,
@@ -24,6 +28,7 @@ from sqlglot.helper import (
     ensure_list,
 )
 from sqlglot.jsonpath import ALL_JSON_PATH_PARTS, JSONPathTokenizer, parse as parse_json_path
+from sqlglot.optimizer.scope import find_all_in_scope
 from sqlglot.parser import Parser
 from sqlglot.parsers.base import BaseParser
 from sqlglot.time import TIMEZONES, format_time, subsecond_precision
@@ -40,7 +45,15 @@ DATE_ADD_OR_DIFF = t.Union[
     exp.TsOrDsAdd,
     exp.TsOrDsDiff,
 ]
-DATE_ADD_OR_SUB = t.Union[exp.DateAdd, exp.TsOrDsAdd, exp.DateSub]
+DATE_ADD_OR_SUB = t.Union[
+    exp.DateAdd,
+    exp.DateSub,
+    exp.DatetimeAdd,
+    exp.DatetimeSub,
+    exp.TimestampAdd,
+    exp.TimestampSub,
+    exp.TsOrDsAdd,
+]
 JSON_EXTRACT_TYPE = t.Union[
     exp.JSONExtract, exp.JSONExtractScalar, exp.JSONBExtract, exp.JSONBExtractScalar
 ]
@@ -56,6 +69,10 @@ DATETIME_DELTA = t.Union[
     exp.TsOrDsAdd,
 ]
 DATETIME_ADD = (exp.DateAdd, exp.TimeAdd, exp.DatetimeAdd, exp.TsOrDsAdd, exp.TimestampAdd)
+
+# JSON paths that need parentheses when used as the right operand of -> / ->>.
+# CONCAT may be generated as a chain of || operators, which would bind looser than the arrow
+WRAPPED_JSON_PATH_EXPRESSIONS = (exp.Binary, exp.Predicate, exp.Not, exp.Concat)
 
 if t.TYPE_CHECKING:
     from sqlglot._typing import B, E, F, GeneratorArgs, ParserArgs, BuilderArgs
@@ -76,6 +93,9 @@ UNESCAPED_SEQUENCES = {
 
 PLUGIN_GROUP_NAME = "sqlglot.dialects"
 
+ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+ASCII_UPPER = str.maketrans(string.ascii_lowercase, string.ascii_uppercase)
+
 
 class Dialects(str, Enum):
     """Dialects supported by SQLGLot."""
@@ -86,6 +106,7 @@ class Dialects(str, Enum):
     BIGQUERY = "bigquery"
     CLICKHOUSE = "clickhouse"
     DATABRICKS = "databricks"
+    DAX = "dax"
     DORIS = "doris"
     DREMIO = "dremio"
     DRILL = "drill"
@@ -132,6 +153,64 @@ class NormalizationStrategy(str, AutoName):
 
     CASE_INSENSITIVE_UPPERCASE = auto()
     """Always case-insensitive (uppercase), regardless of quotes."""
+
+    CASE_INSENSITIVE_EXCEPT_TABLES = auto()
+    """Case-insensitive (lowercase) regardless of quotes, except table and UDF names, which are
+    case-sensitive, e.g. BigQuery's."""
+
+
+class UsingColumnOrder(str, AutoName):
+    """Where star expansion places the columns of a `USING` or `NATURAL` join."""
+
+    USING_LIST = auto()
+    """First, in the order they're listed in USING (SQL standard, e.g. Postgres)."""
+
+    LEFT_TABLE = auto()
+    """First, in the order they appear in the left table (e.g. MySQL)."""
+
+    IN_PLACE = auto()
+    """Where the left table has them (e.g. DuckDB)."""
+
+
+class AliasPrecedence(str, AutoName):
+    """Lookup precedence for input columns and projection aliases."""
+
+    ALIAS = auto()
+    """Prefer aliases, e.g. SELECT a AS b FROM t ORDER BY b sorts by a."""
+
+    SOURCE = auto()
+    """Prefer inputs, e.g. SELECT a AS b FROM t ORDER BY b + 1 uses t.b."""
+
+    GROUPED_SOURCE = auto()
+    """Prefer grouped inputs or aggregate arguments to aliases, e.g. GROUP BY b HAVING b > 0."""
+
+    MERGED_SOURCE = auto()
+    """Merged keys win: t JOIN u USING (b) CROSS JOIN v ORDER BY b + 1 uses the USING key."""
+
+
+# "Strict" dialects (e.g. modern Hive, Spark 3+) map their zero-padded MM/dd/HH/hh/mm/ss to these in
+# TIME_MAPPING so they roundtrip, since a lax %m/%d renders non-padded there for parse expressions
+# (see HiveGenerator.format_time).
+STRICT_TIME_FORMATS = {
+    "%mstrict": "%m",
+    "%dstrict": "%d",
+    "%Hstrict": "%H",
+    "%Istrict": "%I",
+    "%Mstrict": "%M",
+    "%Sstrict": "%S",
+}
+
+
+def _with_strict_time_inverse(inverse_mapping: dict[str, str]) -> dict[str, str]:
+    for strict_format, lax_format in STRICT_TIME_FORMATS.items():
+        if strict_format in inverse_mapping:
+            # In strict dialects, a foreign lax %m formats the same padded way as %mstrict (MM)
+            inverse_mapping.setdefault(lax_format, inverse_mapping[strict_format])
+        else:
+            # Elsewhere, the strict format degrades to its lax counterpart so it never leaks
+            inverse_mapping.setdefault(strict_format, inverse_mapping.get(lax_format, lax_format))
+
+    return inverse_mapping
 
 
 class _Dialect(type):
@@ -237,11 +316,14 @@ class _Dialect(type):
         )
         # Merge class-defined INVERSE_TIME_MAPPING with auto-generated mappings
         # This allows dialects to define custom inverse mappings for roundtrip correctness
-        klass.INVERSE_TIME_MAPPING = {v: k for k, v in klass.TIME_MAPPING.items()} | (
-            klass.__dict__.get("INVERSE_TIME_MAPPING") or {}
+        klass.INVERSE_TIME_MAPPING = _with_strict_time_inverse(
+            {v: k for k, v in klass.TIME_MAPPING.items()}
+            | (klass.__dict__.get("INVERSE_TIME_MAPPING") or {})
         )
         klass.INVERSE_TIME_TRIE = new_trie(klass.INVERSE_TIME_MAPPING)
-        klass.INVERSE_FORMAT_MAPPING = {v: k for k, v in klass.FORMAT_MAPPING.items()}
+        klass.INVERSE_FORMAT_MAPPING = _with_strict_time_inverse(
+            {v: k for k, v in klass.FORMAT_MAPPING.items()}
+        )
         klass.INVERSE_FORMAT_TRIE = new_trie(klass.INVERSE_FORMAT_MAPPING)
 
         klass.INVERSE_CREATABLE_KIND_MAPPING = {
@@ -305,7 +387,38 @@ class _Dialect(type):
                 **klass.UNESCAPED_SEQUENCES,
             }
 
-        klass.ESCAPED_SEQUENCES = {v: k for k, v in klass.UNESCAPED_SEQUENCES.items()}
+        klass.ESCAPED_SEQUENCES = {
+            # The filter is necessary because of `\\a -> a` in Snowflake; we can't replace `a` with `\a`.
+            v: k
+            for k, v in klass.UNESCAPED_SEQUENCES.items()
+            # Sequences that only drop the backslash (e.g. "\\\n" -> "\n") aren't needed for generation
+            if v == "\\" or (not v.isprintable() and k[1:] != v)
+        }
+
+        identifier_escapes = klass.tokenizer_class.IDENTIFIER_ESCAPES
+        klass.IDENTIFIER_ESCAPED_SEQUENCES = {
+            v: k
+            for k, v in klass.UNESCAPED_SEQUENCES.items()
+            if k[0] in identifier_escapes and v in identifier_escapes
+        }
+
+        # Prefer hex, then octal, then Unicode for numeric control-character escapes.
+        numeric_escapes = klass.tokenizer_class.NUMERIC_ESCAPES
+        if "x" in numeric_escapes:
+            fmt = "\\x{:02x}"
+        elif "0" in numeric_escapes:
+            fmt = "\\{:03o}"
+        elif "u" in numeric_escapes:
+            fmt = "\\u{:04x}"
+        else:
+            fmt = ""
+
+        if fmt:
+            # ASCII controls are 0-31 and DEL (127). Preserve existing escape mappings and
+            # leave tab (9), newline (10), and carriage return (13) to their existing handling.
+            for code in (*range(32), 127):
+                if code not in (9, 10, 13):
+                    klass.ESCAPED_SEQUENCES.setdefault(chr(code), fmt.format(code))
 
         klass.SUPPORTS_COLUMN_JOIN_MARKS = "(+)" in klass.tokenizer_class.KEYWORDS
 
@@ -340,6 +453,10 @@ class Dialect(metaclass=_Dialect):
     NORMALIZATION_STRATEGY = NormalizationStrategy.LOWERCASE
     """Specifies the strategy according to which identifiers should be normalized."""
 
+    ASCII_ONLY_NORMALIZATION = False
+    """Whether identifiers are only normalized with respect to ASCII characters, e.g. `Ä` and
+    `ä` are different identifiers in DuckDB, but the same identifier in Spark."""
+
     IDENTIFIERS_CAN_START_WITH_DIGIT = False
     """Whether an unquoted identifier can start with a digit."""
 
@@ -367,11 +484,11 @@ class Dialect(metaclass=_Dialect):
         False: Disables function name normalization.
     """
 
-    PRESERVE_ORIGINAL_NAMES: bool = False
+    ORIGINAL_NAME_META_KEY: str | None = None
     """
-    Whether the name of the function should be preserved inside the node's metadata,
-    can be useful for roundtripping deprecated vs new functions that share an AST node
-    e.g JSON_VALUE vs JSON_EXTRACT_SCALAR in BigQuery
+    Dialect-specific metadata key for preserving original function names, or None to disable.
+    Only generators using the same key reuse these names, allowing round trips of aliases
+    that share an AST node, e.g. JSON_VALUE vs JSON_EXTRACT_SCALAR in BigQuery.
     """
 
     LOG_BASE_FIRST: bool | None = True
@@ -394,7 +511,7 @@ class Dialect(metaclass=_Dialect):
     """
 
     SAFE_DIVISION = False
-    """Whether division by zero throws an error (`False`) or returns NULL (`True`)."""
+    """Whether division or modulo by zero throws an error (`False`) or returns NULL (`True`)."""
 
     CONCAT_COALESCE = False
     """A `NULL` arg in `CONCAT` yields `NULL` by default, but in some dialects it yields an empty string."""
@@ -429,6 +546,9 @@ class Dialect(metaclass=_Dialect):
     BYTE_STRINGS_SUPPORT_ESCAPED_SEQUENCES: bool = False
     """Whether byte string literals support escape sequences. Set by the metaclass based on the tokenizer's BYTE_STRING_ESCAPES."""
 
+    IDENTIFIER_ESCAPED_SEQUENCES: dict[str, str] = {}
+    """Mapping of an identifier escape char (`\\`) to its escaped version (`\\\\`). Set by the metaclass based on the tokenizer's IDENTIFIER_ESCAPES."""
+
     INVERSE_VECTOR_TYPE_ALIASES: dict[str, str] = {}
     """Mapping of vector type aliases back to their canonical names. Overridden by dialects like SingleStore."""
 
@@ -437,6 +557,9 @@ class Dialect(metaclass=_Dialect):
     Columns that are auto-generated by the engine corresponding to this dialect.
     For example, such columns may be excluded from `SELECT *` queries.
     """
+
+    SUPPORTS_POSITIONAL_COLUMN_REFS = False
+    """Whether qualified `$N` references the Nth column of their source."""
 
     PREFER_CTE_ALIAS_COLUMN = False
     """
@@ -489,8 +612,26 @@ class Dialect(metaclass=_Dialect):
         to "WHERE id = 1 GROUP BY id HAVING id = 1"
     """
 
+    SUPPORTS_FORWARD_ALIAS_REFS = False
+    """Whether SELECT list expressions can reference aliases defined later in the same list."""
+
+    PREFER_PROJECTION_ALIASES_IN_DOT_PATHS = False
+    """Whether `obj.field` prefers a projection alias named `obj` over a source column of the same name."""
+
     EXPAND_ONLY_GROUP_ALIAS_REF = False
     """Whether alias reference expansion before qualification should only happen for the GROUP BY clause."""
+
+    COLUMN_ALIAS_PRECEDENCE: dict[Type[exp.Expr], AliasPrecedence] = {}
+    """Alias lookup policies for HAVING, QUALIFY, ORDER BY and DISTINCT ON.
+
+    Unspecified clauses prefer aliases. GROUPED_SOURCE prefers grouped input columns and
+    input columns inside aggregates, then aliases. MERGED_SOURCE prefers merged USING keys
+    over other input columns. Standalone ORDER BY / DISTINCT ON names prefer aliases
+    regardless of their clause's expression precedence.
+    """
+
+    GROUP_BY_ALL_HAVING_MIN_VERSION: t.ClassVar[tuple[int, ...] | None] = None
+    """First version where implicit GROUP BY ALL columns take precedence over HAVING aliases."""
 
     ANNOTATE_ALL_SCOPES = False
     """Whether to annotate all scopes during optimization. Used by BigQuery for UNNEST support."""
@@ -530,6 +671,9 @@ class Dialect(metaclass=_Dialect):
     Whether LIMIT ALL is supported (equivalent to no limit) as in Postgres.
     """
 
+    SUPPORTS_UPDATE_OR = False
+    """Whether UPDATE accepts an OR conflict resolution algorithm before the table name."""
+
     PROJECTION_ALIASES_SHADOW_SOURCE_NAMES = False
     """
     Whether projection alias names can shadow table/source names in GROUP BY and HAVING clauses.
@@ -547,6 +691,11 @@ class Dialect(metaclass=_Dialect):
     with "custom_fields" in GROUP BY/HAVING.
     """
 
+    TABLE_ALIASES_SHADOW_COLUMN_NAMES = False
+    """
+    Whether a whole-row reference to a table alias takes precedence over a same-named column.
+    """
+
     TABLES_REFERENCEABLE_AS_COLUMNS = False
     """
     Whether table names can be referenced as columns (treated as structs).
@@ -556,6 +705,15 @@ class Dialect(metaclass=_Dialect):
 
     For example, in BigQuery:
         SELECT t FROM my_table AS t  -- Returns entire row as a struct
+    """
+
+    OUTER_COLUMNS_SHADOW_TABLE_ALIASES = False
+    """
+    Whether a column of an outer query takes precedence over a same-named table alias of the
+    current query, when a table is referenced as a column.
+
+    For example, in Postgres the subquery's `x` is the outer column `t.x`, not the row of `x`:
+        SELECT (SELECT x FROM (SELECT 1 AS y) AS x) FROM (SELECT 2 AS x) AS t
     """
 
     SUPPORTS_STRUCT_STAR_EXPANSION = False
@@ -570,6 +728,13 @@ class Dialect(metaclass=_Dialect):
     This expands to all fields within the struct.
     """
 
+    STAR_ILIKE_BACKSLASH_ESCAPE = False
+    """
+    Whether a backslash in a `SELECT * ILIKE '<pattern>'` filter escapes the following character,
+    so that e.g. `\\_` matches a literal underscore (Snowflake). When False, backslashes in the
+    pattern are matched literally (DuckDB).
+    """
+
     EXCLUDES_PSEUDOCOLUMNS_FROM_STAR = False
     """
     Whether pseudocolumns should be excluded from star expansion (SELECT *).
@@ -578,6 +743,19 @@ class Dialect(metaclass=_Dialect):
     or BigQuery's _PARTITIONTIME, _PARTITIONDATE) that are implicitly available but not part
     of the table schema. When this is True, SELECT * will not include these pseudocolumns;
     they must be explicitly selected.
+    """
+
+    USING_COLUMN_ORDER = UsingColumnOrder.USING_LIST
+    """
+    Where star expansion places the columns of a `USING` or `NATURAL` join.
+
+    Given `a(a_id, k1, k2)` and `b(k2, b_id, k1)`, `SELECT * FROM a JOIN b USING (k2, k1)` returns:
+    - `USING_LIST`: `k2, k1, a_id, b_id`
+    - `LEFT_TABLE`: `k1, k2, a_id, b_id`
+    - `IN_PLACE`: `a_id, k1, k2, b_id`
+
+    When join columns come first, this applies at every join: each USING join moves its columns
+    ahead of all the columns to its left.
     """
 
     QUERY_RESULTS_ARE_STRUCTS = False
@@ -627,6 +805,9 @@ class Dialect(metaclass=_Dialect):
     table NULLs differently in this context.
     """
 
+    FOLD_MIXED_TEMPORAL_COMPARISONS = True
+    """Whether to compare literals of different temporal types as datetimes during simplification."""
+
     HAS_DISTINCT_ARRAY_CONSTRUCTORS = False
     """
     Whether the ARRAY constructor is context-sensitive, i.e in Redshift ARRAY[1, 2, 3] != ARRAY(1, 2, 3)
@@ -655,6 +836,9 @@ class Dialect(metaclass=_Dialect):
     ARRAY_FUNCS_PROPAGATES_NULLS = False
     """Whether Array update functions return NULL when the input array is NULL."""
 
+    ARRAY_REMOVE_PROPAGATES_NULLS = False
+    """Whether ARRAY_REMOVE returns NULL when the removal value is NULL."""
+
     PROMOTE_TO_INFERRED_DATETIME_TYPE = False
     """
     This flag is used in the optimizer's canonicalize rule and determines whether x will be promoted
@@ -677,6 +861,12 @@ class Dialect(metaclass=_Dialect):
     REGEXP_EXTRACT_POSITION_OVERFLOW_RETURNS_NULL = True
     """Whether REGEXP_EXTRACT returns NULL when the position arg exceeds the string length."""
 
+    REGEXP_EXTRACT_NO_MATCH_RETURNS_NULL = True
+    """Whether REGEXP_EXTRACT returns NULL rather than an empty string when the pattern does not match."""
+
+    REGEXP_EXTRACT_MISSING_GROUP_RETURNS_EMPTY = False
+    """Whether REGEXP_EXTRACT returns an empty string for a non-participating capture group."""
+
     SET_OP_DISTINCT_BY_DEFAULT: dict[Type[exp.Expr], bool | None] = {
         exp.Except: True,
         exp.Intersect: True,
@@ -685,6 +875,12 @@ class Dialect(metaclass=_Dialect):
     """
     Whether a set operation uses DISTINCT by default. This is `None` when either `DISTINCT` or `ALL`
     must be explicitly specified.
+    """
+
+    INTERSECT_BINDS_TIGHTER_THAN_UNION_AND_EXCEPT = True
+    """
+    Whether INTERSECT binds more tightly than UNION and EXCEPT when a set operation chain isn't
+    parenthesized. If False, all set operations have equal precedence and associate left to right.
     """
 
     CREATABLE_KIND_MAPPING: dict[str, str] = {}
@@ -703,6 +899,9 @@ class Dialect(metaclass=_Dialect):
     # Whether ADD is present for each column added by ALTER TABLE
     ALTER_TABLE_ADD_REQUIRED_FOR_EACH_COLUMN = True
 
+    # Whether DROP is present for each column dropped by ALTER TABLE
+    ALTER_TABLE_DROP_REQUIRED_FOR_EACH_COLUMN = True
+
     # Whether the value/LHS of the TRY_CAST(<value> AS <type>) should strictly be a
     # STRING type (Snowflake's case) or can be of any type
     TRY_CAST_REQUIRES_STRING: bool | None = None
@@ -710,6 +909,9 @@ class Dialect(metaclass=_Dialect):
     # Whether the double negation can be applied
     # Not safe with MySQL and SQLite due to type coercion (may not return boolean)
     SAFE_TO_ELIMINATE_DOUBLE_NEGATION = True
+
+    # Whether `x IS NOT NULL` can be normalized to `NOT x IS NULL`
+    NORMALIZE_NOT_NULL = True
 
     # Whether the INITCAP function supports custom delimiter characters as the second argument
     # Default delimiter characters for INITCAP function: whitespace and non-alphanumeric characters
@@ -757,6 +959,9 @@ class Dialect(metaclass=_Dialect):
     """
     Whether to prioritize non-literal types over literals during type annotation.
     """
+
+    # (inclusive max, type) pairs for integer literals, tried in order; a None max is unbounded
+    INT_LITERAL_TYPES: tuple[tuple[int | None, exp.DType], ...] = ((None, exp.DType.INT),)
 
     ALIAS_POST_VERSION = True
     """Whether the table alias comes after version (timestamp or iceberg snapshot)."""
@@ -894,6 +1099,9 @@ class Dialect(metaclass=_Dialect):
         "CENTURIES": "CENTURY",
     }
 
+    # Aliases used only when generating EXTRACT.
+    EXTRACT_DATE_PART_MAPPING: t.ClassVar[dict[str, str]] = {}
+
     # Specifies what types a given type can be coerced into
     COERCES_TO: dict[exp.DType, set[exp.DType]] = {}
 
@@ -1003,6 +1211,18 @@ class Dialect(metaclass=_Dialect):
         # Does not currently take dialect state into account
         return hash(type(self))
 
+    def column_alias_precedence(
+        self, clause: exp.Expr, expression: exp.Expr | None = None
+    ) -> AliasPrecedence:
+        """Resolve clause precedence, accounting for standalone output references."""
+        if (
+            isinstance(clause, (exp.Order, exp.Distinct))
+            and expression is not None
+            and isinstance(expression.unnest(), exp.Column)
+        ):
+            return AliasPrecedence.ALIAS
+        return self.COLUMN_ALIAS_PRECEDENCE.get(type(clause), AliasPrecedence.ALIAS)
+
     def normalize_identifier(self, expression: E) -> E:
         """
         Transforms an identifier in a way that resembles how it'd be resolved by this dialect.
@@ -1022,34 +1242,63 @@ class Dialect(metaclass=_Dialect):
         SQLGlot aims to understand and handle all of these different behaviors gracefully, so
         that it can analyze queries in the optimizer and successfully capture their semantics.
         """
-        if (
-            isinstance(expression, exp.Identifier)
-            and self.normalization_strategy is not NormalizationStrategy.CASE_SENSITIVE
-            and (
-                not expression.quoted
-                or self.normalization_strategy
-                in (
-                    NormalizationStrategy.CASE_INSENSITIVE,
-                    NormalizationStrategy.CASE_INSENSITIVE_UPPERCASE,
+        if not isinstance(expression, exp.Identifier):
+            return expression
+
+        strategy = self.normalization_strategy
+        if strategy is NormalizationStrategy.CASE_SENSITIVE:
+            return expression
+
+        if strategy is NormalizationStrategy.CASE_INSENSITIVE_EXCEPT_TABLES:
+            parent = expression.parent
+            while isinstance(parent, exp.Dot):
+                parent = parent.parent
+
+            # Table and UDF names are case-sensitive. Tables are detected by whether they're
+            # qualified, which is generally correct for BigQuery, whose tables must be qualified
+            # with at least a dataset, unless @@dataset_id is set.
+            if (
+                isinstance(parent, exp.UserDefinedFunction)
+                or (
+                    isinstance(parent, exp.Table)
+                    and parent.db
+                    and (parent.meta_get("quoted_table") or not parent.meta_get("maybe_column"))
                 )
-            )
+                or expression.meta_get("is_table")
+            ):
+                return expression
+        elif expression.quoted and strategy not in (
+            NormalizationStrategy.CASE_INSENSITIVE,
+            NormalizationStrategy.CASE_INSENSITIVE_UPPERCASE,
+        ):
+            return expression
+
+        if strategy in (
+            NormalizationStrategy.UPPERCASE,
+            NormalizationStrategy.CASE_INSENSITIVE_UPPERCASE,
         ):
             normalized = (
-                expression.this.upper()
-                if self.normalization_strategy
-                in (
-                    NormalizationStrategy.UPPERCASE,
-                    NormalizationStrategy.CASE_INSENSITIVE_UPPERCASE,
-                )
+                expression.this.translate(ASCII_UPPER)
+                if self.ASCII_ONLY_NORMALIZATION
+                else expression.this.upper()
+            )
+        else:
+            normalized = (
+                expression.this.translate(ASCII_LOWER)
+                if self.ASCII_ONLY_NORMALIZATION
                 else expression.this.lower()
             )
-            expression.set("this", normalized)
+
+        expression.set("this", normalized)
 
         return expression
 
     def case_sensitive(self, text: str) -> bool:
         """Checks if text contains any case sensitive characters, based on the dialect's rules."""
-        if self.normalization_strategy is NormalizationStrategy.CASE_INSENSITIVE:
+        if self.normalization_strategy in (
+            NormalizationStrategy.CASE_INSENSITIVE,
+            NormalizationStrategy.CASE_INSENSITIVE_EXCEPT_TABLES,
+        ):
             return False
 
         unsafe = (
@@ -1112,7 +1361,7 @@ class Dialect(metaclass=_Dialect):
                 path_text = f"[{path_text}]"
             try:
                 return parse_json_path(path_text, self)
-            except ParseError as e:
+            except (ParseError, TokenError) as e:
                 if self.STRICT_JSON_PATH_SYNTAX and not path_text.lstrip().startswith(
                     ("lax", "strict")
                 ):
@@ -1162,12 +1411,30 @@ class Dialect(metaclass=_Dialect):
             for i, _ in enumerate(expression.expressions[0].expressions)
         ]
 
+    def int_literal_type(self, expression: exp.Literal) -> exp.DataType | exp.DType:
+        return self.integer_type_for_value(int(expression.to_py()))
+
+    def integer_type_for_value(self, value: int | Decimal) -> exp.DType:
+        """Return the type of an integer literal with the given value."""
+        for bound, int_type in self.INT_LITERAL_TYPES:
+            if bound is None or value <= bound:
+                return int_type
+        return exp.DType.INT
+
+    def decimal_literal_type(self, text: str) -> exp.DataType | exp.DType:
+        return exp.DType.DOUBLE
+
 
 DialectType = t.Union[str, Dialect, Type[Dialect], None]
 
 
 def rename_func(name: str) -> t.Callable[[Generator, exp.Expr], str]:
     return lambda self, expression: self.func(name, *flatten(expression.args.values()))
+
+
+def mod_func_sql(self: Generator, expression: exp.Mod) -> str:
+    self.nullif_zero_divisor(expression)
+    return self.func("MOD", expression.this, expression.expression)
 
 
 def bracket_to_element_at_sql(self: Generator, expression: exp.Bracket) -> str:
@@ -1181,6 +1448,31 @@ def bracket_to_element_at_sql(self: Generator, expression: exp.Bracket) -> str:
         0,
     )
     return self.func("ELEMENT_AT", expression.this, index)
+
+
+def array_slice_to_slice_sql(self: Generator, expression: exp.ArraySlice) -> str:
+    start = expression.args["start"]
+    end = expression.args.get("end")
+
+    # Preserve unmarked slices and bounds that require runtime normalization or narrowing.
+    if (
+        expression.args.get("is_length") is False
+        and expression.args.get("step") is None
+        and start.is_int
+        and 0 <= start.to_py() <= 2**31 - 1
+        and end is not None
+        and end.is_int
+        and 0 <= end.to_py() <= 2**31 - 1
+    ):
+        start_value = max(start.to_py(), 1)
+        return self.func(
+            "SLICE",
+            expression.this,
+            exp.Literal.number(start_value),
+            exp.Literal.number(max(end.to_py() - start_value + 1, 0)),
+        )
+
+    return rename_func("SLICE")(self, expression)
 
 
 @unsupported_args("accuracy")
@@ -1202,12 +1494,20 @@ def if_sql(
     return _if_sql
 
 
-def arrow_json_extract_sql(self: Generator, expression: JSON_EXTRACT_TYPE) -> str:
+def arrow_json_extract_sql(
+    self: Generator,
+    expression: JSON_EXTRACT_TYPE,
+    op: str | None = None,
+) -> str:
     this = expression.this
     if self.JSON_TYPE_REQUIRED_FOR_EXTRACTION and isinstance(this, exp.Literal) and this.is_string:
         this.replace(exp.cast(this, exp.DType.JSON))
 
-    return self.binary(expression, "->" if isinstance(expression, exp.JSONExtract) else "->>")
+    if isinstance(expression.expression, WRAPPED_JSON_PATH_EXPRESSIONS):
+        expression.set("expression", exp.paren(expression.expression, copy=False))
+
+    op = op or ("->" if isinstance(expression, exp.JSONExtract) else "->>")
+    return self.binary(expression, op)
 
 
 def inline_array_sql(self: Generator, expression: exp.Expr) -> str:
@@ -1216,7 +1516,13 @@ def inline_array_sql(self: Generator, expression: exp.Expr) -> str:
 
 def inline_array_unless_query(self: Generator, expression: exp.Expr) -> str:
     elem = seq_get(expression.expressions, 0)
-    if isinstance(elem, exp.Expr) and elem.find(exp.Query):
+    if (
+        len(expression.expressions) == 1
+        and isinstance(elem, exp.Query)
+        # value_constructor=True keeps scalar subqueries as array elements. In [(SELECT …)], the
+        # subquery supplies one scalar value; in ARRAY(SELECT …) (BigQuery), the query supplies rows.
+        and not expression.args.get("value_constructor")
+    ):
         return self.func("ARRAY", elem)
     return inline_array_sql(self, expression)
 
@@ -1254,6 +1560,7 @@ def no_pivot_sql(self: Generator, expression: exp.Pivot) -> str:
 
 
 def no_trycast_sql(self: Generator, expression: exp.TryCast) -> str:
+    self.unsupported("TRY_CAST is unsupported. CAST may not return NULL on conversion failure.")
     return self.cast_sql(expression)
 
 
@@ -1267,6 +1574,71 @@ def no_comment_column_constraint_sql(
 def no_map_from_entries_sql(self: Generator, expression: exp.MapFromEntries) -> str:
     self.unsupported("MAP_FROM_ENTRIES unsupported")
     return ""
+
+
+def no_filter_sql(self: Generator, expression: exp.Filter) -> str:
+    # Rewrite `AGG(x) FILTER (WHERE cond)` into an equivalent conditional aggregation, i.e. wrap
+    # the input values in an IF, which works because aggregate functions skip NULLs
+    agg = expression.this
+    # IGNORE NULLS can wrap the aggregate, but the condition still belongs to its arguments
+    if isinstance(agg, exp.IgnoreNulls):
+        agg = agg.this
+
+    agg_arg = seq_get(agg.expressions, 0) if isinstance(agg, exp.Anonymous) else agg.this
+    cond = expression.expression.this
+
+    if isinstance(agg, exp.WithinGroup):
+        # Ordered-set aggregates take their input from the ORDER BY key, so the
+        # condition has to wrap that instead of the aggregate's own argument
+        if isinstance(agg_arg, (exp.Mode, *exp.PERCENTILES)):
+            for ordered in agg.expression.expressions:
+                key = ordered.this
+                key.replace(exp.If(this=cond.copy(), true=key.copy(), false=exp.null()))
+
+            return self.sql(expression.this)
+
+        # Besides the ordered-set aggregates, these are the only functions that take WITHIN GROUP
+        # and the input values as arguments, so anything else can't be rewritten correctly
+        if isinstance(agg_arg, (exp.ArrayAgg, exp.GroupConcat)):
+            agg_arg = agg_arg.this
+        else:
+            self.unsupported("Unable to rewrite FILTER into the aggregate's arguments")
+            return self.sql(expression.this)
+
+    # Folding the condition into COUNT_IF's predicate avoids an IF that returns a predicate, which
+    # dialects without a boolean type (e.g. T-SQL) reject
+    if isinstance(agg, exp.CountIf) and not isinstance(agg_arg, exp.Distinct):
+        return self.sql(exp.CountIf(this=exp.and_(cond, agg_arg)))
+
+    # `COUNT(*/t.*) FILTER (WHERE cond)` counts qualifying rows, but a star can't be an IF
+    # argument: `IF(cond, *, NULL)` expands to multiple columns once the table has 2+ of
+    # them. Each dialect generates CountIf in its own way instead, e.g. COUNT_IF or COUNTIF.
+    if isinstance(agg, exp.Count) and (agg_arg is None or agg_arg.is_star):
+        return self.sql(exp.CountIf(this=cond))
+
+    # `DISTINCT` and `ORDER BY` are part of the aggregate's own argument list, so the
+    # condition has to wrap the values underneath them rather than the whole clause --
+    # `IF(cond, DISTINCT x, NULL)` is not a call any dialect accepts.
+    if isinstance(agg_arg, exp.Order):
+        agg_arg = agg_arg.this
+
+    if isinstance(agg_arg, exp.Distinct):
+        targets = agg_arg.expressions
+    else:
+        targets = [agg_arg]
+
+    for target in targets:
+        target.replace(exp.If(this=cond.copy(), true=target.copy(), false=exp.null()))
+
+    # In dialects where ARRAY_AGG keeps NULLs (e.g. BigQuery, which even fails on them), the
+    # rows that don't satisfy the condition have to be dropped explicitly
+    if isinstance(agg, exp.ArrayAgg) and self.dialect.ARRAY_AGG_INCLUDES_NULLS:
+        # IGNORE NULLS already drops them, so no extra FILTER (WHERE x IS NOT NULL) is needed
+        agg.set("nulls_excluded", None)
+        if agg is expression.this:
+            return self.sql(exp.IgnoreNulls(this=agg))
+
+    return self.sql(expression.this)
 
 
 def property_sql(self: Generator, expression: exp.Property) -> str:
@@ -1383,7 +1755,11 @@ def generate_series_sql(
         if expression.args.get("is_end_exclusive"):
             if exclusive_func_name:
                 return self.func(exclusive_func_name, start, end, step)
-            adjusted_end = exp.Sub(this=end, expression=exp.Literal.number(1))
+            # The last value is one before the end in the direction of the step
+            if step and step.is_int and t.cast(int, step.to_py()) < 0:
+                adjusted_end: exp.Expr = exp.Add(this=end, expression=exp.Literal.number(1))
+            else:
+                adjusted_end = exp.Sub(this=end, expression=exp.Literal.number(1))
             return self.func(func_name, start, adjusted_end, step)
 
         return self.func(func_name, start, end, step)
@@ -1544,6 +1920,21 @@ def months_between_sql(self: Generator, expression: exp.MonthsBetween) -> str:
     return self.sql(result)
 
 
+def build_array_lambda_func(
+    exp_class: Type[E], name: str, *, supports_mask: bool = False
+) -> t.Callable[[list[exp.Expr]], E | exp.Anonymous]:
+    def _builder(args: list[exp.Expr]) -> E | exp.Anonymous:
+        predicate = seq_get(args, 0)
+        is_mask = supports_mask and not isinstance(predicate, exp.Lambda)
+        if is_mask or len(args) > 2:
+            # The shared expression represents a lambda over a single array.
+            return exp.Anonymous(this=name, expressions=args)
+
+        return exp_class(this=seq_get(args, 1), expression=predicate)
+
+    return _builder
+
+
 def build_formatted_time(
     exp_class: Type[E], dialect_override: str | None = None, default: bool | str | None = None
 ) -> t.Callable[[BuilderArgs, Dialect], E]:
@@ -1559,11 +1950,7 @@ def build_formatted_time(
     """
 
     def _builder(args: BuilderArgs, dialect: Dialect) -> E:
-        target_dialect = (
-            t.cast(Dialect, Dialect[dialect_override])
-            if isinstance(dialect_override, str)
-            else dialect
-        )
+        target_dialect = Dialect[dialect_override] if isinstance(dialect_override, str) else dialect
 
         fmt = seq_get(args, 1)
         if not fmt:
@@ -1613,10 +2000,10 @@ def build_date_delta(
 def build_date_delta_with_interval(
     expression_class: Type[E],
     default_unit: str | None = None,
-) -> t.Callable[[BuilderArgs], E | None]:
-    def _builder(args: BuilderArgs) -> E | None:
+) -> t.Callable[[BuilderArgs], E]:
+    def _builder(args: BuilderArgs) -> E:
         if len(args) < 2:
-            return None
+            return expression_class(this=seq_get(args, 0))
 
         interval = args[1]
 
@@ -1656,7 +2043,7 @@ def timestamptrunc_sql(
     func: str = "DATE_TRUNC", zone: bool = False
 ) -> t.Callable[[Generator, exp.TimestampTrunc], str]:
     def _timestamptrunc_sql(self: Generator, expression: exp.TimestampTrunc) -> str:
-        args = [unit_to_str(expression), expression.this]
+        args = [weekstart_unit_to_str(self, expression), expression.this]
         if zone:
             args.append(expression.args.get("zone"))
         return self.func(func, *args)
@@ -1739,6 +2126,10 @@ def timestrtotime_sql(
     return self.sql(exp.cast(expression.this, datatype, dialect=self.dialect))
 
 
+def build_dayofweek_zero_based(args: BuilderArgs) -> exp.DayOfWeek:
+    return exp.DayOfWeek(this=seq_get(args, 0), zero_based=True)
+
+
 def datestrtodate_sql(self: Generator, expression: exp.DateStrToDate) -> str:
     return self.sql(exp.cast(expression.this, exp.DType.DATE))
 
@@ -1754,11 +2145,13 @@ def encode_decode_sql(
     return self.func(name, expression.this, expression.args.get("replace") if replace else None)
 
 
+@unsupported_args("count")
 def min_or_least(self: Generator, expression: exp.Min) -> str:
     name = "LEAST" if expression.expressions else "MIN"
     return rename_func(name)(self, expression)
 
 
+@unsupported_args("count")
 def max_or_greatest(self: Generator, expression: exp.Max) -> str:
     name = "GREATEST" if expression.expressions else "MAX"
     return rename_func(name)(self, expression)
@@ -1792,12 +2185,10 @@ def trim_sql(self: Generator, expression: exp.Trim, default_trim_type: str = "")
     return f"TRIM({trim_type}{remove_chars}{from_part}{target}{collation})"
 
 
-def str_to_time_sql(self: Generator, expression: exp.Expr) -> str:
-    return self.func("STRPTIME", expression.this, self.format_time(expression))
-
-
 def concat_to_dpipe_sql(self: Generator, expression: exp.Concat) -> str:
-    return self.sql(reduce(lambda x, y: exp.DPipe(this=x, expression=y), expression.expressions))
+    return self.sql(
+        reduce(lambda x, y: exp.DPipe(this=x, expression=y), self.convert_concat_args(expression))
+    )
 
 
 def concat_ws_to_dpipe_sql(self: Generator, expression: exp.ConcatWs) -> str:
@@ -1826,7 +2217,10 @@ def regexp_extract_sql(
 @unsupported_args("position", "occurrence", "modifiers")
 def regexp_replace_sql(self: Generator, expression: exp.RegexpReplace) -> str:
     return self.func(
-        "REGEXP_REPLACE", expression.this, expression.expression, expression.args["replacement"]
+        "REGEXP_REPLACE",
+        expression.this,
+        expression.expression,
+        expression.args.get("replacement") or exp.Literal.string(""),
     )
 
 
@@ -1860,7 +2254,7 @@ def binary_from_function(expr_type: Type[B]) -> t.Callable[[BuilderArgs], B]:
 
 # Used to represent DATE_TRUNC in Doris, Postgres and Starrocks dialects
 def build_timestamp_trunc(args: BuilderArgs) -> exp.TimestampTrunc:
-    return exp.TimestampTrunc(this=seq_get(args, 1), unit=seq_get(args, 0))
+    return exp.TimestampTrunc(this=seq_get(args, 1), unit=seq_get(args, 0), zone=seq_get(args, 2))
 
 
 def build_trunc(
@@ -1904,6 +2298,100 @@ def build_trunc(
     return exp.Anonymous(this="TRUNC", expressions=args)
 
 
+# https://docs.teradata.com/r/Lake-Working-with-SQL/SQL-Functions/SQL-Date-and-Time-Functions-and-Expressions/DateTime-and-Interval-Functions-and-Expressions/TRUNC-Date/TRUNC-Date-Syntax/ROUND-Date-and-TRUNC-Date-Argument-Types-and-Rules/TRUNC-and-ROUND-Date-Formats
+TRUNC_FORMAT_TO_UNIT = {
+    "CC": "CENTURY",
+    "SCC": "CENTURY",
+    "SYYYY": "YEAR",
+    "SYYY": "YEAR",
+    "YYYY": "YEAR",
+    "YEAR": "YEAR",
+    "SYEAR": "YEAR",
+    "YYY": "YEAR",
+    "YY": "YEAR",
+    "Y": "YEAR",
+    "IYYY": "ISOYEAR",
+    "IYY": "ISOYEAR",
+    "IY": "ISOYEAR",
+    "I": "ISOYEAR",
+    "Q": "QUARTER",
+    "MONTH": "MONTH",
+    "MON": "MONTH",
+    "MM": "MONTH",
+    "RM": "MONTH",
+    "DAY": "WEEK",
+    "DY": "WEEK",
+    "D": "WEEK",
+    "IW": "ISOWEEK",
+    # These weeks are anchored to the first day of the month/year, not a fixed weekday.
+    "W": "WEEK_OF_MONTH",
+    "WW": "WEEK_OF_YEAR",
+    "DDD": "DAY",
+    "DD": "DAY",
+    "J": "DAY",
+    "HH": "HOUR",
+    "HH12": "HOUR",
+    "HH24": "HOUR",
+    "MI": "MINUTE",
+    "SS": "SECOND",
+}
+
+
+def build_formatted_trunc(
+    args: BuilderArgs, dialect: Dialect
+) -> exp.DateTrunc | exp.Trunc | exp.Anonymous:
+    trunc = build_trunc(args, dialect, date_trunc_unabbreviate=False, default_date_trunc_unit="DD")
+    if isinstance(trunc, exp.DateTrunc) and trunc.unit.is_string:
+        unit = TRUNC_FORMAT_TO_UNIT.get(trunc.unit.name.upper())
+        if unit == "ISOWEEK" or (unit == "WEEK" and dialect.WEEK_OFFSET):
+            start = 1 if unit == "ISOWEEK" else week_offset_to_dow(dialect.WEEK_OFFSET)
+            day = next(day for day, dow in WEEK_START_DAY_TO_DOW.items() if dow == start)
+            trunc.set("unit", exp.WeekStart(this=exp.var(day)))
+        elif unit:
+            trunc.set("unit", exp.Literal.string(unit))
+    return trunc
+
+
+UNIT_TO_TRUNC_FORMAT = {
+    "CENTURY": "CC",
+    "YEAR": "YEAR",
+    "YY": "YEAR",
+    "YYYY": "YEAR",
+    "ISOYEAR": "IYYY",
+    "QUARTER": "Q",
+    "MONTH": "MONTH",
+    "MM": "MONTH",
+    "MON": "MONTH",
+    "WEEK": "IW",
+    "WEEK_OF_MONTH": "W",
+    "WEEK_OF_YEAR": "WW",
+    "ISOWEEK": "IW",
+    "DAY": "DD",
+    "HOUR": "HH",
+    "MINUTE": "MI",
+}
+
+
+@unsupported_args("zone", "century_from_zero")
+def date_trunc_to_trunc_sql(self: Generator, expression: exp.DateTrunc) -> str:
+    unit = expression.unit
+    if isinstance(unit, exp.WeekStart):
+        if unit.name.upper() == "MONDAY":
+            unit = exp.Literal.string("IW")
+        else:
+            self.weekstart_name(unit)
+            unit = exp.Literal.string("DAY")
+    elif isinstance(unit, (exp.Literal, exp.Var)):
+        unit_name = unit.name.upper()
+        mapped = UNIT_TO_TRUNC_FORMAT.get(unit_name)
+        if mapped:
+            unit = exp.Literal.string(mapped)
+        else:
+            self.unsupported(f"Unexpected interval unit: {unit_name}")
+
+    return self.func("TRUNC", expression.this, unit)
+
+
 def any_value_to_max_sql(self: Generator, expression: exp.AnyValue) -> str:
     return self.func("MAX", expression.this)
 
@@ -1921,7 +2409,10 @@ def is_parse_json(expression: exp.Expr) -> bool:
 
 
 def isnull_to_is_null(args: BuilderArgs) -> exp.Expr:
-    return exp.Paren(this=exp.Is(this=seq_get(args, 0), expression=exp.null()))
+    this = seq_get(args, 0)
+    if isinstance(this, (exp.Predicate, exp.Connector, exp.Not)):
+        this = exp.Paren(this=this)
+    return exp.Paren(this=exp.Is(this=this, expression=exp.null()))
 
 
 def generatedasidentitycolumnconstraint_sql(
@@ -1953,6 +2444,23 @@ def ts_or_ds_add_cast(expression: exp.TsOrDsAdd) -> exp.TsOrDsAdd:
     return expression
 
 
+def remove_ts_or_ds_to_date(
+    to_sql: t.Callable[[Generator, F], str] | None = None,
+    args: tuple[str, ...] = ("this",),
+) -> t.Callable[[Generator, F], str]:
+    def func(self: Generator, expression: F) -> str:
+        for arg_key in args:
+            arg = expression.args.get(arg_key)
+            if isinstance(arg, (exp.TsOrDsToDate, exp.TsOrDsToTimestamp)) and not arg.args.get(
+                "format"
+            ):
+                expression.set(arg_key, arg.this)
+
+        return to_sql(self, expression) if to_sql else self.function_fallback_sql(expression)
+
+    return func
+
+
 def date_delta_sql(name: str, cast: bool = False) -> t.Callable[[Generator, DATE_ADD_OR_DIFF], str]:
     def _delta_sql(self: Generator, expression: DATE_ADD_OR_DIFF) -> str:
         if cast and isinstance(expression, exp.TsOrDsAdd):
@@ -1968,13 +2476,23 @@ def date_delta_sql(name: str, cast: bool = False) -> t.Callable[[Generator, DATE
     return _delta_sql
 
 
+def date_delta_to_binary_sql(self: Generator, expression: exp.Expr, binary: exp.Binary) -> str:
+    parent = expression.parent
+    if isinstance(parent, (exp.Binary, exp.Unary, exp.AtTimeZone)) and not (
+        isinstance(parent, exp.Paren)
+        or isinstance(parent, (exp.Add, exp.Sub))
+        and parent.this is expression
+    ):
+        return self.sql(exp.paren(binary, copy=False))
+    return self.sql(binary)
+
+
 def date_delta_to_binary_interval_op(
     cast: bool = True,
 ) -> t.Callable[[Generator, DATETIME_DELTA], str]:
     def date_delta_to_binary_interval_op_sql(self: Generator, expression: DATETIME_DELTA) -> str:
         this = expression.this
         unit = unit_to_var(expression)
-        op = "+" if isinstance(expression, DATETIME_ADD) else "-"
 
         to_type: exp.DATA_TYPE | None = None
         if cast:
@@ -1984,7 +2502,15 @@ def date_delta_to_binary_interval_op(
                 # Cast string literals (i.e function parameters) to the appropriate type for +/- interval to work
                 to_type = (
                     exp.DType.DATETIME
-                    if isinstance(expression, (exp.DatetimeAdd, exp.DatetimeSub))
+                    if isinstance(
+                        expression,
+                        (
+                            exp.DatetimeAdd,
+                            exp.DatetimeSub,
+                            exp.TimestampAdd,
+                            exp.TimestampSub,
+                        ),
+                    )
                     else exp.DType.DATE
                 )
 
@@ -1993,7 +2519,11 @@ def date_delta_to_binary_interval_op(
         expr = expression.expression
         interval = expr if isinstance(expr, exp.Interval) else exp.Interval(this=expr, unit=unit)
 
-        return f"{self.sql(this)} {op} {self.sql(interval)}"
+        return date_delta_to_binary_sql(
+            self,
+            expression,
+            this + interval if isinstance(expression, DATETIME_ADD) else this - interval,
+        )
 
     return date_delta_to_binary_interval_op_sql
 
@@ -2003,40 +2533,115 @@ def unit_to_str(expression: exp.Expr, default: str = "DAY") -> exp.Expr | None:
     if not unit:
         return exp.Literal.string(default) if default else None
 
+    if isinstance(unit, exp.WeekStart):
+        # WEEK(<day>) is BigQuery-only syntax, so it degrades to the plain WEEK unit. Unlike
+        # Generator.weekstart_name, this can't warn about a changed week start (no generator
+        # access here) - callers that need the warning should use weekstart_unit_to_str
+        return exp.Literal.string("WEEK")
+
     if isinstance(unit, exp.Placeholder) or type(unit) not in (exp.Var, exp.Literal):
         return unit
 
     return exp.Literal.string(unit.name)
 
 
+def weekstart_unit_to_str(
+    self: Generator,
+    expression: exp.Expr,
+    default: str = "DAY",
+    *,
+    century_from_zero: bool = False,
+) -> exp.Expr | None:
+    unit = expression.args.get("unit")
+    if isinstance(unit, exp.WeekStart):
+        return exp.Literal.string(self.weekstart_name(unit))
+    if isinstance(unit, exp.Literal) and unit.name.upper() in ("WEEK_OF_MONTH", "WEEK_OF_YEAR"):
+        self.unsupported(f"Unexpected interval unit: {unit.name}")
+    if (
+        isinstance(unit, (exp.Literal, exp.Var))
+        and map_date_part(unit).name.upper() == "CENTURY"
+        and bool(expression.args.get("century_from_zero")) != century_from_zero
+    ):
+        self.unsupported("Cannot preserve century boundaries starting at different years")
+
+    return unit_to_str(expression, default)
+
+
 def unit_to_var(expression: exp.Expr, default: str = "DAY") -> exp.Expr | None:
     unit = expression.args.get("unit")
 
-    if isinstance(unit, (exp.Var, exp.Placeholder, exp.WeekStart, exp.Column)):
+    if unit and not isinstance(unit, exp.Literal):
         return unit
 
     value = unit.name if unit else default
     return exp.Var(this=value) if value else None
 
 
+# Days of week to ISO 8601 day-of-week numbers
+# ISO 8601 standard: Monday=1, Tuesday=2, Wednesday=3, Thursday=4, Friday=5, Saturday=6, Sunday=7
+WEEK_START_DAY_TO_DOW = {
+    "MONDAY": 1,
+    "TUESDAY": 2,
+    "WEDNESDAY": 3,
+    "THURSDAY": 4,
+    "FRIDAY": 5,
+    "SATURDAY": 6,
+    "SUNDAY": 7,
+}
+
+
+def week_offset_to_dow(offset: int) -> int:
+    """Convert a dialect's WEEK_OFFSET (days relative to Monday) to the ISO day number of its week start."""
+    return offset % 7 + 1
+
+
+def week_unit_to_dow(unit: exp.Expr | None) -> int | None:
+    """
+    Compute the week start day for a week-ish diff unit, e.g BigQuery's WEEK(<day>) or ISOWEEK unit parts.
+
+    Args:
+        unit: The unit expression (Var for WEEK/ISOWEEK or WeekStart)
+
+    Returns:
+        The ISO 8601 day number (Monday=1, Sunday=7 etc) or None if not a week unit or if day is dynamic (not a constant).
+
+        Examples:
+            "WEEK(SUNDAY)" -> 7
+            "WEEK(MONDAY)" -> 1
+            "ISOWEEK" -> 1
+    """
+    if isinstance(unit, exp.Var) and unit.name.upper() in ("WEEK", "ISOWEEK"):
+        return 1
+
+    # Handle WeekStart expressions with explicit day
+    if isinstance(unit, exp.WeekStart):
+        return WEEK_START_DAY_TO_DOW.get(unit.name.upper())
+
+    return None
+
+
 @t.overload
-def map_date_part(part: exp.Expr, dialect: DialectType = Dialect) -> exp.Expr:
+def map_date_part(
+    part: exp.Expr, dialect: DialectType = Dialect, *, mapping: dict[str, str] | None = None
+) -> exp.Expr:
     pass
 
 
 @t.overload
-def map_date_part(part: exp.Expr | None, dialect: DialectType = Dialect) -> exp.Expr | None:
+def map_date_part(
+    part: exp.Expr | None, dialect: DialectType = Dialect, *, mapping: dict[str, str] | None = None
+) -> exp.Expr | None:
     pass
 
 
-def map_date_part(part, dialect: DialectType = Dialect):
-    mapped = (
-        Dialect.get_or_raise(dialect).DATE_PART_MAPPING.get(part.name.upper())
-        if part and not (isinstance(part, exp.Column) and len(part.parts) != 1)
-        else None
-    )
-    if mapped:
-        return exp.Literal.string(mapped) if part.is_string else exp.var(mapped)
+def map_date_part(part, dialect: DialectType = Dialect, *, mapping: dict[str, str] | None = None):
+    """Map a date part using explicit aliases or the dialect's general aliases."""
+    if part and not (isinstance(part, exp.Column) and len(part.parts) != 1):
+        if mapping is None:
+            mapping = Dialect.get_or_raise(dialect).DATE_PART_MAPPING
+        mapped = mapping.get(part.name.upper())
+        if mapped:
+            return exp.Literal.string(mapped) if part.is_string else exp.var(mapped)
 
     return part
 
@@ -2068,7 +2673,7 @@ def merge_without_target_sql(self: Generator, expression: exp.Merge) -> str:
         then: exp.Insert | exp.Update | None = when.args.get("then")
         if then:
             if isinstance(then, exp.Update):
-                for equals in then.find_all(exp.EQ):
+                for equals in find_all_in_scope(then, exp.EQ):
                     equal_lhs = equals.this
                     if (
                         isinstance(equal_lhs, exp.Column)
@@ -2096,7 +2701,11 @@ def build_json_extract_path(
         for arg in args[1:]:
             if not isinstance(arg, exp.Literal):
                 # We use the fallback parser because we can't really transpile non-literals safely
-                return expr_type.from_arg_list(args)
+                return expr_type(
+                    this=seq_get(args, 0),
+                    expression=seq_get(args, 1),
+                    expressions=list(args[2:]) or None,
+                )
 
             text = arg.name
             if is_int(text) and (not arrow_req_json_type or not arg.is_string):
@@ -2136,15 +2745,12 @@ def json_extract_segments(
 
         segments = []
         for segment in path.expressions:
-            escape = segment.args.get("quoted")
             path = self.sql(segment)
             if path:
                 if isinstance(segment, exp.JSONPathPart) and (
                     quoted_index or not isinstance(segment, exp.JSONPathSubscript)
                 ):
-                    if escape:
-                        path = self.escape_str(path)
-
+                    path = self.escape_str(path)
                     path = f"{self.dialect.QUOTE_START}{path}{self.dialect.QUOTE_END}"
 
                 segments.append(path)
@@ -2195,9 +2801,24 @@ def array_compact_sql(self: Generator, expression: exp.ArrayCompact) -> str:
     )
 
 
-def remove_from_array_using_filter(self: Generator, expression: exp.ArrayRemove) -> str:
-    lambda_id = exp.to_identifier("_u")
-    cond = exp.NEQ(this=lambda_id, expression=expression.expression)
+def remove_from_array_using_filter(
+    self: Generator,
+    expression: exp.ArrayRemove,
+    *,
+    keep: t.Callable[[exp.Identifier, exp.Expr], exp.Expr] | None = None,
+    supports_nullable_arrays: bool = True,
+) -> str:
+    removal_value = expression.expression
+    lambda_id = exp.to_identifier(
+        find_new_name({i.name.lower() for i in removal_value.find_all(exp.Identifier)}, "_u")
+    )
+    if isinstance(removal_value, (exp.Predicate, exp.Connector, exp.Not)):
+        removal_value = exp.paren(removal_value)
+    cond = (
+        keep(lambda_id, removal_value)
+        if keep
+        else exp.NullSafeNEQ(this=lambda_id, expression=removal_value)
+    )
 
     filter_sql = self.sql(
         exp.ArrayFilter(
@@ -2206,28 +2827,22 @@ def remove_from_array_using_filter(self: Generator, expression: exp.ArrayRemove)
         )
     )
 
-    # Handle NULL propagation for ArrayRemove
-    source_null_propagation = bool(expression.args.get("null_propagation"))
-    target_null_propagation = self.dialect.ARRAY_FUNCS_PROPAGATES_NULLS
-
-    # Source propagates NULLs (Snowflake), target doesn't (DuckDB):
-    # When removal value is NULL, return NULL instead of applying filter
-    if source_null_propagation and not target_null_propagation:
-        removal_value = expression.expression
-
-        # Optimization: skip wrapper if removal value is a non-NULL literal
-        # (e.g., 5, 'a', TRUE) or an array literal (e.g., [1, 2])
-        if (
-            isinstance(removal_value, exp.Literal) and not isinstance(removal_value, exp.Null)
-        ) or isinstance(removal_value, exp.Array):
+    if expression.args.get("null_propagation"):
+        operand = removal_value.unnest()
+        if isinstance(operand, (exp.Literal, exp.Boolean, exp.Array)):
             return filter_sql
 
-        return self.sql(
-            exp.If(
-                this=exp.Is(this=removal_value, expression=exp.Null()),
-                true=exp.Null(),
-                false=filter_sql,
+        while isinstance(operand, exp.Neg):
+            operand = operand.this.unnest()
+        if operand.is_number:
+            return filter_sql
+
+        if supports_nullable_arrays:
+            return self.sql(
+                exp.If(this=removal_value.is_(exp.null()), true=exp.null(), false=filter_sql)
             )
+        self.unsupported(
+            "ClickHouse cannot return a NULL array when the ARRAY_REMOVE target is NULL"
         )
 
     return filter_sql
@@ -2335,6 +2950,15 @@ def build_like(expr_type: Type[E], not_like: bool = False) -> t.Callable[[Builde
     return _builder
 
 
+def regexp_capture_group_count(pattern: exp.Expression | None) -> int | None:
+    if pattern and (pattern.is_string or isinstance(pattern, exp.RawString)):
+        try:
+            return re.compile(pattern.name).groups
+        except re.error:
+            pass
+    return None
+
+
 def build_regexp_extract(expr_type: Type[E]) -> t.Callable[[BuilderArgs, Dialect], E]:
     def _builder(args: BuilderArgs, dialect: Dialect) -> E:
         # The "position" argument specifies the index of the string character to start matching from.
@@ -2357,7 +2981,9 @@ def build_regexp_extract(expr_type: Type[E]) -> t.Callable[[BuilderArgs, Dialect
     return _builder
 
 
-def explode_to_unnest_sql(self: Generator, expression: exp.Lateral) -> str:
+def explode_to_unnest_sql(
+    self: Generator, expression: exp.Lateral, supports_left_join_unnest: bool = True
+) -> str:
     this = expression.this
     alias = expression.args.get("alias")
 
@@ -2390,6 +3016,10 @@ def explode_to_unnest_sql(self: Generator, expression: exp.Lateral) -> str:
         )
 
     if cross_join_expr:
+        if expression.args.get("outer") or isinstance(this, exp.ExplodeOuter):
+            if supports_left_join_unnest:
+                return self.sql(exp.Join(this=cross_join_expr, side="LEFT", on=exp.true()))
+            self.unsupported("LEFT JOIN UNNEST is not supported, NULL or empty arrays are dropped")
         return self.sql(exp.Join(this=cross_join_expr, kind="cross"))
 
     return self.lateral_sql(expression)
@@ -2405,9 +3035,13 @@ def no_make_interval_sql(self: Generator, expression: exp.MakeInterval, sep: str
         if isinstance(value, exp.Kwarg):
             value = value.expression
 
-        args.append(f"{value} {unit}")
+        if value is None:
+            continue
 
-    return f"INTERVAL '{self.format_args(*args, sep=sep)}'"
+        value_sql = value.name if value.is_string else self.sql(value)
+        args.append(f"{value_sql} {unit}")
+
+    return f"INTERVAL {self.sql(exp.Literal.string(self.format_args(*args, sep=sep)))}"
 
 
 def length_or_char_length_sql(self: Generator, expression: exp.Length) -> str:
@@ -2478,6 +3112,17 @@ def build_timetostr_or_tochar(
     return exp.ToChar.from_arg_list(args)
 
 
+def array_sort_order(expression: exp.ArraySort) -> tuple[bool, bool | None] | None:
+    """Whether an ArraySort is ascending and puts NULLs first, or None if either isn't a literal."""
+    asc = expression.args.get("asc") or exp.true()
+    nulls_first = expression.args.get("nulls_first")
+    if not isinstance(asc, exp.Boolean):
+        return None
+    if nulls_first is None:
+        return asc.this, None
+    return (asc.this, nulls_first.this) if isinstance(nulls_first, exp.Boolean) else None
+
+
 def build_replace_with_optional_replacement(args: BuilderArgs) -> exp.Replace:
     return exp.Replace(
         this=seq_get(args, 0),
@@ -2500,6 +3145,16 @@ def regexp_replace_global_modifier(expression: exp.RegexpReplace) -> exp.Expr | 
             modifiers = exp.Literal.string(value + "g")
 
     return modifiers
+
+
+def nth_value_from_sql(self: Generator, expression: exp.NthValue) -> str:
+    this = self.func("NTH_VALUE", expression.this, expression.args.get("offset"))
+    from_first = expression.args.get("from_first")
+
+    if from_first is None:
+        return this
+
+    return f"{this} FROM {'FIRST' if from_first else 'LAST'}"
 
 
 def getbit_sql(self: Generator, expression: exp.Getbit) -> str:

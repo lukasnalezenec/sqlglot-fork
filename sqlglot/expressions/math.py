@@ -164,8 +164,20 @@ class Log(Expression, Func):
     arg_types = {"this": True, "expression": False}
 
 
+class Negative(Expression, Func):
+    pass
+
+
+class Nanvl(Expression, Func):
+    arg_types = {"this": True, "expression": True}
+
+
 class Pi(Expression, Func):
     arg_types = {}
+
+
+class Rint(Expression, Func):
+    pass
 
 
 class Round(Expression, Func):
@@ -174,6 +186,7 @@ class Round(Expression, Func):
         "decimals": False,
         "truncate": False,
         "casts_non_integer_decimals": False,
+        "negative_decimals_are_zero": False,
     }
 
 

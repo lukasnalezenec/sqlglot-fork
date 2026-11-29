@@ -1,10 +1,224 @@
-from sqlglot import exp, transpile, parse_one
-from sqlglot.errors import ParseError
+from sqlglot import exp, transpile, parse_one, parse
+from sqlglot.errors import ErrorLevel, ParseError, UnsupportedError
 from tests.dialects.test_dialect import Validator
 
 
 class TestDatabricks(Validator):
     dialect = "databricks"
+
+    def test_current_path(self):
+        query = self.validate_identity(
+            "SELECT CuRrEnT_PaTh, CURRENT_PATH()", "SELECT CURRENT_PATH, CURRENT_PATH"
+        )
+        for function in query.selects:
+            function.assert_is(exp.CurrentPath)
+        self.validate_all(
+            "SELECT `current_path`, t.`current_path` FROM (SELECT 42 AS `current_path`) AS t",
+            read={
+                "postgres": "SELECT current_path, t.current_path FROM (SELECT 42 AS current_path) AS t"
+            },
+            write={
+                "postgres": 'SELECT "current_path", t."current_path" FROM (SELECT 42 AS "current_path") AS t'
+            },
+        )
+
+    def test_unnest(self):
+        self.validate_all(
+            "SELECT b.name, t.id FROM a CROSS JOIN LATERAL EXPLODE(a.ids) AS t(id) "
+            "JOIN b ON b.id = t.id",
+            read={
+                "trino": "SELECT b.name, t.id FROM a CROSS JOIN UNNEST(a.ids) AS t(id) "
+                "JOIN b ON b.id = t.id",
+            },
+        )
+        self.validate_all(
+            "SELECT a.k, t.x FROM a LEFT JOIN LATERAL EXPLODE(a.arr) AS t(x) ON TRUE",
+            read={"trino": "SELECT a.k, t.x FROM a LEFT JOIN UNNEST(a.arr) AS t(x) ON TRUE"},
+        )
+        self.validate_all(
+            "SELECT s.x FROM a CROSS JOIN LATERAL EXPLODE(a.arrays) AS t(arr) "
+            "CROSS JOIN LATERAL EXPLODE(t.arr) AS s(x)",
+            read={
+                "trino": "SELECT s.x FROM a CROSS JOIN UNNEST(a.arrays) AS t(arr) "
+                "CROSS JOIN UNNEST(t.arr) AS s(x)",
+            },
+        )
+        self.validate_all(
+            "SELECT * FROM INLINE(ARRAYS_ZIP(ARRAY(1, 2), ARRAY(3))) AS t(x, y)",
+            read={"trino": "SELECT * FROM UNNEST(ARRAY[1, 2], ARRAY[3]) AS t(x, y)"},
+        )
+
+    def test_unnest_with_ordinality(self):
+        for join in ("CROSS JOIN", "LEFT JOIN"):
+            on = " ON TRUE" if join == "LEFT JOIN" else ""
+            with self.subTest(join=join):
+                sql = f"SELECT t.* FROM a {join} UNNEST(a.arr) WITH ORDINALITY AS t(x, n){on}"
+                self.validate_all(
+                    f"SELECT t.* FROM a {join} LATERAL (SELECT * EXCEPT (pos), "
+                    f"CAST(pos AS BIGINT) + 1 AS n FROM POSEXPLODE(a.arr)) AS t(x, n){on}",
+                    read={"trino": sql, "presto": sql},
+                )
+
+        self.validate_all(
+            "SELECT t.n, COUNT(*) FROM a CROSS JOIN LATERAL (SELECT * EXCEPT (pos), "
+            "CAST(pos AS BIGINT) + 1 AS n FROM POSEXPLODE(a.arr)) AS t(x, n) "
+            "JOIN b ON b.id = t.n WHERE t.n = 1 GROUP BY t.n HAVING t.n > 0 ORDER BY t.n NULLS LAST",
+            read={
+                "trino": "SELECT t.n, COUNT(*) FROM a CROSS JOIN UNNEST(a.arr) "
+                "WITH ORDINALITY AS t(x, n) JOIN b ON b.id = t.n "
+                "WHERE t.n = 1 GROUP BY t.n HAVING t.n > 0 ORDER BY t.n",
+            },
+        )
+        self.validate_all(
+            "SELECT n, (SELECT n FROM b) AS other_n FROM a CROSS JOIN LATERAL "
+            "(SELECT * EXCEPT (pos), CAST(pos AS BIGINT) + 1 AS n FROM POSEXPLODE(a.arr)) AS t(x, n)",
+            read={
+                "trino": "SELECT n, (SELECT n FROM b) AS other_n FROM a "
+                "CROSS JOIN UNNEST(a.arr) WITH ORDINALITY AS t(x, n)",
+            },
+        )
+        self.validate_all(
+            "SELECT * FROM a CROSS JOIN LATERAL (SELECT * EXCEPT (pos), "
+            "CAST(pos AS BIGINT) + 1 AS n FROM POSEXPLODE(a.arr)) AS t(x, n)",
+            read={
+                "postgres": "SELECT * FROM a CROSS JOIN LATERAL UNNEST(a.arr) "
+                "WITH ORDINALITY AS t(x, n)",
+            },
+        )
+        self.validate_all(
+            "SELECT * FROM (SELECT * EXCEPT (pos), CAST(pos AS BIGINT) + 1 AS n "
+            "FROM POSEXPLODE(ARRAY(10, 20))) AS t(x, n)",
+            read={"trino": "SELECT * FROM UNNEST(ARRAY[10, 20]) WITH ORDINALITY AS t(x, n)"},
+        )
+        self.validate_all(
+            "SELECT * FROM (SELECT col.*, CAST(pos AS BIGINT) + 1 AS n "
+            "FROM POSEXPLODE(ARRAYS_ZIP(ARRAY(1, 2), ARRAY(3)))) AS t(x, y, n)",
+            read={
+                "trino": "SELECT * FROM UNNEST(ARRAY[1, 2], ARRAY[3]) "
+                "WITH ORDINALITY AS t(x, y, n)",
+            },
+        )
+        self.validate_all(
+            "SELECT * FROM (SELECT * EXCEPT (pos), CAST(pos AS BIGINT) + 1 AS n "
+            "FROM POSEXPLODE(MAP_FROM_ARRAYS(ARRAY(1), ARRAY(10)))) AS t(k, v, n)",
+            read={
+                "trino": "SELECT * FROM UNNEST(MAP(ARRAY[1], ARRAY[10])) "
+                "WITH ORDINALITY AS t(k, v, n)",
+            },
+        )
+        self.validate_all(
+            "SELECT * FROM (SELECT * EXCEPT (pos), CAST(pos AS BIGINT) + 1 AS ordinality "
+            "FROM POSEXPLODE(ARRAY(10, 20)))",
+            read={"trino": "SELECT * FROM UNNEST(ARRAY[10, 20]) WITH ORDINALITY"},
+        )
+        self.validate_all(
+            "SELECT `t`.`n` FROM a CROSS JOIN LATERAL (SELECT * EXCEPT (pos), "
+            "CAST(pos AS BIGINT) + 1 AS `n` FROM POSEXPLODE(a.arr)) AS `t`(`x`, `n`)",
+            read={
+                "trino": 'SELECT "t"."n" FROM a CROSS JOIN UNNEST(a.arr) '
+                'WITH ORDINALITY AS "t"("x", "n")',
+            },
+        )
+
+    def test_timestamp_without_time_zone(self):
+        expression = self.parse_one("TIMESTAMP WITHOUT TIME ZONE", into=exp.DataType)
+        self.assertEqual(expression.this, exp.DType.TIMESTAMPNTZ)
+
+        self.validate_all(
+            "CAST(x AS TIMESTAMP(6) WITHOUT TIME ZONE)",
+            write={
+                "databricks": "CAST(x AS TIMESTAMP_NTZ(6))",
+                "duckdb": "CAST(x AS TIMESTAMP(6))",
+            },
+        )
+
+    def test_timestamp_precision(self):
+        for timestamp_type in ("TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ"):
+            for precision in range(6, 10):
+                with self.subTest(timestamp_type=timestamp_type, precision=precision):
+                    self.validate_identity(f"CREATE TABLE t (ts {timestamp_type}({precision}))")
+                    self.validate_identity(
+                        f"SELECT CAST('2026-08-18 14:30:45.123456789' AS {timestamp_type}({precision}))"
+                    )
+
+        self.validate_all(
+            "CREATE TABLE t (ts TIMESTAMP(9))",
+            write={
+                "databricks": "CREATE TABLE t (ts TIMESTAMP(9))",
+                "hive": "CREATE TABLE t (ts TIMESTAMP)",
+                "spark": "CREATE TABLE t (ts TIMESTAMP)",
+                "spark2": "CREATE TABLE t (ts TIMESTAMP)",
+            },
+        )
+
+        # Databricks rejects a timestamp precision outside of 6 to 9, so any other
+        # precision is dropped instead of being preserved
+        for timestamp_type in ("TIMESTAMP", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ"):
+            for precision in list(range(6)) + [10]:
+                with self.subTest(timestamp_type=timestamp_type, precision=precision):
+                    self.validate_all(
+                        f"SELECT CAST(x AS {timestamp_type})",
+                        read={"databricks": f"SELECT CAST(x AS {timestamp_type}({precision}))"},
+                    )
+
+        self.validate_all(
+            "SELECT CAST('2024-01-01 00:00:00' AS TIMESTAMP)",
+            read={"trino": "SELECT TIMESTAMP '2024-01-01 00:00:00'"},
+        )
+        self.validate_all(
+            "SELECT CAST(x AS TIMESTAMP)",
+            read={
+                "mysql": "SELECT CAST(x AS DATETIME(3))",
+                "snowflake": "SELECT CAST(x AS TIMESTAMP(3))",
+            },
+        )
+        self.validate_all(
+            "SELECT CAST(x AS TIMESTAMP(6))",
+            read={"mysql": "SELECT CAST(x AS DATETIME(6))"},
+        )
+        self.validate_all(
+            "SELECT CAST(x AS TIMESTAMP)",
+            read={"snowflake": "SELECT CAST(x AS TIMESTAMPTZ(3))"},
+        )
+
+    def test_match_recognize(self):
+        sql = (
+            "SELECT symbol, start_tstamp, end_tstamp, run_length FROM stock_ticker "
+            "MATCH_RECOGNIZE (PARTITION BY symbol ORDER BY tstamp "
+            "MEASURES FIRST(tstamp) AS start_tstamp, LAST(tstamp) AS end_tstamp, "
+            "COUNT(*) AS run_length ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW "
+            "PATTERN (strt up+) DEFINE up AS price > PREV(price))"
+        )
+        expression = self.validate_identity(f"{sql} AS T", f"{sql} T")
+        self.assertIsInstance(expression.args["match"], exp.MatchRecognize)
+        self.assertEqual(self.parse_one(expression.sql(self.dialect)), expression)
+
+        for rows in ("", "ALL ROWS PER MATCH ", "ALL ROWS PER MATCH SHOW EMPTY MATCHES "):
+            with self.subTest(rows=rows):
+                self.validate_identity(
+                    "SELECT * FROM stock_ticker MATCH_RECOGNIZE ("
+                    "PARTITION BY symbol ORDER BY tstamp "
+                    "MEASURES MATCH_NUMBER() AS match_no, CLASSIFIER() AS class, "
+                    "LAST(down.tstamp) AS bottom_tstamp "
+                    f"{rows}PATTERN (strt down+ up+) "
+                    "DEFINE down AS price < PREV(price), up AS price > PREV(price))"
+                )
+
+    def test_insert_replace_using(self):
+        self.validate_identity(
+            "INSERT INTO target REPLACE USING (c1, c2) SELECT c1, c2 FROM source"
+        )
+
+    def test_listagg_default_separator(self):
+        ordered = (
+            "ARRAY_JOIN(NULLIF(SORT_ARRAY(COLLECT_LIST(IF(x IS NULL, NULL, "
+            "STRUCT(x AS sort_key, x AS value)))).value, ARRAY()), '')"
+        )
+        for name in ("LISTAGG", "STRING_AGG"):
+            self.validate_all(
+                f"{name}(x) WITHIN GROUP (ORDER BY x)",
+                write={"spark, version=3.5": ordered, "databricks, version=16.3": ordered},
+            )
 
     def test_databricks(self):
         self.validate_identity("CREATE TABLE foo (my_arr ARRAY<STRING COLLATE UTF8_BINARY>)")
@@ -37,6 +251,16 @@ class TestDatabricks(Validator):
         self.validate_identity("CREATE TABLE my_table TBLPROPERTIES (a.b=15)")
         self.validate_identity("CREATE TABLE my_table TBLPROPERTIES ('a.b'=15)")
         self.validate_identity("CREATE TABLE table1 CLUSTER BY AUTO")
+        self.validate_identity(
+            "CREATE TABLE t (customer_id INT NOT NULL, ts TIMESTAMP NOT NULL, CONSTRAINT customer_features_pk PRIMARY KEY (customer_id, ts TIMESERIES))"
+        )
+        self.validate_all(
+            "CREATE TABLE t (a INT, b TIMESTAMP, PRIMARY KEY (a, b TIMESERIES))",
+            write={
+                "databricks": "CREATE TABLE t (a INT, b TIMESTAMP, PRIMARY KEY (a, b TIMESERIES))",
+                "duckdb": "CREATE TABLE t (a INT, b TIMESTAMPTZ, PRIMARY KEY (a, b))",
+            },
+        )
         self.validate_identity("ALTER TABLE t CLUSTER BY NONE")
         self.validate_identity("CREATE TABLE t CLUSTER BY (col1)")
         self.validate_identity("CREATE TABLE t CLUSTER BY (col1, col2)")
@@ -51,6 +275,12 @@ class TestDatabricks(Validator):
         self.validate_identity("CREATE TABLE target SHALLOW CLONE source")
         self.validate_identity("INSERT INTO a REPLACE WHERE cond VALUES (1), (2)")
         self.validate_identity("CREATE FUNCTION a.b(x INT) RETURNS INT RETURN x + 1")
+        self.validate_identity(
+            "CREATE FUNCTION f(col STRING) RETURNS STRING DETERMINISTIC RETURN col"
+        )
+        self.validate_identity(
+            "CREATE FUNCTION f(col STRING) RETURNS STRING NOT DETERMINISTIC RETURN col"
+        )
         self.validate_identity("CREATE FUNCTION a AS b")
         self.validate_identity("SELECT ${x} FROM ${y} WHERE ${z} > 1")
         self.validate_identity("CREATE TABLE foo (x DATE GENERATED ALWAYS AS (CAST(y AS DATE)))")
@@ -162,7 +392,7 @@ class TestDatabricks(Validator):
             "CREATE TABLE foo (x INT GENERATED ALWAYS AS (YEAR(y)))",
             write={
                 "databricks": "CREATE TABLE foo (x INT GENERATED ALWAYS AS (YEAR(y)))",
-                "tsql": "CREATE TABLE foo (x AS YEAR(CAST(y AS DATE)))",
+                "tsql": "CREATE TABLE foo (x AS YEAR(y))",
             },
         )
         self.validate_all(
@@ -244,6 +474,7 @@ class TestDatabricks(Validator):
             write={
                 "snowflake": "UNIFORM(1, 10, RANDOM(5))",
                 "databricks": "UNIFORM(1, 10, 5)",
+                "duckdb": "CAST(FLOOR(1 + (ABS(HASH(5)) % 1000000) / 1000000.0 * (10 - 1 + 1)) AS BIGINT)",
             },
         )
         self.validate_all(
@@ -251,6 +482,7 @@ class TestDatabricks(Validator):
             write={
                 "databricks": "UNIFORM(1, 10)",
                 "snowflake": "UNIFORM(1, 10, RANDOM())",
+                "duckdb": "CAST(FLOOR(1 + RANDOM() * (10 - 1 + 1)) AS BIGINT)",
             },
         )
         self.validate_identity("SELECT ELT(2, 'foo', 'bar', 'baz') AS Result")
@@ -274,6 +506,15 @@ class TestDatabricks(Validator):
             """WITH t AS (SELECT '{"x-y": "z"}' AS c) SELECT get_json_object(c, '$.x-y') FROM t""",
             """WITH t AS (SELECT '{"x-y": "z"}' AS c) SELECT GET_JSON_OBJECT(c, '$["x-y"]') FROM t""",
         ).selects[0].expression.assert_is(exp.JSONPath)
+
+        self.validate_identity("INSERT INTO t REPLACE WHERE a = 1 SELECT * FROM src")
+        self.validate_identity("INSERT INTO t REPLACE WHERE a = 2 (SELECT * FROM src)")
+        self.validate_identity(
+            "WITH s AS (SELECT * FROM src) INSERT INTO t REPLACE WHERE a = 1 SELECT * FROM s"
+        )
+        self.validate_identity(
+            "WITH s AS (SELECT * FROM src) INSERT INTO t REPLACE USING (a) SELECT * FROM s"
+        )
 
     # https://docs.databricks.com/sql/language-manual/functions/colonsign.html
     def test_json(self):
@@ -454,6 +695,136 @@ class TestDatabricks(Validator):
         self.validate_identity(
             "REVOKE SELECT ON TABLE t FROM `fab9e00e-ca35-11ec-9d64-0242ac120002`"
         )
+
+    def test_optimize(self):
+        for sql in (
+            "OPTIMIZE t",
+            "OPTIMIZE db.t",
+            "OPTIMIZE catalog.db.t",
+            "OPTIMIZE `cat.name`.`some schema`.`a``b`",
+            "OPTIMIZE `DOUBLE PRECISION`",
+            "OPTIMIZE 123t",
+            "OPTIMIZE vacuum.t",
+            "OPTIMIZE optimize.t",
+            "OPTIMIZE t FULL",
+            "OPTIMIZE t WHERE partition_id = 1",
+            "OPTIMIZE t ZORDER BY (current_date, event.kind)",
+            "OPTIMIZE t FULL WHERE partition_id > 15",
+            "OPTIMIZE t WHERE (partition_id = 1 OR partition_id = 2) ZORDER BY (id, `event type`)",
+        ):
+            with self.subTest(sql=sql):
+                tree = self.validate_identity(sql)
+                self.assertIsInstance(tree, exp.Optimize)
+                self.assertIsInstance(tree.this, exp.Table)
+                self.assertEqual(list(tree.find_all(exp.Table)), [tree.this])
+                for part in tree.this.parts:
+                    self.assertEqual(
+                        sql[part.meta["start"] : part.meta["end"] + 1],
+                        part.sql(dialect="databricks"),
+                    )
+
+        tree = self.validate_identity("optimize db.t", "OPTIMIZE db.t")
+        self.assertEqual(exp.Expr.load(tree.dump()), tree)
+        self.assertEqual(tree, self.parse_one(tree.sql(dialect="databricks")))
+        for sql in ("SELECT optimize FROM optimize", "SELECT 1 AS optimize"):
+            self.validate_identity(sql)
+        self.validate_identity("SELECT 1 optimize", "SELECT 1 AS optimize")
+        self.validate_identity("SELECT * FROM t optimize", "SELECT * FROM t AS optimize")
+        self.validate_identity("SELECT OPTIMIZE(1)")
+        table = self.parse_one("OPTIMIZE\ncatalog.t").this
+        self.assertEqual((table.this.meta["line"], table.this.meta["col"]), (2, 9))
+
+        statements = parse("OPTIMIZE `a;b`; OPTIMIZE t FULL; SELECT 1", read="databricks")
+        self.assertEqual(
+            [type(tree) for tree in statements], [exp.Optimize, exp.Optimize, exp.Select]
+        )
+        tree = self.validate_identity("OPTIMIZE db.t FULL WHERE p = 1 ZORDER BY (x, y)")
+        self.assertTrue(tree.args["full"])
+        self.assertIsInstance(tree.args["where"], exp.Where)
+        self.assertEqual(tree.args["zorder"], [exp.column("x"), exp.column("y")])
+        self.assertEqual(
+            tree.sql("spark", unsupported_level=ErrorLevel.IGNORE), tree.sql("databricks")
+        )
+        for dialect in ("hive", "spark", "snowflake"):
+            with self.subTest(dialect=dialect):
+                with self.assertLogs("sqlglot", level="WARNING"):
+                    self.assertIsInstance(parse_one("OPTIMIZE t", read=dialect), exp.Command)
+                with self.assertRaises(UnsupportedError):
+                    tree.sql(dialect=dialect, unsupported_level=ErrorLevel.RAISE)
+
+    def test_optimize_comments(self):
+        for sql in (
+            "/* comment */ OPTIMIZE db.t",
+            "OPTIMIZE /* comment */ db.t",
+            "OPTIMIZE db /* comment */ .t",
+            "OPTIMIZE db. /* comment */ t",
+            "OPTIMIZE db. -- comment\nt",
+            "OPTIMIZE db.t /* comment */",
+            "OPTIMIZE db.t -- comment\n",
+        ):
+            with self.subTest(sql=sql):
+                tree = self.validate_identity(sql, "OPTIMIZE db.t /* comment */")
+                self.assertIsInstance(tree, exp.Optimize)
+                self.assertIsInstance(tree.this, exp.Table)
+        tree = self.validate_identity(
+            "OPTIMIZE catalog. /* first */ db. /* second */ t",
+            "OPTIMIZE catalog.db.t /* first */ /* second */",
+        )
+        self.assertEqual([comment.strip() for comment in tree.this.comments], ["first", "second"])
+
+    def test_optimize_comment_order(self):
+        self.validate_identity(
+            "/* first */ OPTIMIZE db. /* second */ t /* third */",
+            "OPTIMIZE db.t /* second */ /* third */ /* first */",
+        )
+        tree = self.validate_identity(
+            "OPTIMIZE CaT. /* sqlglot.meta case_sensitive=true */ "
+            "Db /* sqlglot.meta case_sensitive=false */",
+            "OPTIMIZE CaT.Db /* sqlglot.meta case_sensitive=true */ "
+            "/* sqlglot.meta case_sensitive=false */",
+        )
+        self.assertFalse(tree.this.meta["case_sensitive"])
+
+    def test_optimize_fallback(self):
+        for sql in (
+            "OPTIMIZE t UNKNOWN",
+            "OPTIMIZE t ZORDER BY (id) WHERE p = 1",
+            "OPTIMIZE a.b.c.d",
+            "OPTIMIZE t.",
+            "OPTIMIZE 'not_a_table'",
+            "OPTIMIZE 1e3",
+            "OPTIMIZE DOUBLE PRECISION",
+            "OPTIMIZE DOUBLE\tPRECISION",
+            "OPTIMIZE t.ADD FILE",
+            "OPTIMIZE f(" + "(" * 80 + "1" + ")" * 80 + ")",
+        ):
+            with self.subTest(sql=sql):
+                self.assertIsInstance(
+                    self.validate_identity(sql, check_command_warning=True), exp.Command
+                )
+        for sql in ("OPTIMIZE t UNKNOWN /* trailing */", "OPTIMIZE t UNKNOWN -- trailing\n"):
+            with self.assertLogs("sqlglot", level="WARNING"):
+                tree = self.validate_identity(sql, "/* trailing */ OPTIMIZE t UNKNOWN")
+            self.assertIsInstance(tree, exp.Command)
+            self.assertEqual([comment.strip() for comment in tree.comments], ["trailing"])
+
+    def test_optimize_invalid_clauses(self):
+        for clause in (
+            "WHERE",
+            "ZORDER BY id",
+            "ZORDER BY ()",
+            "ZORDER BY (x,)",
+            "ZORDER BY (t.f())",
+        ):
+            with self.subTest(clause=clause), self.assertRaises(ParseError):
+                self.parse_one(f"OPTIMIZE t {clause}")
+
+    def test_optimize_parser_limits(self):
+        with self.assertRaises(ParseError):
+            self.parse_one("OPTIMIZE t", max_nodes=1)
+        self.assertIsInstance(self.parse_one("OPTIMIZE t", max_nodes=2), exp.Optimize)
+        with self.assertRaises(ParseError):
+            self.parse_one("OPTIMIZE t FULL", max_nodes=0)
 
     def test_analyze(self):
         self.validate_identity("ANALYZE TABLE tbl COMPUTE DELTA STATISTICS NOSCAN")

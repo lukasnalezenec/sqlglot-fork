@@ -1,8 +1,85 @@
+from sqlglot import ErrorLevel, ParseError, UnsupportedError, exp, parse_one
 from tests.dialects.test_dialect import Validator
 
 
 class TestDoris(Validator):
     dialect = "doris"
+
+    def test_array_agg(self):
+        self.validate_all(
+            "SELECT NULLIF(ARRAY_AGG(x), ARRAY()), NULLIF(ARRAY_AGG(DISTINCT x), ARRAY()) "
+            "FROM (SELECT CAST(NULL AS INT) AS x UNION ALL SELECT CAST(NULL AS INT)) AS t",
+            read={
+                "postgres": "SELECT ARRAY_AGG(x), ARRAY_AGG(DISTINCT x) "
+                "FROM (VALUES (NULL::INT), (NULL::INT)) AS t(x)"
+            },
+        )
+        self.validate_all(
+            "SELECT NULLIF(ARRAY_AGG(1), ARRAY()) WHERE FALSE",
+            read={"postgres": "SELECT ARRAY_AGG(1) WHERE FALSE"},
+        )
+        self.validate_all(
+            "SELECT NULLIF(ARRAY_AGG(x) OVER (ORDER BY x NULLS LAST ROWS BETWEEN 1 PRECEDING "
+            "AND 1 PRECEDING), ARRAY()) FROM t",
+            read={
+                "postgres": "SELECT ARRAY_AGG(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING "
+                "AND 1 PRECEDING) FROM t"
+            },
+        )
+        self.validate_identity("SELECT ARRAY_AGG(1), COLLECT_LIST(1)")
+        self.validate_all("SELECT COLLECT_LIST(1)", read={"spark": "SELECT COLLECT_LIST(1)"})
+
+        for sql in ("SELECT ARRAY_AGG(1 ORDER BY 1)", "SELECT ARRAY_AGG(1) FILTER (WHERE TRUE)"):
+            with self.subTest(sql=sql), self.assertRaises(UnsupportedError):
+                parse_one(sql, read="postgres").sql("doris", unsupported_level=ErrorLevel.RAISE)
+
+    def test_aggregate_filter(self):
+        for func in ("COUNT", "SUM", "AVG", "MIN", "MAX", "ANY_VALUE"):
+            with self.subTest(func=func):
+                self.validate_all(
+                    f"SELECT {func}(IF(p, x, NULL)) FROM t",
+                    read={"postgres": f"SELECT {func}(x) FILTER (WHERE p) FROM t"},
+                )
+
+        self.validate_all(
+            "SELECT COUNT(IF(p, 1, NULL)) FROM t",
+            read={"duckdb": "SELECT COUNT() FILTER (WHERE p) FROM t"},
+        )
+
+        for dialect, aggregate in (
+            ("postgres", "ARRAY_AGG(x) FILTER (WHERE p)"),
+            ("postgres", "COUNT(t.*) FILTER (WHERE p)"),
+            ("postgres", "COUNT(DISTINCT t.*) FILTER (WHERE p)"),
+            ("postgres", "COUNT(DISTINCT (x, y)) FILTER (WHERE p)"),
+            ("postgres", "SUM(x ORDER BY x) FILTER (WHERE p)"),
+            ("postgres", "SUM(x) FILTER (WHERE p) OVER ()"),
+            ("spark", "COUNT(DISTINCT x, y) FILTER (WHERE p)"),
+        ):
+            with (
+                self.subTest(aggregate=aggregate),
+                self.assertRaisesRegex(UnsupportedError, "FILTER"),
+            ):
+                parse_one(f"SELECT {aggregate} FROM t", read=dialect).sql(
+                    "doris", unsupported_level=ErrorLevel.RAISE
+                )
+
+    def test_array_constructor(self):
+        for dialect, sql, expected in (
+            ("postgres", "SELECT ARRAY[1, NULL, 2] AS xs", "SELECT ARRAY(1, NULL, 2) AS xs"),
+            ("postgres", "SELECT ARRAY[]::INT[]", "SELECT CAST(ARRAY() AS ARRAY<INT>)"),
+            ("postgres", "SELECT ARRAY[(SELECT 1)]", "SELECT ARRAY((SELECT 1))"),
+            ("postgres", "SELECT ARRAY[(SELECT 1), 2]", "SELECT ARRAY((SELECT 1), 2)"),
+            ("doris", "SELECT ARRAY((SELECT 1))", "SELECT ARRAY((SELECT 1))"),
+            ("bigquery", "SELECT [1, 1]", "SELECT ARRAY(1, 1)"),
+            ("doris", "SELECT ARRAY(ARRAY(1), ARRAY(2))", "SELECT ARRAY(ARRAY(1), ARRAY(2))"),
+        ):
+            with self.subTest(dialect=dialect, sql=sql):
+                self.assertEqual(
+                    parse_one(sql, read=dialect).sql("doris", unsupported_level=ErrorLevel.RAISE),
+                    expected,
+                )
+
+        self.validate_all("SELECT ARRAY(1, NULL, 2)", write={"mysql": UnsupportedError})
 
     def test_doris(self):
         self.validate_all(
@@ -57,30 +134,30 @@ class TestDoris(Validator):
             },
         )
         self.validate_all(
-            "SELECT LAG(1, 1, NULL) OVER (ORDER BY 1)",
+            "SELECT LAG(1, 1, NULL) OVER (ORDER BY 1 NULLS LAST)",
             read={
-                "doris": "SELECT LAG(1, 1, NULL) OVER (ORDER BY 1)",
+                "doris": "SELECT LAG(1, 1, NULL) OVER (ORDER BY 1 NULLS LAST)",
                 "postgres": "SELECT LAG(1) OVER (ORDER BY 1)",
             },
         )
         self.validate_all(
-            "SELECT LAG(1, 2, NULL) OVER (ORDER BY 1)",
+            "SELECT LAG(1, 2, NULL) OVER (ORDER BY 1 NULLS LAST)",
             read={
-                "doris": "SELECT LAG(1, 2, NULL) OVER (ORDER BY 1)",
+                "doris": "SELECT LAG(1, 2, NULL) OVER (ORDER BY 1 NULLS LAST)",
                 "postgres": "SELECT LAG(1, 2) OVER (ORDER BY 1)",
             },
         )
         self.validate_all(
-            "SELECT LEAD(1, 1, NULL) OVER (ORDER BY 1)",
+            "SELECT LEAD(1, 1, NULL) OVER (ORDER BY 1 NULLS LAST)",
             read={
-                "doris": "SELECT LEAD(1, 1, NULL) OVER (ORDER BY 1)",
+                "doris": "SELECT LEAD(1, 1, NULL) OVER (ORDER BY 1 NULLS LAST)",
                 "postgres": "SELECT LEAD(1) OVER (ORDER BY 1)",
             },
         )
         self.validate_all(
-            "SELECT LEAD(1, 2, NULL) OVER (ORDER BY 1)",
+            "SELECT LEAD(1, 2, NULL) OVER (ORDER BY 1 NULLS LAST)",
             read={
-                "doris": "SELECT LEAD(1, 2, NULL) OVER (ORDER BY 1)",
+                "doris": "SELECT LEAD(1, 2, NULL) OVER (ORDER BY 1 NULLS LAST)",
                 "postgres": "SELECT LEAD(1, 2) OVER (ORDER BY 1)",
             },
         )
@@ -88,16 +165,70 @@ class TestDoris(Validator):
 
         self.validate_identity("L2_DISTANCE(x, y)")
 
+    def test_array_filter(self):
+        self.validate_all(
+            "ARRAY_FILTER(x -> x > 1, arr)",
+            read={"spark": "FILTER(arr, x -> x > 1)"},
+            write={
+                "doris": "ARRAY_FILTER(x -> x > 1, arr)",
+                "spark": "FILTER(arr, x -> x > 1)",
+            },
+        )
+        self.validate_identity("ARRAY_FILTER((a, b) -> a > b, arr1, arr2)")
+        self.validate_identity("ARRAY_FILTER(arr, mask)")
+
     def test_identity(self):
         self.validate_identity("CREATE TABLE t (c INT) PROPERTIES ('x'='y')")
         self.validate_identity("CREATE TABLE t (c INT) COMMENT 'c'")
         self.validate_identity("COALECSE(a, b, c, d)")
+        self.validate_identity("DROP TABLE my_table")
+        self.validate_identity("DROP TABLE IF EXISTS example_db.my_table")
+        self.validate_identity("DROP TABLE my_table FORCE")
         self.validate_identity("SELECT CAST(`a`.`b` AS INT) FROM foo")
+        self.validate_identity("SELECT CAST('170141183460469231731687303715884105727' AS LARGEINT)")
+        self.validate_identity("SELECT CAST('10.0.0.1' AS IPV4), CAST('::1' AS IPV6)")
+        self.validate_identity("SELECT x FROM t ORDER BY x ASC NULLS LAST")
+        self.validate_identity("SELECT x FROM t ORDER BY x DESC NULLS FIRST")
+
+        # Doris 4.1 reserves these (grammar: DorisLexer.g4 keywords minus
+        # DorisParser.g4 nonReserved; each verified against a live 4.1 FE —
+        # bare use is a parse error) but they were missing from
+        # RESERVED_KEYWORDS, so identifiers with these names rendered unquoted
+        for keyword in (
+            "analyzer",
+            "asof",
+            "both",
+            "char_filter",
+            "dump",
+            "layout",
+            "leading",
+            "match_condition",
+            "no_use_mv",
+            "play",
+            "token_filter",
+            "tokenizer",
+            "trailing",
+            "try_cast",
+            "use_mv",
+        ):
+            with self.subTest(f"Doris reserved keyword: {keyword}"):
+                self.validate_identity(f"SELECT `{keyword}` FROM t")
+                self.assertEqual(
+                    exp.select(keyword).from_("t").sql(dialect="doris"),
+                    f"SELECT `{keyword}` FROM t",
+                )
         self.validate_identity("SELECT APPROX_COUNT_DISTINCT(a) FROM x")
         self.validate_identity(
             "CREATE TABLE IF NOT EXISTS example_tbl_unique (user_id BIGINT NOT NULL, user_name VARCHAR(50) NOT NULL, city VARCHAR(20), age SMALLINT, sex TINYINT) UNIQUE KEY (user_id, user_name) DISTRIBUTED BY HASH (user_id) BUCKETS 10 PROPERTIES ('enable_unique_key_merge_on_write'='true')"
         )
         self.validate_identity("INSERT OVERWRITE TABLE test PARTITION(p1, p2) VALUES (1, 2)")
+
+    def test_collect_set(self):
+        expression = self.validate_identity("SELECT COLLECT_SET(v, 2) FROM t")
+        self.assertIsInstance(expression.expressions[0], exp.AggFunc)
+
+        with self.assertRaises(ParseError):
+            self.parse_one("SELECT COLLECT_SET(v, 2, 3) FROM t")
 
     def test_time(self):
         self.validate_identity("TIMESTAMP('2022-01-01')")
@@ -125,6 +256,68 @@ class TestDoris(Validator):
                 "doris": "SELECT REGEXP(abc, '%foo%')",
             },
         )
+
+    def test_match(self):
+        for operator, kind in (
+            ("MATCH", None),
+            ("MATCH_ANY", "ANY"),
+            ("MATCH_ALL", "ALL"),
+            ("MATCH_PHRASE", "PHRASE"),
+            ("MATCH_PHRASE_PREFIX", "PHRASE_PREFIX"),
+            ("MATCH_PHRASE_EDGE", "PHRASE_EDGE"),
+            ("MATCH_REGEXP", "REGEXP"),
+        ):
+            with self.subTest(operator):
+                match = self.validate_identity(
+                    f"SELECT * FROM t WHERE c {operator} 'word1 word2'"
+                ).find(exp.Match)
+                self.assertEqual(match.args.get("kind"), kind)
+                self.validate_identity(f"SELECT * FROM t WHERE c {operator} ('word1 word2')")
+
+        self.validate_identity("SELECT * FROM t WHERE c MATCH_PHRASE 'word1 word2 ~3'")
+        self.validate_identity("SELECT * FROM t WHERE c MATCH_PHRASE 'word1 word2 ~3+'")
+        self.validate_identity(
+            "SELECT * FROM t WHERE c MATCH 'hello world' USING ANALYZER std_analyzer"
+        )
+        self.validate_identity("SELECT * FROM t WHERE c MATCH_ANY 'x' USING ANALYZER `kw_analyzer`")
+        self.validate_identity("SELECT * FROM t WHERE c MATCH 'x' USING ANALYZER 'standard'")
+        self.validate_identity(
+            "SELECT * FROM t WHERE c NOT MATCH_ANY ('x') USING ANALYZER 'standard'",
+            "SELECT * FROM t WHERE NOT c MATCH_ANY ('x') USING ANALYZER 'standard'",
+        )
+        self.validate_identity(
+            "SELECT * FROM t WHERE c match_regexp '^key_word.*'",
+            "SELECT * FROM t WHERE c MATCH_REGEXP '^key_word.*'",
+        )
+        self.validate_identity(
+            "SELECT * FROM t WHERE NOT c MATCH_ANY 'x' AND d MATCH_ALL 'y' OR e = 1"
+        )
+        self.validate_identity(
+            "SELECT * FROM t WHERE c NOT MATCH_ALL 'word1 word2'",
+            "SELECT * FROM t WHERE NOT c MATCH_ALL 'word1 word2'",
+        )
+        self.validate_identity("SELECT * FROM t WHERE c NOT LIKE 'x%'")
+        self.validate_identity("SELECT c AS match_any FROM t", "SELECT c AS `match_any` FROM t")
+        self.validate_identity("SELECT c match_any FROM t", "SELECT c AS `match_any` FROM t")
+        self.validate_identity("SELECT c match_any", "SELECT c AS `match_any`")
+
+        self.validate_all(
+            "SELECT * FROM t WHERE c MATCH 'x'",
+            write={
+                "doris": "SELECT * FROM t WHERE c MATCH 'x'",
+                "sqlite": "SELECT * FROM t WHERE c MATCH 'x'",
+            },
+        )
+        self.validate_all(
+            "SELECT * FROM t WHERE c MATCH_ALL 'x'",
+            write={
+                "doris": "SELECT * FROM t WHERE c MATCH_ALL 'x'",
+                "sqlite": UnsupportedError,
+            },
+        )
+
+        with self.assertRaises(ParseError):
+            self.parse_one("SELECT * FROM t WHERE c MATCH_ANY 'x' USING ANALYZER")
 
     def test_analyze(self):
         self.validate_identity("ANALYZE TABLE tbl")

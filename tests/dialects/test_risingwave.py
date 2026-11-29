@@ -5,6 +5,12 @@ class TestRisingWave(Validator):
     dialect = "risingwave"
     maxDiff = None
 
+    def test_heredoc(self):
+        self.validate_identity(
+            "CREATE FUNCTION f(x INT) RETURNS INT LANGUAGE SQL AS $1a$SELECT x + 1$1a$",
+            "CREATE FUNCTION f(x INT) RETURNS INT LANGUAGE SQL AS $$SELECT x + 1$$",
+        )
+
     def test_risingwave(self):
         self.validate_all(
             "SELECT a FROM tbl",
@@ -20,6 +26,9 @@ class TestRisingWave(Validator):
         )
         self.validate_identity(
             "WITH t1 AS MATERIALIZED (SELECT 1), t2 AS NOT MATERIALIZED (SELECT 2) SELECT * FROM t1, t2"
+        )
+        self.validate_identity(
+            "ALTER TABLE t DROP IF EXISTS b", "ALTER TABLE t DROP COLUMN IF EXISTS b"
         )
 
     def test_datatypes(self):

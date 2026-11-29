@@ -17,22 +17,22 @@ SELECT 1 FROM x.y.z AS z;
 # title: only information schema
 # dialect: bigquery
 SELECT * FROM information_schema.tables;
-SELECT * FROM c.db.`information_schema.tables` AS tables;
+SELECT * FROM `c.db.information_schema.tables` AS tables;
 
 # title: information schema with db
 # dialect: bigquery
 SELECT * FROM y.information_schema.tables;
-SELECT * FROM c.y.`information_schema.tables` AS tables;
+SELECT * FROM `c.y.information_schema.tables` AS tables;
 
 # title: information schema with db, catalog
 # dialect: bigquery
 SELECT * FROM x.y.information_schema.tables;
-SELECT * FROM x.y.`information_schema.tables` AS tables;
+SELECT * FROM `x.y.information_schema.tables` AS tables;
 
 # title: information schema with db, catalog, alias
 # dialect: bigquery
 SELECT * FROM x.y.information_schema.tables AS z;
-SELECT * FROM x.y.`information_schema.tables` AS z;
+SELECT * FROM `x.y.information_schema.tables` AS z;
 
 # title: redshift unnest syntax, z.a should be a column, not a table
 # dialect: redshift
@@ -146,6 +146,14 @@ SELECT * FROM (SELECT * FROM c.db.tbl1 AS tbl1 JOIN c.db.tbl2 AS tbl2 ON id1 = i
 SELECT * FROM ((tbl1 AS tbl1 JOIN tbl2 AS tbl2 ON id1 = id2 JOIN tbl3 AS tbl3 ON id1 = id3)) AS _0;
 SELECT * FROM (SELECT * FROM c.db.tbl1 AS tbl1 JOIN c.db.tbl2 AS tbl2 ON id1 = id2 JOIN c.db.tbl3 AS tbl3 ON id1 = id3) AS _0;
 
+# title: join construct with joins on multiple levels of parentheses
+SELECT * FROM ((t1 CROSS JOIN t2) CROSS JOIN t3) AS t;
+SELECT * FROM (SELECT * FROM c.db.t1 AS t1 CROSS JOIN c.db.t2 AS t2 CROSS JOIN c.db.t3 AS t3) AS t;
+
+# title: join construct starting with a subquery
+SELECT * FROM ((SELECT * FROM t1) CROSS JOIN t2) AS t;
+SELECT * FROM (SELECT * FROM (SELECT * FROM c.db.t1 AS t1) AS _0 CROSS JOIN c.db.t2 AS t2) AS t;
+
 # title: join construct within join construct
 SELECT * FROM (tbl1 AS tbl1 JOIN (tbl2 AS tbl2 JOIN tbl3 AS tbl3 ON id2 = id3) AS _0 ON id1 = id3) AS _1;
 SELECT * FROM (SELECT * FROM c.db.tbl1 AS tbl1 JOIN (SELECT * FROM c.db.tbl2 AS tbl2 JOIN c.db.tbl3 AS tbl3 ON id2 = id3) AS _0 ON id1 = id3) AS _1;
@@ -165,6 +173,10 @@ SELECT x FROM c.db.t AS t, LATERAL UNNEST(t.xs) AS x;
 # title: lateral unnest without alias
 SELECT x FROM t, LATERAL UNNEST(t.xs);
 SELECT x FROM c.db.t AS t, LATERAL UNNEST(t.xs) AS _0;
+
+# title: multiple lateral unnests without aliases each get a distinct alias
+SELECT x FROM t, LATERAL UNNEST(t.xs), LATERAL UNNEST(t.ys);
+SELECT x FROM c.db.t AS t, LATERAL UNNEST(t.xs) AS _0, LATERAL UNNEST(t.ys) AS _1;
 
 # title: table with ordinality
 SELECT * FROM t CROSS JOIN JSON_ARRAY_ELEMENTS(t.response) WITH ORDINALITY AS kv_json;
@@ -261,6 +273,16 @@ SELECT * FROM c.db.x AS _1 WHERE _1.a = (SELECT SUM(_0.c) AS c FROM c.db.y AS _0
 SELECT t.foo FROM t AS t, (SELECT t.bar FROM t AS t);
 SELECT _2.foo FROM c.db.t AS _2, (SELECT _0.bar FROM c.db.t AS _0) AS _1;
 
+# title: canonicalize table referenced by lateral unnest
+# canonicalize_table_aliases: true
+SELECT t.a, x FROM t, UNNEST(t.arr) AS x;
+SELECT _0.a, x FROM c.db.t AS _0, UNNEST(_0.arr) AS _1;
+
+# title: canonicalize lateral unnest referencing a previous unnest
+# canonicalize_table_aliases: true
+SELECT t.a, x, z FROM t, UNNEST(t.arr) AS x, UNNEST(x.b) AS z;
+SELECT _0.a, x, z FROM c.db.t AS _0, UNNEST(_0.arr) AS _1, UNNEST(_1.b) AS _2;
+
 # title: Qualify GENERATE_SERIES with its default column generate_series
 # dialect: postgres
 SELECT generate_series FROM GENERATE_SERIES(1,2);
@@ -281,6 +303,46 @@ SELECT g FROM GENERATE_SERIES(1, 2) AS t(g);
 # canonicalize_table_aliases: true
 SELECT g FROM GENERATE_SERIES(1,2) AS t(g);
 SELECT g FROM GENERATE_SERIES(1, 2) AS _0(g);
+
+# title: Qualify TABLE(GENERATE_SERIES()) with its default column generate_series
+# dialect: starrocks
+SELECT generate_series FROM TABLE(GENERATE_SERIES(0, 10));
+SELECT generate_series FROM TABLE(GENERATE_SERIES(0, 10)) AS _0(generate_series);
+
+# title: Qualify TABLE(GENERATE_SERIES()) with a table alias, which does not rename the column
+# dialect: starrocks
+SELECT generate_series FROM TABLE(GENERATE_SERIES(0, 10)) AS t;
+SELECT generate_series FROM TABLE(GENERATE_SERIES(0, 10)) AS t(generate_series);
+
+# title: Qualify TABLE(GENERATE_SERIES()) with alias on table and columns
+# dialect: starrocks
+SELECT g FROM TABLE(GENERATE_SERIES(0, 10)) AS t(g);
+SELECT g FROM TABLE(GENERATE_SERIES(0, 10)) AS t(g);
+
+# title: Qualify TABLE(SPLIT_TO_TABLE()) with its default columns
+# dialect: snowflake
+SELECT value FROM TABLE(SPLIT_TO_TABLE('a.b', '.'));
+SELECT value FROM TABLE(SPLIT_TO_TABLE('a.b', '.')) AS _0(SEQ, INDEX, VALUE);
+
+# title: Qualify correlated TABLE(SPLIT_TO_TABLE()) with a table alias
+# dialect: snowflake
+SELECT s.value FROM t, TABLE(SPLIT_TO_TABLE(t.a, '.')) AS s;
+SELECT s.value FROM C.DB.t AS T, TABLE(SPLIT_TO_TABLE(t.a, '.')) AS s(SEQ, INDEX, VALUE);
+
+# title: Qualify LATERAL SPLIT_TO_TABLE() with its default columns
+# dialect: snowflake
+SELECT value FROM t, LATERAL SPLIT_TO_TABLE(t.a, '.');
+SELECT value FROM C.DB.t AS T, LATERAL SPLIT_TO_TABLE(t.a, '.') AS _0(SEQ, INDEX, VALUE);
+
+# title: Qualify LATERAL SPLIT_TO_TABLE() with a table alias
+# dialect: snowflake
+SELECT s.value FROM t, LATERAL SPLIT_TO_TABLE(t.a, '.') AS s;
+SELECT s.value FROM C.DB.t AS T, LATERAL SPLIT_TO_TABLE(t.a, '.') AS s(SEQ, INDEX, VALUE);
+
+# title: Qualify LATERAL SPLIT_TO_TABLE() with alias on table and columns
+# dialect: snowflake
+SELECT v FROM t, LATERAL SPLIT_TO_TABLE(t.a, '.') AS s(x, y, v);
+SELECT v FROM C.DB.t AS T, LATERAL SPLIT_TO_TABLE(t.a, '.') AS s(x, y, v);
 
 # title: Qualify JSONB_TO_RECORDSET with typed alias columns and canonicalize_table_aliases
 # dialect: postgres
