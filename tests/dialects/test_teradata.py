@@ -1,9 +1,93 @@
-from sqlglot import exp
+from sqlglot import ErrorLevel, UnsupportedError, exp, parse_one
+from sqlglot.parser import logger as parser_logger
 from tests.dialects.test_dialect import Validator
 
 
 class TestTeradata(Validator):
     dialect = "teradata"
+
+    def parse_teradata(self, sql, **kwargs):
+        return parse_one(sql, read=self.dialect, **kwargs)
+
+    def assert_structured_ast(self, expression, *, allow_command=False):
+        if allow_command:
+            return
+        self.assertNotIsInstance(expression, exp.Command)
+        self.assertIsNone(expression.find(exp.Command))
+
+    def structured_statement(self, sql, node_type, write_sql=None):
+        expression = self.validate_identity(sql, write_sql)
+        self.assertIsInstance(expression, node_type)
+        return expression
+
+    def validate_identity(
+        self,
+        sql,
+        write_sql=None,
+        pretty=False,
+        check_command_warning=False,
+        identify=False,
+        allow_command=False,
+    ):
+        if check_command_warning:
+            with self.assertLogs(parser_logger) as cm:
+                expression = self.parse_teradata(sql)
+                assert f"'{sql[:100]}' contains unsupported syntax" in cm.output[0]
+        else:
+            expression = self.parse_teradata(sql)
+
+        if not check_command_warning and not allow_command:
+            self.assert_structured_ast(expression)
+
+        self.assertEqual(
+            write_sql or sql,
+            expression.sql(dialect=self.dialect, pretty=pretty, identify=identify),
+        )
+        return expression
+
+    def validate_all(
+        self,
+        sql,
+        read=None,
+        write=None,
+        pretty=False,
+        identify=False,
+        allow_command=False,
+    ):
+        expression = self.parse_teradata(sql)
+        if not allow_command:
+            self.assert_structured_ast(expression)
+
+        for read_dialect, read_sql in (read or {}).items():
+            with self.subTest(f"{read_dialect} -> {sql}"):
+                read_expression = parse_one(read_sql, read_dialect)
+                if read_dialect == self.dialect and not allow_command:
+                    self.assert_structured_ast(read_expression)
+                self.assertEqual(
+                    read_expression.sql(
+                        self.dialect,
+                        unsupported_level=ErrorLevel.IGNORE,
+                        pretty=pretty,
+                        identify=identify,
+                    ),
+                    sql,
+                )
+
+        for write_dialect, write_sql in (write or {}).items():
+            with self.subTest(f"{sql} -> {write_dialect}"):
+                if write_sql is UnsupportedError:
+                    with self.assertRaises(UnsupportedError):
+                        expression.sql(write_dialect, unsupported_level=ErrorLevel.RAISE)
+                else:
+                    self.assertEqual(
+                        expression.sql(
+                            write_dialect,
+                            unsupported_level=ErrorLevel.IGNORE,
+                            pretty=pretty,
+                            identify=identify,
+                        ),
+                        write_sql,
+                    )
 
     def test_teradata(self):
         self.validate_all(
@@ -369,14 +453,9 @@ class TestTeradata(Validator):
         self.validate_identity("SET QUERY_BAND = '' FOR SESSION")
 
     def test_validtime(self):
-        def assert_structured(expression):
-            self.assertNotIsInstance(expression, exp.Command)
-            self.assertIsNone(expression.find(exp.Command))
-
         employee = self.validate_identity(
             "CREATE MULTISET TABLE employee (eid INT NOT NULL, ename VARCHAR(50) NOT NULL, job_duration PERIOD(DATE) NOT NULL AS VALIDTIME) PRIMARY INDEX (eid)"
         )
-        assert_structured(employee)
         column = employee.this.expressions[2]
         self.assertIsInstance(column, exp.ColumnDef)
         self.assertIsInstance(column.constraints[-1].kind, exp.TemporalColumnConstraint)
@@ -396,7 +475,6 @@ class TestTeradata(Validator):
         derived = self.validate_identity(
             "CREATE MULTISET TABLE employee (eid INT NOT NULL, job_start DATE NOT NULL, job_end DATE NOT NULL, PERIOD FOR job_dur (job_start, job_end) AS VALIDTIME, PRIMARY KEY (eid, job_dur WITHOUT OVERLAPS)) PRIMARY INDEX (eid)"
         )
-        assert_structured(derived)
         self.assertIsInstance(derived.this.expressions[3], exp.DerivedPeriod)
         primary_key = derived.this.expressions[4]
         self.assertIsInstance(primary_key, exp.PrimaryKey)
@@ -412,14 +490,12 @@ class TestTeradata(Validator):
         sequenced = self.validate_identity(
             "CREATE TABLE t (id INT NOT NULL, CONSTRAINT pk SEQUENCED VALIDTIME PRIMARY KEY (id))"
         )
-        assert_structured(sequenced)
         self.assertIsInstance(sequenced.this.expressions[1].expressions[0], exp.TemporalConstraint)
 
         self.validate_identity("CREATE TABLE t (id INT NOT NULL, CURRENT VALIDTIME UNIQUE (id))")
         unique = self.validate_identity(
             "CREATE TABLE t (id INT NOT NULL, UNIQUE (id WITHOUT OVERLAPS))"
         )
-        assert_structured(unique)
         self.assertIsInstance(unique.this.expressions[1].this.expressions[0], exp.WithoutOverlaps)
         self.validate_identity(
             "CREATE TABLE t (id INT NOT NULL, SEQUENCED VALIDTIME UNIQUE (id WITHOUT OVERLAPS))"
@@ -439,7 +515,6 @@ class TestTeradata(Validator):
         added = self.validate_identity(
             "ALTER TABLE t ADD job_duration PERIOD(DATE) NOT NULL AS VALIDTIME"
         )
-        assert_structured(added)
         self.assertIsInstance(added, exp.Alter)
         self.assertNotIn("COLUMN", added.sql(dialect="teradata"))
 
@@ -452,12 +527,7 @@ class TestTeradata(Validator):
         )
 
     def test_structured_statements(self):
-        def structured(sql, node_type, write_sql=None):
-            expression = self.validate_identity(sql, write_sql)
-            self.assertNotIsInstance(expression, exp.Command)
-            self.assertIsNone(expression.find(exp.Command))
-            self.assertIsInstance(expression, node_type)
-            return expression
+        structured = self.structured_statement
 
         structured("SELECT CAST(1 AS BYTEINT)", exp.Select)
         structured("SELECT CAST(1 AS BYTE(8))", exp.Select)
@@ -561,11 +631,7 @@ class TestTeradata(Validator):
         structured("= 2", exp.Bteq)
 
     def test_plan_implementation(self):
-        def structured(sql, node_type):
-            expression = self.validate_identity(sql)
-            self.assertNotIsInstance(expression, exp.Command)
-            self.assertIsInstance(expression, node_type)
-            return expression
+        structured = self.structured_statement
 
         structured("CREATE TABLE t (a INT) NO FALLBACK", exp.Create)
         structured("REPLACE MACRO m AS (SELECT 1;)", exp.TeradataDdl)
