@@ -2240,7 +2240,8 @@ class Generator:
         for_or_in = f" {for_or_in}" if for_or_in else ""
         lock_type = expression.args.get("lock_type")
         override = " OVERRIDE" if expression.args.get("override") else ""
-        return f"LOCKING {kind}{this}{for_or_in} {lock_type}{override}"
+        nowait = " NOWAIT" if expression.args.get("nowait") else ""
+        return f"LOCKING {kind}{this}{for_or_in} {lock_type}{override}{nowait}"
 
     def withdataproperty_sql(self, expression: exp.WithDataProperty) -> str:
         data_sql = f"WITH {'NO ' if expression.args.get('no') else ''}DATA"

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import typing as t
+
 from sqlglot import tokens
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.generators.teradata import TeradataGenerator
@@ -49,13 +51,11 @@ class Teradata(Dialect):
             **tokens.Tokenizer.KEYWORDS,
             "**": TokenType.DSTAR,
             "^=": TokenType.NEQ,
-            "BYTEINT": TokenType.SMALLINT,
-            "COLLECT": TokenType.COMMAND,
+            "BLOB": TokenType.BLOB,
             "DEL": TokenType.DELETE,
             "EQ": TokenType.EQ,
             "GE": TokenType.GTE,
             "GT": TokenType.GT,
-            "HELP": TokenType.COMMAND,
             "INS": TokenType.INSERT,
             "LE": TokenType.LTE,
             "LOCKING": TokenType.LOCK,
@@ -70,6 +70,12 @@ class Teradata(Dialect):
             "TOP": TokenType.TOP,
             "UPD": TokenType.UPDATE,
         }
+        # BYTE, BYTEINT, NUMBER, and CLOB stay as their own type names.
+        for keyword in ("BYTE", "BYTEINT", "CLOB", "NUMBER"):
+            KEYWORDS.pop(keyword, None)
+
+        # Keep the following tokens, but do not swallow the rest of the statement.
+        COMMANDS: t.ClassVar[set[TokenType]] = set()
         KEYWORDS.pop("/*+")
 
         # Teradata does not support % as a modulo operator

@@ -80,6 +80,8 @@ class Delete(Expression, DML):
         "tables": False,  # Multiple-Table Syntax (MySQL)
         "cluster": False,  # Clickhouse
         "hint": False,
+        "all": False,
+        "target_kind": False,
     }
 
     def delete(

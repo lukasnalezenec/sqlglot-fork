@@ -25,6 +25,7 @@ from sqlglot.expressions.aggregate import *  # noqa: F401,F403
 from sqlglot.expressions.array import *  # noqa: F401,F403
 from sqlglot.expressions.json import *  # noqa: F401,F403
 from sqlglot.expressions.functions import *  # noqa: F401,F403
+from sqlglot.expressions.teradata import *  # noqa: F401,F403
 from sqlglot.expressions.builders import *  # noqa: F401,F403
 
 # Explicitly import private helpers (not exported by star imports)

@@ -36,9 +36,7 @@ class TestTeradata(Validator):
         self.validate_identity("SELECT X'1D'", "SELECT X'1D'")
         self.validate_identity("SELECT x'1d'", "SELECT X'1d'")
 
-        self.validate_identity(
-            "RENAME TABLE emp TO employee", check_command_warning=True
-        ).assert_is(exp.Command)
+        self.validate_identity("RENAME TABLE emp TO employee").assert_is(exp.RenameStatement)
 
     def test_translate(self):
         self.validate_identity("TRANSLATE(x USING LATIN_TO_UNICODE)")
@@ -75,12 +73,14 @@ class TestTeradata(Validator):
         )
 
     def test_statistics(self):
-        self.validate_identity("COLLECT STATISTICS ON tbl INDEX(col)", check_command_warning=True)
-        self.validate_identity("COLLECT STATS ON tbl COLUMNS(col)", check_command_warning=True)
-        self.validate_identity("COLLECT STATS COLUMNS(col) ON tbl", check_command_warning=True)
-        self.validate_identity("HELP STATISTICS personel.employee", check_command_warning=True)
-        self.validate_identity(
-            "HELP STATISTICS personnel.employee FROM my_qcd", check_command_warning=True
+        self.validate_identity("COLLECT STATISTICS ON tbl INDEX(col)").assert_is(
+            exp.CollectStatistics
+        )
+        self.validate_identity("COLLECT STATS ON tbl COLUMNS(col)").assert_is(exp.CollectStatistics)
+        self.validate_identity("COLLECT STATS COLUMNS(col) ON tbl").assert_is(exp.CollectStatistics)
+        self.validate_identity("HELP STATISTICS personel.employee").assert_is(exp.HelpStatement)
+        self.validate_identity("HELP STATISTICS personnel.employee FROM my_qcd").assert_is(
+            exp.HelpStatement
         )
 
     def test_create(self):
@@ -303,30 +303,30 @@ class TestTeradata(Validator):
             },
         )
         self.validate_all(
-            "SELECT (90 * INTERVAL '1' DAY)",
+            "SELECT INTERVAL '1' QUARTER",
             read={
-                "teradata": "SELECT (90 * INTERVAL '1' DAY)",
+                "teradata": "SELECT INTERVAL '1' QUARTER",
                 "snowflake": "SELECT INTERVAL '1' QUARTER",
             },
         )
         self.validate_all(
-            "SELECT (7 * INTERVAL '1' DAY)",
+            "SELECT INTERVAL '1' WEEK",
             read={
-                "teradata": "SELECT (7 * INTERVAL '1' DAY)",
+                "teradata": "SELECT INTERVAL '1' WEEK",
                 "snowflake": "SELECT INTERVAL '1' WEEK",
             },
         )
         self.validate_all(
-            "SELECT '2023-01-01' + (90 * INTERVAL '5' DAY)",
+            "SELECT '2023-01-01' + INTERVAL '5' QUARTER",
             read={
-                "teradata": "SELECT '2023-01-01' + (90 * INTERVAL '5' DAY)",
+                "teradata": "SELECT '2023-01-01' + INTERVAL '5' QUARTER",
                 "snowflake": "SELECT DATEADD(QUARTER, 5, '2023-01-01')",
             },
         )
         self.validate_all(
-            "SELECT '2023-01-01' + (7 * INTERVAL '5' DAY)",
+            "SELECT '2023-01-01' + INTERVAL '5' WEEK",
             read={
-                "teradata": "SELECT '2023-01-01' + (7 * INTERVAL '5' DAY)",
+                "teradata": "SELECT '2023-01-01' + INTERVAL '5' WEEK",
                 "snowflake": "SELECT DATEADD(WEEK, 5, '2023-01-01')",
             },
         )
@@ -450,3 +450,112 @@ class TestTeradata(Validator):
         self.validate_identity(
             "ALTER TABLE t ADD CONSTRAINT pk SEQUENCED VALIDTIME PRIMARY KEY (id)"
         )
+
+    def test_structured_statements(self):
+        def structured(sql, node_type, write_sql=None):
+            expression = self.validate_identity(sql, write_sql)
+            self.assertNotIsInstance(expression, exp.Command)
+            self.assertIsNone(expression.find(exp.Command))
+            self.assertIsInstance(expression, node_type)
+            return expression
+
+        structured("SELECT CAST(1 AS BYTEINT)", exp.Select)
+        structured("SELECT CAST(1 AS BYTE(8))", exp.Select)
+        structured("SELECT CAST(1 AS NUMBER(10, 2))", exp.Select)
+        structured("SELECT CAST(1 AS BLOB)", exp.Select)
+        structured("SELECT CAST(1 AS CLOB)", exp.Select)
+        structured("SELECT CAST(1 AS JSON(100))", exp.Select)
+        structured("SELECT CAST(1 AS TIME(6) WITH TIME ZONE)", exp.Select)
+        structured("SELECT CAST(1 AS LONG VARCHAR)", exp.Select)
+        structured("CREATE TABLE t (a DATASET STORAGE FORMAT AVRO)", exp.Create)
+        structured(
+            "CREATE TABLE t (a INTEGER ARRAY[10])",
+            exp.Create,
+            "CREATE TABLE t (a INT ARRAY[10])",
+        )
+        structured("SELECT CURRENT_TIME", exp.Select)
+        structured("SELECT CURRENT_TIME(6)", exp.Select)
+        structured("SELECT INTERVAL '1' WEEK", exp.Select)
+        structured("SELECT INTERVAL '1' QUARTER", exp.Select)
+        structured(
+            "CREATE SET TABLE t, NO PRIMARY INDEX (a INT)",
+            exp.Create,
+            "CREATE SET TABLE t (a INT) NO PRIMARY INDEX",
+        )
+        structured("DELETE t ALL", exp.Delete)
+        structured("DELETE DATABASE db", exp.Delete)
+        structured("DELETE t ALL FROM t WHERE a = 1", exp.Delete)
+        structured("UPDATE t FROM s SET a = 1", exp.Update)
+        structured(
+            "UPDATE t SET a = 1 ELSE INSERT INTO t (a) VALUES (1)",
+            exp.Upsert,
+        )
+        structured("INSERT INTO t (a) VALUES (1) LOGGING ERRORS", exp.LoggingErrors)
+        structured("SELECT NORMALIZE a, p", exp.Select)
+        structured("SELECT NORMALIZE ON OVERLAPS a, p", exp.Select)
+        structured("SELECT AND CONSUME TOP 1 * FROM q", exp.Select)
+        structured("SELECT BEGIN(p), END(p)", exp.Select)
+        structured("SELECT NEW JSON('{}')", exp.Select)
+        structured("SELECT p CONTAINS d", exp.Select)
+        structured("SELECT p IMMEDIATELY PRECEDES d", exp.Select)
+        structured("SELECT CASE_N(a = 1, NO CASE, UNKNOWN)", exp.Select)
+        structured("SELECT a (NAMED alias)", exp.Select)
+        structured("SELECT a (TITLE 'ttl')", exp.Select)
+        structured("SELECT * FROM t SAMPLE WHEN a > 1", exp.Select)
+        structured("SELECT * FROM t SAMPLE WITH REPLACEMENT 5", exp.Select)
+        structured("SELECT SUM(a) OVER (ORDER BY b RESET WHEN c = 1)", exp.Select)
+        structured("SELECT a FROM t GROUP BY TIME (MINUTES(5))", exp.Select)
+        structured("SELECT SUM(sal) FROM t GROUP BY dept WITH SUM(sal) BY dept", exp.Select)
+        structured("VALIDTIME SELECT a FROM t", exp.TemporalQuery)
+        structured("SEQUENCED VALIDTIME SELECT a FROM t", exp.TemporalQuery)
+        structured("SELECT * FROM t EXPAND ON pd AS x BY INTERVAL '1' DAY", exp.Select)
+        structured(
+            "SELECT * FROM READ_NOS(ON (SELECT 1) USING (a = 1))",
+            exp.Select,
+        )
+        structured(
+            "SELECT * FROM STRTOK_SPLIT_TO_TABLE(ON t USING (a) RETURNS (b INT))",
+            exp.Select,
+        )
+        structured("BEGIN TRANSACTION", exp.TeradataTransaction)
+        structured("END TRANSACTION", exp.TeradataTransaction)
+        structured("BT", exp.TeradataTransaction)
+        structured("ET", exp.TeradataTransaction)
+        structured("BEGIN DECLARE a INT; SELECT a; END", exp.BeginEnd)
+        structured("CREATE PROCEDURE p() BEGIN END", exp.Create)
+        structured("CREATE FUNCTION f() DETERMINISTIC RETURN a", exp.Create)
+        structured("CREATE MACRO m AS (SELECT 1;)", exp.TeradataDdl)
+        structured("CREATE DATABASE db AS PERM = 1000000", exp.TeradataDdl)
+        structured("CREATE DATABASE db FROM sysdba AS PERM = 1000000", exp.TeradataDdl)
+        structured("CREATE USER u AS PERM = 1", exp.TeradataDdl)
+        structured("CREATE ROLE r", exp.TeradataDdl)
+        structured("CREATE INDEX idx (a) ON t ORDER BY VALUES", exp.TeradataDdl)
+        structured("CREATE HASH INDEX h (a) ON t", exp.TeradataDdl)
+        structured("CREATE JOIN INDEX j AS SELECT a FROM t", exp.TeradataDdl)
+        structured("CREATE TABLE q, QUEUE (a INT)", exp.Create)
+        structured("CREATE TABLE t (a INT WITH DEFAULT)", exp.Create)
+        structured("DROP STATISTICS ON t", exp.TeradataDdl)
+        structured("DROP MACRO m", exp.Drop)
+        structured("ALTER TABLE t, FALLBACK", exp.Alter)
+        structured("USING (a INT) INSERT INTO t (a) VALUES (a)", exp.UsingModifier)
+        structured("ABORT 'msg' WHERE a = 1", exp.AbortStatement)
+        structured(
+            "LOCKING ROW FOR ACCESS NOWAIT UPDATE t SET a = 1",
+            exp.LockingStatement,
+        )
+        structured("EXPLAIN SELECT 1", exp.ExplainStatement)
+        structured("EXPLAIN IN XML SELECT 1", exp.ExplainStatement)
+        structured("SHOW TABLE t", exp.DiagnosticStatement)
+        structured("CALL p(1)", exp.CallStatement)
+        structured("EXECUTE m", exp.ExecuteStatement)
+        structured("GIVE db TO u", exp.GiveStatement)
+        structured("MODIFY USER u AS PASSWORD = pw", exp.ModifyStatement)
+        structured("CHECKPOINT db", exp.CheckpointStatement)
+        structured("ECHO '.SET WIDTH 80'", exp.EchoStatement)
+        structured("DIAGNOSTIC HELPSTATS ON FOR SESSION", exp.DiagnosticStatement)
+        structured("LOGGING ONLINE ARCHIVE ON FOR t", exp.DiagnosticStatement)
+        structured(".LOGON tdpid/user,password", exp.Bteq)
+        structured(".SET WIDTH 80", exp.Bteq)
+        structured(".IF ERRORCODE > 0 THEN .GOTO fail", exp.Bteq)
+        structured(".QUIT", exp.Bteq)
+        structured("= 2", exp.Bteq)

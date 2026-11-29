@@ -270,6 +270,7 @@ class LockingProperty(Property):
         "for_or_in": False,
         "lock_type": True,
         "override": False,
+        "nowait": False,
     }
 
 

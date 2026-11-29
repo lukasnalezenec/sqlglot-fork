@@ -61,10 +61,14 @@ class TeradataGenerator(generator.Generator):
         exp.DType.GEOMETRY: "ST_GEOMETRY",
         exp.DType.DOUBLE: "DOUBLE PRECISION",
         exp.DType.TIMESTAMPTZ: "TIMESTAMP",
+        exp.DType.TIMETZ: "TIME",
+        exp.DType.BLOB: "BLOB",
     }
 
     PROPERTIES_LOCATION = {
         **generator.Generator.PROPERTIES_LOCATION,
+        exp.QueueProperty: exp.Properties.Location.POST_NAME,
+        exp.DeterministicProperty: exp.Properties.Location.POST_SCHEMA,
         exp.OnCommitProperty: exp.Properties.Location.POST_INDEX,
         exp.PartitionedByProperty: exp.Properties.Location.POST_EXPRESSION,
         exp.StabilityProperty: exp.Properties.Location.POST_CREATE,
@@ -108,13 +112,6 @@ class TeradataGenerator(generator.Generator):
 
     def trycast_sql(self, expression: exp.TryCast) -> str:
         return self.cast_sql(expression, safe_prefix="TRY")
-
-    def tablesample_sql(
-        self,
-        expression: exp.TableSample,
-        tablesample_keyword: str | None = None,
-    ) -> str:
-        return f"{self.sql(expression, 'this')} SAMPLE {self.expressions(expression)}"
 
     def partitionedbyproperty_sql(self, expression: exp.PartitionedByProperty) -> str:
         return f"PARTITION BY {self.sql(expression, 'this')}"
@@ -170,15 +167,345 @@ class TeradataGenerator(generator.Generator):
         return self.sql(exp.cast(to_char, exp.DType.INT))
 
     def interval_sql(self, expression: exp.Interval) -> str:
-        multiplier = 0
-        unit = expression.text("unit")
-
-        if unit.startswith("WEEK"):
-            multiplier = 7
-        elif unit.startswith("QUARTER"):
-            multiplier = 90
-
-        if multiplier:
-            return f"({multiplier} * {super().interval_sql(exp.Interval(this=expression.this, unit=exp.var('DAY')))})"
-
         return super().interval_sql(expression)
+
+    def datatype_sql(self, expression: exp.DataType) -> str:
+        if (
+            expression.this == exp.DType.ARRAY
+            and expression.args.get("values")
+            and expression.expressions
+        ):
+            inner = self.sql(expression.expressions[0])
+            values = self.expressions(expression, key="values", flat=True)
+            return f"{inner} ARRAY[{values}]"
+        if expression.this == exp.DType.USERDEFINED and expression.args.get("kind") == "DATASET":
+            storage = self.expressions(expression, flat=True)
+            storage = f" STORAGE FORMAT {storage}" if storage else ""
+            return f"DATASET{storage}"
+        return super().datatype_sql(expression)
+
+    def currenttime_sql(self, expression: exp.CurrentTime) -> str:
+        precision = self.sql(expression, "this")
+        return f"CURRENT_TIME({precision})" if precision else "CURRENT_TIME"
+
+    def create_sql(self, expression: exp.Create) -> str:
+        sql = super().create_sql(expression)
+        kind = str(expression.args.get("kind") or "").upper()
+        if kind in ("PROCEDURE", "FUNCTION"):
+            sql = sql.replace(" AS BEGIN", " BEGIN", 1).replace(" AS RETURN", " RETURN", 1)
+        return sql
+
+    def select_sql(self, expression: exp.Select) -> str:
+        sql = super().select_sql(expression)
+        extra = []
+        if expression.args.get("consume"):
+            extra.append("AND CONSUME")
+        normalize = expression.args.get("normalize")
+        if normalize:
+            extra.append(self.sql(normalize))
+        if not extra:
+            return sql
+        marker = "SELECT"
+        index = sql.rfind(marker) if expression.args.get("with_") else sql.find(marker)
+        if index < 0:
+            return sql
+        at = index + len(marker)
+        return f"{sql[:at]} {' '.join(extra)}{sql[at:]}"
+
+    def delete_sql(self, expression: exp.Delete) -> str:
+        kind = expression.args.get("target_kind")
+        if kind:
+            return f"DELETE {kind} {self.sql(expression, 'this')}"
+        if expression.args.get("all"):
+            this = self.sql(expression, "this") or self.expressions(
+                expression, key="tables", flat=True
+            )
+            where = self.sql(expression, "where")
+            using = expression.args.get("using")
+            if isinstance(using, list):
+                from_ = ", ".join(self.sql(item) for item in using)
+            else:
+                from_ = self.sql(expression, "using")
+            from_sql = f" FROM {from_}" if from_ else ""
+            return f"DELETE {this} ALL{from_sql}{where}"
+        return super().delete_sql(expression)
+
+    def group_sql(self, expression: exp.Group) -> str:
+        sql = super().group_sql(expression)
+        time = self.sql(expression, "time")
+        report = self.sql(expression, "with_")
+        if time:
+            sql = f" GROUP BY {time}"
+        if report:
+            sql = f"{sql} {report}"
+        return sql
+
+    def window_sql(self, expression: exp.Window) -> str:
+        sql = super().window_sql(expression)
+        reset = self.sql(expression, "reset")
+        if reset and sql.endswith(")"):
+            sql = f"{sql[:-1]} RESET WHEN {reset})"
+        return sql
+
+    def index_sql(self, expression: exp.Index) -> str:
+        if not expression.args.get("table"):
+            sql = super().index_sql(expression)
+        else:
+            unique = "UNIQUE " if expression.args.get("unique") else ""
+            primary = "PRIMARY " if expression.args.get("primary") else ""
+            name = self.sql(expression, "this")
+            name = f"{name} " if name else ""
+            params = self.sql(expression, "params")
+            params = f"{params} " if params else ""
+            table = self.sql(expression, "table")
+            sql = f"{unique}{primary}INDEX {name}{params}ON {table}"
+        order = self.sql(expression, "order")
+        return f"{sql} {order}" if order else sql
+
+    def tablesample_sql(
+        self,
+        expression: exp.TableSample,
+        tablesample_keyword: str | None = None,
+    ) -> str:
+        method = expression.text("method")
+        values = self.expressions(expression)
+        if method == "WHEN":
+            return f"{self.sql(expression, 'this')} SAMPLE WHEN {values}"
+        if method:
+            return f"{self.sql(expression, 'this')} SAMPLE {method} {values}"
+        return f"{self.sql(expression, 'this')} SAMPLE {values}"
+
+    def periodbound_sql(self, expression: exp.PeriodBound) -> str:
+        return self.func(expression.text("this"), expression.expression)
+
+    def normalizeclause_sql(self, expression: exp.NormalizeClause) -> str:
+        on = expression.text("this")
+        return f"NORMALIZE ON {on}" if on else "NORMALIZE"
+
+    def temporalquery_sql(self, expression: exp.TemporalQuery) -> str:
+        qualifiers = self.expressions(expression, flat=True, sep=" AND ")
+        as_of = self.sql(expression, "as_of")
+        as_of = f" AS OF {as_of}" if as_of else ""
+        period = self.sql(expression, "expression")
+        period = f" PERIOD {period}" if period else ""
+        return f"{qualifiers}{as_of}{period} {self.sql(expression, 'this')}"
+
+    def temporaltable_sql(self, expression: exp.TemporalTable) -> str:
+        return f"{self.sql(expression, 'this')} {expression.text('kind')} AS OF {self.sql(expression, 'expression')}"
+
+    def expand_sql(self, expression: exp.Expand) -> str:
+        alias = self.sql(expression, "alias")
+        alias = f" AS {alias}" if alias else ""
+        anchor = " ANCHOR" if expression.args.get("anchor") else ""
+        by = self.sql(expression, "by")
+        by = f" BY {by}" if by else ""
+        return f"{self.sql(expression, 'this')} EXPAND ON {self.sql(expression, 'expression')}{alias}{anchor}{by}"
+
+    def periodpredicate_sql(self, expression: exp.PeriodPredicate) -> str:
+        return f"{self.sql(expression, 'this')} {expression.text('kind')} {self.sql(expression, 'expression')}"
+
+    def casen_sql(self, expression: exp.CaseN) -> str:
+        args = self.expressions(expression, flat=True)
+        if expression.args.get("no_case"):
+            args = f"{args}, NO CASE" if args else "NO CASE"
+        if expression.args.get("unknown"):
+            args = f"{args}, UNKNOWN" if args else "UNKNOWN"
+        return f"CASE_N({args})"
+
+    def columnphrase_sql(self, expression: exp.ColumnPhrase) -> str:
+        return f"{self.sql(expression, 'this')} ({expression.text('kind')} {self.sql(expression, 'expression')})"
+
+    def groupbytime_sql(self, expression: exp.GroupByTime) -> str:
+        return f"TIME ({self.sql(expression, 'this')})"
+
+    def reportwith_sql(self, expression: exp.ReportWith) -> str:
+        by = self.expressions(expression, flat=True)
+        by = f" BY {by}" if by else ""
+        return f"WITH {self.sql(expression, 'this')}{by}"
+
+    def abortstatement_sql(self, expression: exp.AbortStatement) -> str:
+        message = self.sql(expression, "this")
+        message = f" {message}" if message else ""
+        where = self.sql(expression, "where")
+        return f"ABORT{message}{where}"
+
+    def usingmodifier_sql(self, expression: exp.UsingModifier) -> str:
+        params = self.expressions(expression, flat=True)
+        return f"USING ({params}) {self.sql(expression, 'this')}"
+
+    def givestatement_sql(self, expression: exp.GiveStatement) -> str:
+        return f"GIVE {self.sql(expression, 'this')} TO {self.sql(expression, 'expression')}"
+
+    def modifystatement_sql(self, expression: exp.ModifyStatement) -> str:
+        prefix = expression.text("prefix")
+        options = self.expressions(expression, flat=True)
+        tail = " ".join(part for part in (prefix, options) if part)
+        tail = f" {tail}" if tail else ""
+        return f"MODIFY {expression.text('kind')} {self.sql(expression, 'this')}{tail}"
+
+    def collectstatistics_sql(self, expression: exp.CollectStatistics) -> str:
+        kind = expression.text("kind") or "STATISTICS"
+        on = self.sql(expression, "on")
+        on = f" ON {on}" if on else ""
+        columns = self.sql(expression, "this")
+        columns = f" {columns}" if columns else ""
+        body = f"{columns}{on}" if expression.args.get("leading") else f"{on}{columns}"
+        return f"COLLECT {kind}{body}"
+
+    def helpstatement_sql(self, expression: exp.HelpStatement) -> str:
+        target = self.sql(expression, "expression")
+        target = f" {target}" if target else ""
+        source = self.sql(expression, "from_")
+        source = f" FROM {source}" if source else ""
+        return f"HELP {expression.text('this')}{target}{source}"
+
+    def explainstatement_sql(self, expression: exp.ExplainStatement) -> str:
+        fmt = expression.text("format")
+        fmt = f" {fmt}" if fmt else ""
+        return f"EXPLAIN{fmt} {self.sql(expression, 'this')}"
+
+    def renamestatement_sql(self, expression: exp.RenameStatement) -> str:
+        kind = expression.text("kind")
+        kind = f"{kind} " if kind else ""
+        return (
+            f"RENAME {kind}{self.sql(expression, 'this')} TO {self.sql(expression, 'expression')}"
+        )
+
+    def callstatement_sql(self, expression: exp.CallStatement) -> str:
+        args = self.expressions(expression, flat=True)
+        return f"CALL {self.sql(expression, 'this')}({args})"
+
+    def executestatement_sql(self, expression: exp.ExecuteStatement) -> str:
+        args = self.expressions(expression, flat=True)
+        args = f"({args})" if args else ""
+        return f"{expression.text('kind')} {self.sql(expression, 'this')}{args}"
+
+    def checkpointstatement_sql(self, expression: exp.CheckpointStatement) -> str:
+        name = self.sql(expression, "expression")
+        name = f" {name}" if name else ""
+        return f"CHECKPOINT {self.sql(expression, 'this')}{name}"
+
+    def teradatatransaction_sql(self, expression: exp.TeradataTransaction) -> str:
+        return expression.text("this")
+
+    def bteq_sql(self, expression: exp.Bteq) -> str:
+        name = expression.text("this")
+        if name == "IF":
+            action = self.expressions(expression, flat=True)
+            return f".IF {self.sql(expression, 'expression')} THEN {action}"
+        if name == "=":
+            return f"= {self.expressions(expression, flat=True)}"
+        args = self.expressions(expression, flat=True, sep=" ")
+        args = f" {args}" if args else ""
+        return f".{name}{args}"
+
+    def tableoperator_sql(self, expression: exp.TableOperator) -> str:
+        parts = []
+        on = self.sql(expression, "expression")
+        if on:
+            parts.append(f"ON {on}")
+        using = self.sql(expression, "using")
+        if using:
+            if not using.startswith("("):
+                using = f"({using})"
+            parts.append(f"USING {using}")
+        args = self.expressions(expression, flat=True)
+        if args:
+            parts.append(args)
+        returns = self.sql(expression, "returns")
+        if returns:
+            if not returns.startswith("("):
+                returns = f"({returns})"
+            parts.append(f"RETURNS {returns}")
+        return f"{expression.text('this')}({' '.join(parts)})"
+
+    def newjson_sql(self, expression: exp.NewJson) -> str:
+        return f"NEW JSON({self.sql(expression, 'this')})"
+
+    def upsert_sql(self, expression: exp.Upsert) -> str:
+        return f"{self.sql(expression, 'this')} ELSE {self.sql(expression, 'expression')}"
+
+    def loggingerrors_sql(self, expression: exp.LoggingErrors) -> str:
+        return f"{self.sql(expression, 'this')} LOGGING ERRORS"
+
+    def queueproperty_sql(self, expression: exp.QueueProperty) -> str:
+        return "QUEUE"
+
+    def withdefaultcolumnconstraint_sql(self, expression: exp.WithDefaultColumnConstraint) -> str:
+        return "WITH DEFAULT"
+
+    def teradataddl_sql(self, expression: exp.TeradataDdl) -> str:
+        replace = "OR REPLACE " if expression.args.get("replace") else ""
+        kind = expression.text("kind")
+        body_expr = expression.expression
+        if isinstance(body_expr, exp.Select):
+            name = self.sql(expression, "this")
+            return f"{replace}{kind} {name} AS {self.sql(body_expr)}"
+        if isinstance(body_expr, exp.Index):
+            label = kind.removeprefix("CREATE ").removeprefix("UNIQUE ")
+            unique = "UNIQUE" if body_expr.args.get("unique") else ""
+            parts = [
+                f"{replace}CREATE",
+                unique,
+                label,
+                self.sql(body_expr, "this"),
+                self.sql(body_expr, "params"),
+                f"ON {self.sql(body_expr, 'table')}" if body_expr.args.get("table") else "",
+                f"ORDER BY {self.sql(body_expr, 'order')}" if body_expr.args.get("order") else "",
+            ]
+            return " ".join(part for part in parts if part)
+        if kind == "CREATE MACRO":
+            name = self.sql(expression, "this")
+            params = self.expressions(expression, flat=True)
+            params = f" ({params})" if params else ""
+            body = expression.expression
+            statements = self.expressions(body, sep="; ") if body else ""
+            return f"{replace}CREATE MACRO {name}{params} AS ({statements};)"
+        name = self.sql(expression, "this")
+        name = f" {name}" if name else ""
+        prefix = expression.text("prefix")
+        options = self.expressions(expression, flat=True)
+        if prefix == "FROM":
+            source = self.sql(expression, "expression")
+            options = f" AS {options}" if options else ""
+            return f"{replace}{kind}{name} FROM {source}{options}"
+        if prefix == "ON":
+            return f"{kind} ON {self.sql(expression, 'this')}"
+        if prefix == "AS":
+            options = f" AS {options}" if options else ""
+        elif prefix:
+            options = f" {prefix}{options}"
+        elif options:
+            options = f" {options}"
+        body = self.sql(expression, "expression")
+        body = f" {body}" if body else ""
+        return f"{replace}{kind}{name}{options}{body}"
+
+    def echostatement_sql(self, expression: exp.EchoStatement) -> str:
+        return f"ECHO {self.sql(expression, 'this')}"
+
+    def alter_sql(self, expression: exp.Alter) -> str:
+        actions = expression.args.get("actions") or []
+        if len(actions) == 1 and isinstance(actions[0], exp.FallbackAction):
+            return f"ALTER {expression.args.get('kind')} {self.sql(expression, 'this')}, FALLBACK"
+        return super().alter_sql(expression)
+
+    def splbody_sql(self, expression: exp.SplBody) -> str:
+        body = self.expressions(expression, sep="; ", flat=True)
+        return f"{body}; END" if body else "END"
+
+    def beginend_sql(self, expression: exp.BeginEnd) -> str:
+        body = self.expressions(expression, sep="; ", flat=True)
+        body = f" {body};" if body else ""
+        return f"BEGIN{body} END"
+
+    def fallbackaction_sql(self, expression: exp.FallbackAction) -> str:
+        return ", FALLBACK"
+
+    def deterministicproperty_sql(self, expression: exp.DeterministicProperty) -> str:
+        return "DETERMINISTIC"
+
+    def diagnosticstatement_sql(self, expression: exp.DiagnosticStatement) -> str:
+        rest = self.expressions(expression, flat=True, sep=" ")
+        rest = f" {rest}" if rest else ""
+        return f"{expression.text('this')}{rest}"

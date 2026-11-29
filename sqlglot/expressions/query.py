@@ -563,6 +563,7 @@ class Index(Expression):
         "primary": False,
         "amp": False,  # teradata
         "params": False,
+        "order": False,
     }
 
 
@@ -628,6 +629,8 @@ class Group(Expression):
         "rollup": False,
         "totals": False,
         "all": False,
+        "time": False,
+        "with_": False,
     }
 
 
@@ -1136,6 +1139,8 @@ class Select(Expression, Query):
         "from_": False,
         "operation_modifiers": False,
         "exclude": False,
+        "normalize": False,
+        "consume": False,
         **QUERY_MODIFIERS,
     }
 
@@ -1854,6 +1859,7 @@ class Window(Expression, Condition):
         "alias": False,
         "over": False,
         "first": False,
+        "reset": False,
     }
 
 

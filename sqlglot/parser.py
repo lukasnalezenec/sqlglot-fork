@@ -2762,6 +2762,7 @@ class Parser:
 
     def _parse_property_before(self) -> exp.Expr | list[exp.Expr] | None:
         # only used for teradata currently
+        index = self._index
         self._match(TokenType.COMMA)
 
         kwargs = {
@@ -2783,6 +2784,7 @@ class Parser:
             except TypeError:
                 self.raise_error(f"Cannot parse property '{self._prev.text}'")
 
+        self._retreat(index)
         return None
 
     def _parse_wrapped_properties(self) -> list[exp.Expr | list[exp.Expr]]:
@@ -3882,6 +3884,7 @@ class Parser:
             comments = self._prev_comments
 
             hint = self._parse_hint()
+            consume = self._parse_select_consume()
 
             if self._next and not self._next.token_type == TokenType.DOT:
                 all_ = self._match(TokenType.ALL)
@@ -3928,7 +3931,10 @@ class Parser:
             if all_ and distinct:
                 self.raise_error("Cannot specify both ALL and DISTINCT after SELECT")
 
+            normalize = self._parse_normalize_clause()
             projections, exclude = self._parse_projections()
+            if not normalize:
+                normalize = self._parse_normalize_clause()
 
             this = self.expression(
                 exp.Select(
@@ -3939,6 +3945,8 @@ class Parser:
                     limit=limit,
                     exclude=exclude,
                     operation_modifiers=operation_modifiers or None,
+                    consume=consume,
+                    normalize=normalize,
                 )
             )
             this.comments = comments
@@ -8394,6 +8402,7 @@ class Parser:
         else:
             spec = None
 
+        reset = self._parse_window_reset()
         self._match_r_paren()
 
         window = self.expression(
@@ -8405,6 +8414,7 @@ class Parser:
                 alias=window_alias,
                 over=over,
                 first=first,
+                reset=reset,
             ),
             comments=comments,
         )
@@ -8414,6 +8424,15 @@ class Parser:
             return self._parse_window(window, alias=alias)
 
         return window
+
+    def _parse_window_reset(self) -> exp.Expr | None:
+        return None
+
+    def _parse_select_consume(self) -> bool | None:
+        return None
+
+    def _parse_normalize_clause(self) -> exp.Expr | None:
+        return None
 
     def _parse_partition_and_order(
         self,
