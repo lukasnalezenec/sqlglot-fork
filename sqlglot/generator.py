@@ -1250,6 +1250,29 @@ class Generator:
     ) -> str:
         return f"PERIOD FOR SYSTEM_TIME ({self.sql(expression, 'this')}, {self.sql(expression, 'expression')})"
 
+    def temporalcolumnconstraint_sql(self, expression: exp.TemporalColumnConstraint) -> str:
+        return f"AS {expression.text('this')}"
+
+    def derivedperiod_sql(self, expression: exp.DerivedPeriod) -> str:
+        kind = expression.text("kind")
+        kind_sql = f" AS {kind}" if kind else ""
+        return (
+            f"PERIOD FOR {self.sql(expression, 'this')} "
+            f"({self.sql(expression, 'expression')}, {self.sql(expression, 'end')}){kind_sql}"
+        )
+
+    def temporalqualifier_sql(self, expression: exp.TemporalQualifier) -> str:
+        kind = expression.text("kind")
+        dimension = expression.text("this")
+        return f"{kind} {dimension}" if kind else dimension
+
+    def temporalconstraint_sql(self, expression: exp.TemporalConstraint) -> str:
+        qualifiers = self.expressions(expression, flat=True, sep=" AND ")
+        return f"{qualifiers} {self.sql(expression, 'this')}"
+
+    def withoutoverlaps_sql(self, expression: exp.WithoutOverlaps) -> str:
+        return f"{self.sql(expression, 'this')} WITHOUT OVERLAPS"
+
     def notnullcolumnconstraint_sql(self, expression: exp.NotNullColumnConstraint) -> str:
         return f"{'' if expression.args.get('allow_null') else 'NOT '}NULL"
 

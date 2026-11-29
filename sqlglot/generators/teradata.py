@@ -39,6 +39,8 @@ def _date_add_sql(
 class TeradataGenerator(generator.Generator):
     SELECT_KINDS: tuple[str, ...] = ()
     TRY_SUPPORTED = False
+    # Teradata ALTER TABLE ADD does not take the COLUMN keyword.
+    ALTER_TABLE_INCLUDE_COLUMN_KEYWORD = False
     SUPPORTS_UESCAPE = False
     SUPPORTS_DECODE_CASE = False
 

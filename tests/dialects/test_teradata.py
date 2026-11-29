@@ -367,3 +367,86 @@ class TestTeradata(Validator):
             "SET QUERY_BAND = 'NONE' FOR SESSION"
         )  # quoted NONE should remain quoted
         self.validate_identity("SET QUERY_BAND = '' FOR SESSION")
+
+    def test_validtime(self):
+        def assert_structured(expression):
+            self.assertNotIsInstance(expression, exp.Command)
+            self.assertIsNone(expression.find(exp.Command))
+
+        employee = self.validate_identity(
+            "CREATE MULTISET TABLE employee (eid INT NOT NULL, ename VARCHAR(50) NOT NULL, job_duration PERIOD(DATE) NOT NULL AS VALIDTIME) PRIMARY INDEX (eid)"
+        )
+        assert_structured(employee)
+        column = employee.this.expressions[2]
+        self.assertIsInstance(column, exp.ColumnDef)
+        self.assertIsInstance(column.constraints[-1].kind, exp.TemporalColumnConstraint)
+        self.assertEqual(column.constraints[-1].kind.text("this"), "VALIDTIME")
+
+        self.validate_identity(
+            "CREATE TABLE t (a PERIOD(DATE) NOT NULL VALIDTIME)",
+            "CREATE TABLE t (a PERIOD(DATE) NOT NULL AS VALIDTIME)",
+        )
+        self.validate_identity(
+            "CREATE TABLE t (id INT NOT NULL, vt PERIOD(DATE) NOT NULL AS VALIDTIME, tt PERIOD(TIMESTAMP(6) WITH TIME ZONE) NOT NULL AS TRANSACTIONTIME, SEQUENCED VALIDTIME AND NONSEQUENCED TRANSACTIONTIME PRIMARY KEY (id))"
+        )
+        self.validate_identity(
+            "CREATE TABLE t (a PERIOD(TIMESTAMP(6) WITH TIME ZONE) NOT NULL AS TRANSACTIONTIME)"
+        )
+
+        derived = self.validate_identity(
+            "CREATE MULTISET TABLE employee (eid INT NOT NULL, job_start DATE NOT NULL, job_end DATE NOT NULL, PERIOD FOR job_dur (job_start, job_end) AS VALIDTIME, PRIMARY KEY (eid, job_dur WITHOUT OVERLAPS)) PRIMARY INDEX (eid)"
+        )
+        assert_structured(derived)
+        self.assertIsInstance(derived.this.expressions[3], exp.DerivedPeriod)
+        primary_key = derived.this.expressions[4]
+        self.assertIsInstance(primary_key, exp.PrimaryKey)
+        self.assertIsInstance(primary_key.expressions[1], exp.WithoutOverlaps)
+
+        self.validate_identity(
+            "CREATE TABLE policy (policy_id INT, policy_begin DATE NOT NULL, policy_end DATE NOT NULL, PERIOD FOR policy_duration (policy_begin, policy_end))"
+        )
+        self.validate_identity(
+            "CREATE TABLE t (id INT, PERIOD FOR policy_duration (policy_begin, policy_end) AS TRANSACTIONTIME)"
+        )
+
+        sequenced = self.validate_identity(
+            "CREATE TABLE t (id INT NOT NULL, CONSTRAINT pk SEQUENCED VALIDTIME PRIMARY KEY (id))"
+        )
+        assert_structured(sequenced)
+        self.assertIsInstance(sequenced.this.expressions[1].expressions[0], exp.TemporalConstraint)
+
+        self.validate_identity("CREATE TABLE t (id INT NOT NULL, CURRENT VALIDTIME UNIQUE (id))")
+        unique = self.validate_identity(
+            "CREATE TABLE t (id INT NOT NULL, UNIQUE (id WITHOUT OVERLAPS))"
+        )
+        assert_structured(unique)
+        self.assertIsInstance(unique.this.expressions[1].this.expressions[0], exp.WithoutOverlaps)
+        self.validate_identity(
+            "CREATE TABLE t (id INT NOT NULL, SEQUENCED VALIDTIME UNIQUE (id WITHOUT OVERLAPS))"
+        )
+        self.validate_identity(
+            "CREATE TABLE t (dept_id INT, NONSEQUENCED VALIDTIME FOREIGN KEY (dept_id) REFERENCES dept (dept_id))"
+        )
+        self.validate_identity(
+            "CREATE TABLE t (id INT NOT NULL, NONSEQUENCED TRANSACTIONTIME AND CURRENT VALIDTIME UNIQUE (id))"
+        )
+        self.validate_identity("CREATE TABLE t (id INT NOT NULL, VALIDTIME PRIMARY KEY (id))")
+        self.validate_identity(
+            "CREATE TABLE t (a PERIOD(DATE) NOT NULL FORMAT 'YYYY-MM-DD' AS VALIDTIME)"
+        )
+        self.validate_identity("CREATE TABLE t (sequenced INT, validtime INT)")
+
+        added = self.validate_identity(
+            "ALTER TABLE t ADD job_duration PERIOD(DATE) NOT NULL AS VALIDTIME"
+        )
+        assert_structured(added)
+        self.assertIsInstance(added, exp.Alter)
+        self.assertNotIn("COLUMN", added.sql(dialect="teradata"))
+
+        self.validate_identity(
+            "ALTER TABLE t ADD PERIOD FOR job_dur (job_start, job_end) AS VALIDTIME"
+        )
+        self.validate_identity("ALTER TABLE t ADD SEQUENCED VALIDTIME PRIMARY KEY (id)")
+        self.validate_identity(
+            "ALTER TABLE t ADD CONSTRAINT pk SEQUENCED VALIDTIME PRIMARY KEY (id)"
+        )

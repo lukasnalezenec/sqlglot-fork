@@ -45,6 +45,26 @@ class PeriodForSystemTimeConstraint(Expression, ColumnConstraintKind):
     arg_types = {"this": True, "expression": True}
 
 
+class TemporalColumnConstraint(Expression, ColumnConstraintKind):
+    arg_types = {"this": True}
+
+
+class DerivedPeriod(Expression):
+    arg_types = {"this": True, "expression": True, "end": True, "kind": False}
+
+
+class TemporalQualifier(Expression):
+    arg_types = {"this": True, "kind": False}
+
+
+class TemporalConstraint(Expression):
+    arg_types = {"this": True, "expressions": True}
+
+
+class WithoutOverlaps(Expression):
+    arg_types = {"this": True}
+
+
 class CaseSpecificColumnConstraint(Expression, ColumnConstraintKind):
     arg_types = {"not_": True}
 
