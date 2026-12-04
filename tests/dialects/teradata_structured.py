@@ -16,5 +16,6 @@ class TeradataStructuredTestsMixin:
         expression = expression or self.parse_teradata(sql)
         generated = expression.sql(dialect=self.dialect)
         roundtripped = self.parse_teradata(generated)
+        self.assert_structured_ast(roundtripped)
         self.assertEqual(generated, roundtripped.sql(dialect=self.dialect))
         return roundtripped
