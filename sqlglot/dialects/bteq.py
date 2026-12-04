@@ -162,8 +162,7 @@ class BteqIf(BteqNode):
     def children(self) -> Iterator[BteqNode]:
         yield from self.then_body
         yield from self.elifs
-        for node in self.else_body:
-            yield node
+        yield from self.else_body
 
     def iter_sql(self) -> Iterator[exp.Expr]:
         yield self.condition
@@ -919,7 +918,9 @@ class _BteqParser:
             rest = rest[len(name) :].strip() if rest else ""
 
         if name == "ERRORLEVEL":
-            args = rest[len("ERRORLEVEL") :].strip() if upper_rest.startswith("ERRORLEVEL") else rest
+            args = (
+                rest[len("ERRORLEVEL") :].strip() if upper_rest.startswith("ERRORLEVEL") else rest
+            )
             return self._parse_errorlevel(args, span, explicit_set=explicit_set)
 
         if name in _SET_SETTING_NAMES or (explicit_set and name):
@@ -1007,7 +1008,17 @@ class _BteqParser:
                 delimiter = delim
         opts_start = pos
         opts = _parse_io_options(text[opts_start:])
-        known = {"FILE", "DDNAME", "SKIP", "LIMIT", "OPEN", "CLOSE", "AXSMOD", "RECORDMODE", "INDICATORS"}
+        known = {
+            "FILE",
+            "DDNAME",
+            "SKIP",
+            "LIMIT",
+            "OPEN",
+            "CLOSE",
+            "AXSMOD",
+            "RECORDMODE",
+            "INDICATORS",
+        }
         option_pairs = tuple((k, opts[k]) for k in sorted(opts) if k in known)
         return cls(
             span=span,

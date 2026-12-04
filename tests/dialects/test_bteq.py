@@ -5,7 +5,6 @@ from pathlib import Path
 from sqlglot import exp
 from sqlglot.dialects import bteq
 from sqlglot.dialects.bteq import (
-    BteqAbort,
     BteqCommand,
     BteqExport,
     BteqGoto,
@@ -24,7 +23,6 @@ from sqlglot.dialects.bteq import (
     SqlStatement,
     SourceSpan,
 )
-from sqlglot.errors import ParseError
 
 
 class TestBteq(unittest.TestCase):
@@ -137,7 +135,6 @@ SELECT * FROM db.t;
 
         with self.assertRaises(BteqParseError):
             bteq.parse(".ELSE\n.QUIT 0")
-
 
     def test_directives_inside_sql_literals_and_comments(self):
         source = """
