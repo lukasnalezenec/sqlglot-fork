@@ -2011,8 +2011,22 @@ class TeradataParser(parser.Parser):
                 break
         if suffixes and to:
             to = self.expression(exp.Tuple(expressions=[to, *suffixes]))
-        klass = exp.TryCast if safe else exp.Cast
-        return self.expression(klass(this=this, to=to))
+
+        fmt = None
+        if self._match_set((TokenType.FORMAT, TokenType.COMMA)):
+            fmt_string = self._parse_wrapped(self._parse_string, optional=True)
+            fmt = self._parse_at_time_zone(fmt_string)
+
+        if not to and not fmt:
+            self.raise_error("Expected TYPE after CAST")
+
+        return self.build_cast(
+            strict=strict,
+            this=this,
+            to=to or exp.DType.UNKNOWN.into_expr(),
+            format=fmt,
+            safe=safe,
+        )
 
     def _parse_comparison(self) -> exp.Expr | None:
         this = super()._parse_comparison()
