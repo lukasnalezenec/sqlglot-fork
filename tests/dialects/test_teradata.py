@@ -660,7 +660,7 @@ class TestTeradata(Validator):
         structured("ABORT 'msg' FROM t WHERE a = 1", exp.AbortStatement)
         self.validate_identity(
             "CREATE PROCEDURE p() DYNAMIC RESULT SETS 1 BEGIN END",
-            "CREATE DYNAMIC RESULT SETS 1 PROCEDURE p() BEGIN END",
+            "CREATE PROCEDURE p() DYNAMIC RESULT SETS 1 BEGIN END",
         ).assert_is(exp.Create)
         structured("SELECT NORMALIZE ON MEETS OR OVERLAPS a, p FROM t", exp.Select)
         structured(

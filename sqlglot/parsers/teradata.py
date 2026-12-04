@@ -1027,9 +1027,12 @@ class TeradataParser(parser.Parser):
         if self._curr and self._next and self._next.token_type == TokenType.COLON:
             label = self._parse_id_var()
             self._match(TokenType.COLON)
-        if preopened or getattr(self, "_td_procedure_body", False):
-            if getattr(self, "_td_procedure_body", False):
-                self._td_procedure_body = False
+        procedure_body = getattr(self, "_td_procedure_body", False)
+        if procedure_body:
+            self._td_procedure_body = False
+        if preopened or procedure_body:
+            if procedure_body:
+                self._match(TokenType.BEGIN)
             outer = True
         elif self._match(TokenType.BEGIN):
             outer = True
@@ -1088,14 +1091,31 @@ class TeradataParser(parser.Parser):
         if self._match_text_seq("CLOSE"):
             return self.expression(exp.SplClose(this=self._parse_id_var()))
         if self._match_text_seq("PREPARE"):
-            stmt = self._parse_id_var()
-            self._match_text_seq("FROM")
-            source = self._parse_bitwise()
+            if self._match(TokenType.L_PAREN, advance=False):
+                self._advance()
+                stmt = self._parse_id_var()
+                self._match(TokenType.COMMA)
+                source = self._parse_bitwise()
+                self._match_r_paren()
+            else:
+                stmt = self._parse_id_var()
+                self._match_text_seq("FROM")
+                source = self._parse_bitwise()
             return self.expression(exp.Anonymous(this="PREPARE", expressions=[stmt, source]))
         if self._match_text_seq("RESIGNAL"):
             return exp.var("RESIGNAL")
         if self._match_text_seq("GET", "DIAGNOSTICS"):
-            parts: list[exp.Expr] = []
+            if self._match(TokenType.L_PAREN, advance=False):
+                self._advance()
+                parts = []
+                if self._match_text_seq("EXCEPTION"):
+                    parts.append(exp.var("EXCEPTION"))
+                    parts.append(self._parse_number())
+                if self._curr and self._curr.token_type != TokenType.R_PAREN:
+                    parts.extend(self._parse_csv(self._parse_assignment) or [])
+                self._match_r_paren()
+                return self.expression(exp.Anonymous(this="GET DIAGNOSTICS", expressions=parts))
+            parts = []
             if self._match_text_seq("EXCEPTION"):
                 parts.append(exp.var("EXCEPTION"))
                 parts.append(self._parse_number())
@@ -2275,10 +2295,18 @@ class TeradataParser(parser.Parser):
     def _parse_function_parameter(self) -> exp.Expr | None:
         mode = None
         if self._match_texts(("IN", "OUT", "INOUT")):
-            mode = self._prev.text.upper()
+            mode = self._prev.token_type
         parameter = super()._parse_function_parameter()
         if mode and isinstance(parameter, exp.ColumnDef):
-            parameter.set("kind", mode)
+            parameter.append(
+                "constraints",
+                self.expression(
+                    exp.InOutColumnConstraint(
+                        input_=mode in (TokenType.IN, TokenType.INOUT),
+                        output=mode in (TokenType.OUT, TokenType.INOUT),
+                    )
+                ),
+            )
         return parameter
 
     def _parse_schema(self, this: exp.Expr | None = None) -> exp.Expr | None:

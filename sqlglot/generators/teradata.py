@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import typing as t
 
 from sqlglot import exp, generator, transforms
@@ -39,6 +40,7 @@ def _date_add_sql(
 
 class TeradataGenerator(generator.Generator):
     SELECT_KINDS: tuple[str, ...] = ()
+    CREATE_FUNCTION_RETURN_AS = False
     TRY_SUPPORTED = False
     # Teradata ALTER TABLE ADD does not take the COLUMN keyword.
     ALTER_TABLE_INCLUDE_COLUMN_KEYWORD = False
@@ -74,7 +76,7 @@ class TeradataGenerator(generator.Generator):
         exp.QueueProperty: exp.Properties.Location.POST_NAME,
         exp.DeterministicProperty: exp.Properties.Location.POST_SCHEMA,
         exp.PostSchemaFallbackProperty: exp.Properties.Location.POST_SCHEMA,
-        exp.TeradataResultSetsProperty: exp.Properties.Location.POST_CREATE,
+        exp.TeradataResultSetsProperty: exp.Properties.Location.POST_SCHEMA,
         exp.OnCommitProperty: exp.Properties.Location.POST_INDEX,
         exp.PartitionedByProperty: exp.Properties.Location.POST_EXPRESSION,
         exp.StabilityProperty: exp.Properties.Location.POST_CREATE,
@@ -314,6 +316,7 @@ class TeradataGenerator(generator.Generator):
             )
         if kind in ("PROCEDURE", "FUNCTION"):
             sql = sql.replace(" AS BEGIN", " BEGIN", 1).replace(" AS RETURN", " RETURN", 1)
+            sql = re.sub(r"\s+AS\s+(\w+):\s+BEGIN", r" \1: BEGIN", sql, count=1)
             if (
                 kind == "PROCEDURE"
                 and isinstance(expression.expression, exp.SplBody)
@@ -931,13 +934,45 @@ class TeradataGenerator(generator.Generator):
     def splset_sql(self, expression: exp.SplSet) -> str:
         return f"SET {self.sql(expression, 'this')} = {self.sql(expression, 'expression')}"
 
+    def anonymous_sql(self, expression: exp.Anonymous) -> str:
+        name = (expression.name or "").upper()
+        if name == "PREPARE" and len(expression.expressions) == 2:
+            return (
+                f"PREPARE {self.sql(expression.expressions[0])} "
+                f"FROM {self.sql(expression.expressions[1])}"
+            )
+        if name == "GET DIAGNOSTICS":
+            exprs = list(expression.expressions)
+            idx = 0
+            prefix = ""
+            if (
+                idx < len(exprs)
+                and isinstance(exprs[idx], exp.Var)
+                and exprs[idx].name.upper() == "EXCEPTION"
+            ):
+                prefix = f"EXCEPTION {self.sql(exprs[idx + 1])} "
+                idx += 2
+            assignments = " ".join(self.sql(exprs[i]) for i in range(idx, len(exprs)))
+            return f"GET DIAGNOSTICS {prefix}{assignments}".strip()
+        return super().anonymous_sql(expression)
+
     def spldeclare_sql(self, expression: exp.SplDeclare) -> str:
         kind = expression.text("kind")
         if kind in ("EXIT HANDLER", "CONTINUE HANDLER"):
-            return f"DECLARE {kind} FOR {self.sql(expression, 'this')} {self.sql(expression, 'expression')}"
+            body = expression.expression
+            if isinstance(body, (exp.SplBody, exp.BeginEnd)):
+                body_sql = self.sql(body)
+                if isinstance(body, exp.SplBody):
+                    inner = self.expressions(body, sep="; ", flat=True)
+                    body_sql = f"BEGIN {inner}; END" if inner else "BEGIN END"
+            else:
+                body_sql = self.sql(body)
+            return f"DECLARE {kind} FOR {self.sql(expression, 'this')} {body_sql}"
         if kind == "CURSOR":
+            options = self.expressions(expression, key="expressions", flat=True, sep=" ")
+            options = f" {options}" if options else ""
             return (
-                f"DECLARE {self.sql(expression, 'this')} CURSOR FOR {self.sql(expression, 'expression')}"
+                f"DECLARE {self.sql(expression, 'this')} CURSOR{options} FOR {self.sql(expression, 'expression')}"
             )
         default = self.expressions(expression, flat=True)
         default = f" DEFAULT {default}" if default else ""
@@ -1001,7 +1036,20 @@ class TeradataGenerator(generator.Generator):
             return f" WHERE {self.sql(this)}"
         return super().where_sql(expression)
 
+    def alias_sql(self, expression: exp.Alias) -> str:
+        alias = expression.args.get("alias")
+        if alias and isinstance(expression.this, (exp.BeginEnd, exp.SplBody)):
+            alias_sql = self.sql(alias)
+            return f"{alias_sql}: {self.sql(expression, 'this')} {alias_sql}"
+        return super().alias_sql(expression)
+
     def columndef_sql(self, expression: exp.ColumnDef) -> str:
+        param_constraint = expression.find(exp.InOutColumnConstraint)
+        if param_constraint:
+            mode_sql = self.sql(param_constraint)
+            param_constraint.pop()
+            return f"{mode_sql} {super().columndef_sql(expression)}"
+
         kind = expression.args.get("kind")
         if isinstance(kind, exp.Tuple):
             name = self.sql(expression, "this")
