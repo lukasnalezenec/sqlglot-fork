@@ -725,6 +725,12 @@ class TeradataGenerator(generator.Generator):
         session_sql = " ".join(self.sql(part) for part in parts) if parts else ""
         return f"SESSION CHARACTERISTICS AS TRANSACTION {session_sql}".rstrip()
 
+    def checksumproperty_sql(self, expression: exp.ChecksumProperty) -> str:
+        on = expression.args.get("on")
+        if isinstance(on, exp.Var):
+            return f"CHECKSUM={on.name}"
+        return super().checksumproperty_sql(expression)
+
     def triggerreferencing_sql(self, expression: exp.TriggerReferencing) -> str:
         parts = []
 

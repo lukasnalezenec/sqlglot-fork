@@ -98,7 +98,17 @@ class TeradataParser(parser.Parser):
         "SCRIPT",
         "STRTOK_SPLIT_TO_TABLE",
         "REGEXP_SPLIT_TO_TABLE",
+        "NPATH",
+        "TD_PLOT",
+        "TD_GLMPREDICT",
+        "TD_SCALETRANSFORM",
+        "TD_SPM",
+        "JSON_TABLE",
     }
+
+    ANALYTICS_TABLE_OPERATORS = frozenset(
+        {"NPATH", "TD_PLOT", "TD_GLMPREDICT", "TD_SCALETRANSFORM"}
+    )
 
     STATEMENT_PARSERS = {
         **parser.Parser.STATEMENT_PARSERS,
@@ -113,6 +123,57 @@ class TeradataParser(parser.Parser):
             else self._parse_execute("EXECUTE")
         ),
     }
+
+    def _parse_locking(self) -> exp.LockingProperty:
+        if self._match(TokenType.TABLE):
+            kind = "TABLE"
+        elif self._match(TokenType.VIEW):
+            kind = "VIEW"
+        elif self._match(TokenType.ROW):
+            kind = "ROW"
+        elif self._match_text_seq("DATABASE"):
+            kind = "DATABASE"
+        else:
+            kind = None
+
+        if kind in ("DATABASE", "TABLE", "VIEW"):
+            this = self._parse_table_parts()
+        else:
+            this = None
+
+        if self._match(TokenType.FOR):
+            for_or_in = "FOR"
+        elif self._match(TokenType.IN):
+            for_or_in = "IN"
+        else:
+            for_or_in = None
+
+        if self._match_text_seq("ACCESS"):
+            lock_type = "ACCESS"
+        elif self._match_texts(("EXCL", "EXCLUSIVE")):
+            lock_type = "EXCLUSIVE"
+        elif self._match_text_seq("SHARE"):
+            lock_type = "SHARE"
+        elif self._match_text_seq("READ"):
+            lock_type = "READ"
+        elif self._match_text_seq("WRITE"):
+            lock_type = "WRITE"
+        elif self._match_text_seq("CHECKSUM"):
+            lock_type = "CHECKSUM"
+        else:
+            lock_type = None
+
+        override = self._match_text_seq("OVERRIDE")
+
+        return self.expression(
+            exp.LockingProperty(
+                this=this,
+                kind=kind or "ROW",
+                for_or_in=for_or_in,
+                lock_type=lock_type or "ACCESS",
+                override=override,
+            )
+        )
 
     def _parse_locking_statement(self) -> exp.LockingStatement:
         locking_property = self._parse_locking()
@@ -230,6 +291,20 @@ class TeradataParser(parser.Parser):
             return self.expression(exp.Upsert(this=update, expression=self._parse_insert()))
 
         return update
+
+    def _parse_range(self, this: exp.Expr | None = None) -> exp.Expr | None:
+        this = this or self._parse_bitwise()
+        if (
+            this
+            and self._curr
+            and self._curr.text.upper() == "OF"
+            and self._next
+            and self._next.token_type in self.ID_VAR_TOKENS
+        ):
+            self._advance()
+            right = self._parse_bitwise()
+            this = self.expression(exp.Tuple(expressions=[this, exp.var("OF"), right]))
+        return super()._parse_range(this)
 
     def _parse_rangen(self):
         this = self._parse_id_var() or self._parse_assignment()
@@ -455,6 +530,24 @@ class TeradataParser(parser.Parser):
         return super()._parse_id_var(any_token=any_token, tokens=tokens)
 
     def _parse_alias(self, this: exp.Expr | None, explicit: bool = False) -> exp.Expr | None:
+        if getattr(self, "_td_handler_body", False):
+            return this
+        if (
+            this
+            and not explicit
+            and self._curr
+            and self._curr.text.upper() == "OF"
+            and self._next
+            and self._next.token_type in self.ID_VAR_TOKENS
+        ):
+            return this
+        if (
+            this
+            and self._next
+            and self._next.token_type == TokenType.L_PAREN
+            and self._looks_like_teradata_output_paren(self._index)
+        ):
+            return this
         if (
             this
             and isinstance(this, (exp.Column, exp.Identifier))
@@ -486,6 +579,8 @@ class TeradataParser(parser.Parser):
                 return None
             if name == "TO":
                 return None
+            if name == "RETURNS":
+                return None
         return super()._parse_table_alias(alias_tokens)
 
     def _parse_introducer(self, token: Token) -> exp.Introducer | exp.Identifier:
@@ -499,35 +594,16 @@ class TeradataParser(parser.Parser):
             return self.expression(exp.Introducer(this=token.text, expression=literal), token)
         return self._identifier_expression(token)
 
-    def _parse_primary(self) -> exp.Expr | None:
-        if (
-            self._curr
-            and self._curr.token_type == TokenType.DEFAULT
-            and self._next
-            and self._next.token_type == TokenType.L_PAREN
-        ):
-            self._advance()
-            self._match(TokenType.L_PAREN)
-            args = self._parse_csv(self._parse_assignment)
-            self._match_r_paren()
-            return exp.Anonymous(this="DEFAULT", expressions=args or None)
-        node = super()._parse_primary()
-        if isinstance(node, exp.Literal) and node.is_string and self._match_texts(("XC", "XN")):
-            suffix = self._prev.text.upper()
-            return self.expression(
-                exp.TeradataLiteralSuffix(this=node, expression=exp.var(suffix), kind=suffix)
-            )
-        return node
-
     def _match_character_set(self) -> bool:
         return self._match(TokenType.CHARACTER_SET) or self._match_text_seq(
             "CHARACTER", "SET"
         )
 
-    def _is_teradata_output_modifier(self) -> bool:
-        if not self._curr or self._curr.token_type != TokenType.L_PAREN:
+    def _looks_like_teradata_output_paren(self, paren_index: int) -> bool:
+        tok = self._tokens[paren_index] if 0 <= paren_index < len(self._tokens) else None
+        if not tok or tok.token_type != TokenType.L_PAREN:
             return False
-        peek = self._tokens[self._index + 1] if self._index + 1 < len(self._tokens) else None
+        peek = self._tokens[paren_index + 1] if paren_index + 1 < len(self._tokens) else None
         if not peek:
             return False
         if peek.token_type == TokenType.FORMAT:
@@ -537,6 +613,9 @@ class TeradataParser(parser.Parser):
         if peek.token_type in self.TYPE_TOKENS:
             return True
         return peek.text.upper() in self.TERADATA_OUTPUT_STARTS
+
+    def _is_teradata_output_modifier(self) -> bool:
+        return self._looks_like_teradata_output_paren(self._index)
 
     def _parse_output_modifier_part(self) -> exp.Expr | None:
         if self._match_text_seq("FORMAT"):
@@ -559,10 +638,6 @@ class TeradataParser(parser.Parser):
             return exp.var("UPPERCASE")
         if self._match_text_seq("UC"):
             return exp.var("UC")
-        if self._match_set(self.TYPE_TOKENS):
-            dtype = self._parse_types(check_func=False, schema=False, allow_identifiers=False)
-            if dtype:
-                return dtype
         if self._match_character_set():
             charset = self._parse_var(any_token=True)
             value = exp.var(f"CHARACTER SET {charset.name if charset else ''}")
@@ -571,7 +646,10 @@ class TeradataParser(parser.Parser):
             if self._match_text_seq("CASESPECIFIC"):
                 return self.expression(exp.Tuple(expressions=[value, exp.var("CASESPECIFIC")]))
             return value
-        dtype = self._parse_types(check_func=False, schema=False, allow_identifiers=False)
+        dtype = self._parse_types(check_func=False, schema=False, allow_identifiers=True)
+        if not dtype and self._curr and self._curr.text.upper() in self.TERADATA_OUTPUT_STARTS:
+            dtype = exp.DataType.build(self._curr.text.upper(), dialect=self.dialect)
+            self._advance()
         if dtype:
             return self._parse_teradata_type_suffix(dtype, column=True)
         return None
@@ -636,7 +714,7 @@ class TeradataParser(parser.Parser):
                 tz = self._parse_assignment()
                 if tz:
                     suffixes.append(
-                        self.expression(exp.AtTimeZone(this=dtype, expression=tz))
+                        self.expression(exp.AtTimeZone(this=dtype, zone=tz))
                     )
 
         if suffixes:
@@ -650,6 +728,9 @@ class TeradataParser(parser.Parser):
         optional_parens: bool = True,
         any_token: bool = False,
     ) -> exp.Expr | None:
+        if self._next and self._next.token_type == TokenType.L_PAREN:
+            if self._looks_like_teradata_output_paren(self._index + 1):
+                return None
         if self._curr and self._curr.text.upper() in ("NAMED", "TITLE", "FORMAT"):
             return None
         if (
@@ -687,18 +768,81 @@ class TeradataParser(parser.Parser):
             return None
         if self._match_set((TokenType.ASC, TokenType.DESC)):
             return self.expression(
-                exp.Ordered(this=expr, desc=self._prev.token_type == TokenType.DESC)
+                exp.Ordered(
+                    this=expr,
+                    desc=self._prev.token_type == TokenType.DESC,
+                    nulls_first=False,
+                )
             )
         return expr
 
     def _parse_atom(self) -> exp.Expr | None:
+        if (
+            self._curr
+            and self._curr.token_type == TokenType.DEFAULT
+            and self._next
+            and self._next.token_type == TokenType.L_PAREN
+        ):
+            return self._parse_primary()
+        if (
+            self._curr
+            and self._curr.text.upper() == "CAST"
+            and self._next
+            and self._next.token_type == TokenType.L_PAREN
+        ):
+            self._advance()
+            self._match(TokenType.L_PAREN)
+            cast = self._parse_cast(self.STRICT_CAST)
+            self._match_r_paren()
+            return self._parse_teradata_output_modifiers(cast)
         if self._match_text_seq("NEW", "JSON"):
             return self.expression(exp.NewJson(this=self._parse_wrapped(self._parse_expression)))
         return super()._parse_atom()
 
+    def _parse_paren(self) -> exp.Expr | None:
+        this = super()._parse_paren()
+        if this:
+            this = self._parse_teradata_interval_span(this)
+            return self._parse_teradata_output_modifiers(this)
+        return this
+
+    def _parse_teradata_interval_span(self, this: exp.Expr) -> exp.Expr:
+        index = self._index
+        unit = self._curr.text.upper() if self._curr else ""
+        if unit not in ("DAY", "HOUR", "MINUTE", "MONTH", "YEAR"):
+            return this
+
+        self._advance()
+        start_prec = (
+            self._parse_wrapped(self._parse_number)
+            if self._match(TokenType.L_PAREN, advance=False)
+            else None
+        )
+        if not self._match_text_seq("TO"):
+            self._retreat(index)
+            return this
+
+        end_unit = self._parse_var(any_token=True)
+        end_prec = (
+            self._parse_wrapped(self._parse_number)
+            if self._match(TokenType.L_PAREN, advance=False)
+            else None
+        )
+
+        parts = [unit]
+        if start_prec is not None:
+            parts.append(f"({start_prec.sql(dialect=self.dialect)})")
+        parts.append("TO")
+        parts.append(end_unit.name if end_unit else "")
+        if end_prec is not None:
+            parts.append(f"({end_prec.sql(dialect=self.dialect)})")
+
+        return self.expression(exp.Interval(this=this, unit=exp.var(" ".join(parts))))
+
     def _parse_column_ops(self, this: exp.Expr | None) -> exp.Expr | None:
         this = self._parse_teradata_output_modifiers(this)
-        return super()._parse_column_ops(this)
+        this = super()._parse_column_ops(this)
+        return self._parse_teradata_output_modifiers(this)
 
     def _parse(
         self,
@@ -782,8 +926,7 @@ class TeradataParser(parser.Parser):
             and self._next
             and self._next.text.upper() != "TRANSACTION"
         ):
-            self._advance()
-            return self._parse_block(outer=True)
+            return self._parse_block()
 
         if text in self.TEMPORAL_STARTS:
             temporal = self._parse_temporal_query()
@@ -853,9 +996,8 @@ class TeradataParser(parser.Parser):
             return True
         return False
 
-    def _parse_block(self, outer: bool = False) -> exp.Expr:
-        statements: list[exp.Expr] = []
-        while self._curr and not (
+    def _spl_block_end(self) -> bool:
+        return (
             self._curr.token_type == TokenType.END
             and self._curr.text.upper() == "END"
             and (
@@ -863,15 +1005,55 @@ class TeradataParser(parser.Parser):
                 or self._next.text.upper()
                 not in ("IF", "WHILE", "LOOP", "REPEAT", "FOR", "TRANSACTION")
             )
-        ):
-            statement = self._parse_spl_statement()
-            if statement:
-                statements.append(statement)
-            self._match(TokenType.SEMICOLON)
+        )
 
-        self._match(TokenType.END)
-        klass = exp.BeginEnd if outer else exp.SplBody
-        return self.expression(klass(expressions=statements or None))
+    def _parse_block(
+        self, outer: bool = False, spl_body: bool = False, preopened: bool = False
+    ) -> exp.Expr:
+        label = None
+        if self._curr and self._next and self._next.token_type == TokenType.COLON:
+            label = self._parse_id_var()
+            self._match(TokenType.COLON)
+        if preopened or getattr(self, "_td_procedure_body", False):
+            if getattr(self, "_td_procedure_body", False):
+                self._td_procedure_body = False
+            outer = True
+        elif self._match(TokenType.BEGIN):
+            outer = True
+        statements: list[exp.Expr] = []
+        depth = 1 if outer else 0
+        if depth:
+            while self._curr and depth:
+                if self._spl_block_end():
+                    depth -= 1
+                    if depth == 0:
+                        self._advance()
+                        break
+                    self._advance()
+                    continue
+                statement = self._parse_spl_statement()
+                if statement:
+                    statements.append(statement)
+                self._match(TokenType.SEMICOLON)
+        else:
+            while self._curr and not self._spl_block_end():
+                statement = self._parse_spl_statement()
+                if statement:
+                    statements.append(statement)
+                self._match(TokenType.SEMICOLON)
+            self._match(TokenType.END)
+        if label and self._curr and self._curr.text.upper() == label.name.upper():
+            self._advance()
+        if spl_body:
+            klass = exp.SplBody
+        elif outer:
+            klass = exp.BeginEnd
+        else:
+            klass = exp.SplBody
+        block = self.expression(klass(expressions=statements or None))
+        if label:
+            block = self.expression(exp.Alias(this=block, alias=label))
+        return block
 
     def _parse_spl_statement(self) -> exp.Expr | None:
         if self._match_text_seq("DECLARE"):
@@ -892,6 +1074,20 @@ class TeradataParser(parser.Parser):
             return self._parse_spl_fetch()
         if self._match_text_seq("CLOSE"):
             return self.expression(exp.SplClose(this=self._parse_id_var()))
+        if self._match_text_seq("PREPARE"):
+            stmt = self._parse_id_var()
+            self._match_text_seq("FROM")
+            source = self._parse_bitwise()
+            return self.expression(exp.Anonymous(this="PREPARE", expressions=[stmt, source]))
+        if self._match_text_seq("RESIGNAL"):
+            return exp.var("RESIGNAL")
+        if self._match_text_seq("GET", "DIAGNOSTICS"):
+            parts: list[exp.Expr] = []
+            if self._match_text_seq("EXCEPTION"):
+                parts.append(exp.var("EXCEPTION"))
+                parts.append(self._parse_number())
+            parts.extend(self._parse_csv(self._parse_assignment) or [])
+            return self.expression(exp.Anonymous(this="GET DIAGNOSTICS", expressions=parts))
         if self._match_text_seq("SIGNAL"):
             return self._parse_spl_signal()
         if self._curr and self._curr.text.upper() == "SET" and self._next:
@@ -928,17 +1124,32 @@ class TeradataParser(parser.Parser):
 
         if kind:
             self._match_text_seq("FOR")
-            condition = self._parse_expression()
-            statement = self._parse_spl_statement()
+            condition = self._parse_id_var(any_token=True) or self._parse_type()
+            if self._curr and self._curr.token_type == TokenType.BEGIN:
+                self._td_handler_body = True
+                statement = self._parse_block(spl_body=True)
+                self._td_handler_body = False
+            else:
+                statement = self._parse_spl_statement()
             return self.expression(
                 exp.SplDeclare(this=condition, kind=kind, expression=statement)
             )
 
         name = self._parse_id_var()
         if self._match_text_seq("CURSOR"):
+            options = None
+            if self._match_text_seq("WITH", "RETURN", "ONLY"):
+                options = exp.var("WITH RETURN ONLY")
             self._match_text_seq("FOR")
-            query = self._parse_select() or self._parse_expression()
-            return self.expression(exp.SplDeclare(this=name, kind="CURSOR", expression=query))
+            query = self._parse_id_var() or self._parse_select() or self._parse_expression()
+            return self.expression(
+                exp.SplDeclare(
+                    this=name,
+                    kind="CURSOR",
+                    expression=query,
+                    expressions=[options] if options else None,
+                )
+            )
 
         dtype = self._parse_types()
         default = self._match_text_seq("DEFAULT") and self._parse_assignment()
@@ -1030,8 +1241,45 @@ class TeradataParser(parser.Parser):
             return self.expression(exp.TeradataResultSetsProperty(this=count))
         return self.expression(exp.DynamicProperty())
 
+    def _parse_checksum(self) -> exp.ChecksumProperty:
+        if self._curr and self._curr.token_type == TokenType.EQ:
+            self._advance()
+            level = self._parse_var(any_token=True)
+            if level and level.name.upper() == "OFF":
+                return self.expression(exp.ChecksumProperty(on=False))
+            if level and level.name.upper() == "ON":
+                return self.expression(exp.ChecksumProperty(on=True))
+            return self.expression(exp.ChecksumProperty(on=level))
+        return super()._parse_checksum()
+
+    def _parse_map_property(self) -> exp.Property | None:
+        if (
+            self._curr
+            and self._curr.text.upper() == "MAP"
+            and self._next
+            and self._next.token_type == TokenType.EQ
+        ):
+            self._advance()
+            self._match(TokenType.EQ)
+            value = self._parse_var(any_token=True)
+            return self.expression(exp.Property(this=exp.var("MAP"), value=value))
+        return None
+
+    def _parse_property_before(self) -> exp.Expr | list[exp.Expr] | None:
+        index = self._index
+        self._match(TokenType.COMMA)
+        map_property = self._parse_map_property()
+        if map_property:
+            return map_property
+        self._retreat(index)
+        return super()._parse_property_before()
+
     def _parse_property(self) -> exp.Expr | list[exp.Expr] | None:
         index = self._index
+        map_property = self._parse_map_property()
+        if map_property:
+            return map_property
+        self._retreat(index)
         no = self._match_text_seq("NO")
         if self._match_texts(self.PROPERTY_PARSERS):
             key = self._prev.text.upper()
@@ -1231,7 +1479,22 @@ class TeradataParser(parser.Parser):
         kind = "STATISTICS"
         if self._match_texts(("STATISTICS", "STATS", "DEMOGRAPHICS")):
             kind = self._prev.text.upper()
-        sample = self._match_text_seq("USING", "SAMPLE")
+
+        using_options: list[exp.Expr] = []
+        sample = None
+        if self._match_text_seq("USING"):
+            while self._curr and not self._match(TokenType.ON, advance=False):
+                if self._match(TokenType.AND):
+                    continue
+                if self._match_text_seq("SAMPLE") or self._match(TokenType.TABLE_SAMPLE):
+                    sample = True
+                    continue
+                part = self._parse_named_assignment() or self._parse_loose_value()
+                if part:
+                    using_options.append(part)
+                else:
+                    break
+
         leading = False
         columns = None
         on = None
@@ -1240,7 +1503,32 @@ class TeradataParser(parser.Parser):
             columns = self._parse_expression()
         if self._match(TokenType.ON):
             on = self._parse_table(alias_tokens={TokenType.STRING})
-        if not columns and self._curr and self._curr.token_type != TokenType.SEMICOLON:
+        column_specs: list[exp.Expr] = []
+        while self._curr and self._curr.token_type != TokenType.SEMICOLON:
+            if self._match_text_seq("COLUMN"):
+                prefix = "COLUMN"
+            elif self._match_text_seq("INDEX"):
+                prefix = "INDEX"
+            else:
+                break
+            if self._match(TokenType.L_PAREN):
+                inner = self._parse_csv(self._parse_column) or []
+                self._match_r_paren()
+                inner_sql = ",".join(e.sql(dialect=self.dialect, identify=False) for e in inner)
+                if prefix == "COLUMN":
+                    column_specs.append(exp.var(f"COLUMN AS ({inner_sql})"))
+                else:
+                    column_specs.append(exp.var(f"{prefix}({inner_sql})"))
+            else:
+                column_specs.append(exp.var(prefix))
+            self._match(TokenType.COMMA)
+        if column_specs:
+            columns = (
+                column_specs[0]
+                if len(column_specs) == 1
+                else self.expression(exp.Tuple(expressions=column_specs))
+            )
+        elif not columns and self._curr and self._curr.token_type != TokenType.SEMICOLON:
             columns = self._parse_expression()
         return self.expression(
             exp.CollectStatistics(
@@ -1249,6 +1537,7 @@ class TeradataParser(parser.Parser):
                 this=columns,
                 leading=leading or None,
                 sample=sample or None,
+                expression=using_options or None,
             )
         )
 
@@ -1349,6 +1638,47 @@ class TeradataParser(parser.Parser):
         return self.expression(exp.CallStatement(this=this, expressions=args))
 
     def _parse_execute(self, kind: str) -> exp.ExecuteStatement:
+        if self._match_text_seq("FUNCTION"):
+            parts: list[exp.Expr] = [exp.var("FUNCTION")]
+            if self._match_text_seq("INTO"):
+                into: list[exp.Expr] = [exp.var("INTO")]
+                if self._match_text_seq("VOLATILE"):
+                    into.append(exp.var("VOLATILE"))
+                if self._match_text_seq("ART"):
+                    into.append(exp.var("ART"))
+                    if self._match(TokenType.L_PAREN, advance=False):
+                        into.append(
+                            self.expression(
+                                exp.Tuple(
+                                    expressions=self._parse_wrapped_csv(self._parse_id_var)
+                                )
+                            )
+                        )
+                    else:
+                        into.append(self._parse_id_var())
+                else:
+                    into.append(self._parse_table_parts(schema=False))
+                parts.extend(into)
+            if (
+                self._curr
+                and self._next
+                and self._next.token_type == TokenType.L_PAREN
+                and self._curr.text.upper() in self.TABLE_OPERATORS
+            ):
+                op_name = self._curr.text.upper()
+                self._advance()
+                parts.append(self._parse_table_operator(op_name))
+            else:
+                func = self._parse_table_parts(schema=True)
+                if self._match(TokenType.L_PAREN, advance=False):
+                    func = self._parse_function() or func
+                parts.append(func)
+            return self.expression(
+                exp.ExecuteStatement(
+                    kind=kind,
+                    this=self.expression(exp.Tuple(expressions=parts)),
+                )
+            )
         this = self._parse_table_parts(schema=True)
         args = (
             self._parse_wrapped_csv(self._parse_expression)
@@ -1374,7 +1704,11 @@ class TeradataParser(parser.Parser):
         self._retreat(start)
         if recursive:
             self._advance()
+        self._td_procedure_body = self._curr is not None and self._curr.token_type == TokenType.PROCEDURE
         node = super()._parse_create()
+        if isinstance(node, exp.Create) and str(node.args.get("kind") or "").upper() == "PROCEDURE":
+            if isinstance(node.expression, exp.BeginEnd) and node.args.get("begin"):
+                node.set("begin", False)
         if recursive and isinstance(node, exp.Create):
             node.set("recursive", True)
         if getattr(self, "_td_nopi", False) and isinstance(node, exp.Create):
@@ -1684,6 +2018,19 @@ class TeradataParser(parser.Parser):
                         this=this, kind="TABLE", exists=exists, actions=[exp.FallbackAction()]
                     )
                 )
+            if self._match_text_seq("MODIFY", "PRIMARY", "INDEX"):
+                parts: list[str] = ["MODIFY", "PRIMARY", "INDEX"]
+                while self._curr and self._curr.token_type != TokenType.SEMICOLON:
+                    parts.append(self._curr.text)
+                    self._advance()
+                return self.expression(
+                    exp.Alter(
+                        this=this,
+                        kind="TABLE",
+                        exists=exists,
+                        actions=[exp.var(" ".join(parts))],
+                    )
+                )
             self._retreat(start)
         return super()._parse_alter()
 
@@ -1707,26 +2054,35 @@ class TeradataParser(parser.Parser):
         self._retreat(index)
         return super()._parse_delete()
 
+    def _parse_merge(self) -> exp.Merge:
+        merge = super()._parse_merge()
+        if self._match_text_seq("LOGGING"):
+            return self._parse_insert_logging_suffix(merge)
+        return merge
+
+    def _parse_insert_logging_suffix(self, this: exp.Expr) -> exp.LoggingErrors:
+        all_errors = self._match_text_seq("ALL")
+        self._match_text_seq("ERRORS")
+        limit = None
+        no_limit = False
+        if self._match_text_seq("WITH"):
+            if self._match_text_seq("NO", "LIMIT"):
+                no_limit = True
+            elif self._match_text_seq("LIMIT", "OF"):
+                limit = self._parse_number()
+        return self.expression(
+            exp.LoggingErrors(
+                this=this,
+                expression=all_errors or None,
+                expressions=[limit] if limit else None,
+                no_limit=no_limit or None,
+            )
+        )
+
     def _parse_insert(self) -> exp.Expr:
         insert = super()._parse_insert()
         if self._match_text_seq("LOGGING"):
-            all_errors = self._match_text_seq("ALL")
-            self._match_text_seq("ERRORS")
-            limit = None
-            no_limit = False
-            if self._match_text_seq("WITH"):
-                if self._match_text_seq("NO", "LIMIT"):
-                    no_limit = True
-                elif self._match_text_seq("LIMIT", "OF"):
-                    limit = self._parse_number()
-            return self.expression(
-                exp.LoggingErrors(
-                    this=insert,
-                    expression=all_errors or None,
-                    expressions=[limit] if limit else None,
-                    no_limit=no_limit or None,
-                )
-            )
+            return self._parse_insert_logging_suffix(insert)
         return insert
 
     def _parse_transaction(self) -> exp.Expr:
@@ -1910,7 +2266,9 @@ class TeradataParser(parser.Parser):
             if self._match(TokenType.L_PAREN):
                 expressions = self._parse_csv(self._parse_type_size)
                 self._match(TokenType.R_PAREN)
-            return exp.DataType(this=exp.DType.JSON, expressions=expressions)
+            return self._parse_teradata_type_suffix(
+                exp.DataType(this=exp.DType.JSON, expressions=expressions)
+            )
 
         index = self._index
         if self._match(TokenType.INTERVAL):
@@ -1961,6 +2319,18 @@ class TeradataParser(parser.Parser):
         return exp.var("".join(parts))
 
     def _parse_primary(self) -> exp.Expr | None:
+        if (
+            self._curr
+            and self._curr.token_type == TokenType.DEFAULT
+            and self._next
+            and self._next.token_type == TokenType.L_PAREN
+        ):
+            self._advance()
+            self._match(TokenType.L_PAREN)
+            args = self._parse_csv(self._parse_assignment)
+            self._match_r_paren()
+            return exp.Anonymous(this="DEFAULT", expressions=args or None)
+
         if self._curr and self._next and self._next.token_type == TokenType.L_PAREN:
             name = self._curr.text.upper()
             if name in ("BEGIN", "END"):
@@ -1971,7 +2341,13 @@ class TeradataParser(parser.Parser):
         if self._match_text_seq("NEW", "JSON"):
             return self.expression(exp.NewJson(this=self._parse_wrapped(self._parse_expression)))
 
-        return super()._parse_primary()
+        node = super()._parse_primary()
+        if isinstance(node, exp.Literal) and node.is_string and self._match_texts(("XC", "XN")):
+            suffix = self._prev.text.upper()
+            return self.expression(
+                exp.TeradataLiteralSuffix(this=node, expression=exp.var(suffix), kind=suffix)
+            )
+        return node
 
     def _parse_cast(self, strict: bool, safe: bool | None = None) -> exp.Expr:
         this = self._parse_assignment()
@@ -2007,7 +2383,7 @@ class TeradataParser(parser.Parser):
             elif self._match_text_seq("AT", "TIME", "ZONE"):
                 tz = self._parse_assignment()
                 if tz and isinstance(to, exp.DataType):
-                    suffixes.append(self.expression(exp.AtTimeZone(this=to, expression=tz)))
+                    suffixes.append(self.expression(exp.AtTimeZone(this=to, zone=tz)))
             else:
                 break
         if suffixes and to:
@@ -2140,54 +2516,239 @@ class TeradataParser(parser.Parser):
             clauses.append(clause)
         return clauses or None
 
+    def _parse_teradata_table_from_operator(
+        self, operator: exp.Expr, **kwargs: t.Any
+    ) -> exp.Expr | None:
+        alias_tokens = kwargs.get("alias_tokens") or self.TABLE_ALIAS_TOKENS
+        joins = kwargs.get("joins", False)
+        table = self.expression(exp.Table(this=operator))
+        alias = self._parse_table_alias(alias_tokens=alias_tokens)
+        if alias:
+            table.set("alias", alias)
+        if joins:
+            for join in self._parse_joins(alias_tokens=alias_tokens):
+                table.append("joins", join)
+        return self._parse_table_suffix(table)
+
+    def _parse_teradata_operator_on(self) -> exp.Expr:
+        if self._match(TokenType.L_PAREN, advance=False):
+            operand = self._parse_select(table=True) or self._parse_wrapped(self._parse_expression)
+        else:
+            operand = self._parse_table(schema=False) or self._parse_table_parts(schema=True)
+        if self._match_text_seq("AS"):
+            operand = self.expression(exp.Alias(this=operand, alias=self._parse_id_var()))
+        if self._match_text_seq("DIMENSION"):
+            operand = self.expression(exp.Tuple(expressions=[operand, exp.var("DIMENSION")]))
+        return operand
+
+    def _parse_teradata_operator_using_clause(self) -> exp.Expr | None:
+        if self._match(TokenType.L_PAREN, advance=False):
+            part = self._parse_wrapped(self._parse_assignment)
+            if (
+                self._curr
+                and self._curr.text.upper() == "RETURNS"
+                and isinstance(part, exp.Expr)
+                and part.find(exp.Alias)
+            ):
+                part = t.cast(exp.Expr, part).this
+            return part
+        parts: list[exp.Expr] = []
+        stop_leaders = {
+            "PARTITION",
+            "HASH",
+            "ORDER",
+            "RETURNS",
+            "RESULT",
+            "ON",
+            "MODE",
+            "PATTERN",
+            "SYMBOLS",
+        }
+        while self._curr and self._curr.token_type != TokenType.R_PAREN:
+            leader = self._curr.text.upper()
+            if leader in stop_leaders and (
+                leader == "ON"
+                or (
+                    self._next
+                    and (
+                        self._next.token_type == TokenType.L_PAREN
+                        or self._next.text.upper() == "BY"
+                    )
+                )
+            ):
+                break
+            part = self._parse_named_assignment() or self._parse_bitwise()
+            if not part:
+                break
+            parts.append(part)
+            if not self._match(TokenType.COMMA):
+                break
+        if not parts:
+            return None
+        if len(parts) == 1:
+            return parts[0]
+        return self.expression(exp.Tuple(expressions=parts))
+
+    def _parse_teradata_operator_arg(self) -> exp.Expr | None:
+        arg = self._parse_assignment()
+        if arg and self._match_text_seq("AS"):
+            return self.expression(exp.Alias(this=arg, alias=self._parse_id_var()))
+        return arg
+
+    def _parse_teradata_operator_raw_paren(self) -> exp.Expr:
+        if not self._match(TokenType.L_PAREN):
+            return self._parse_expression() or exp.null()
+        start = self._index
+        depth = 1
+        while self._curr and depth:
+            if self._curr.token_type == TokenType.L_PAREN:
+                depth += 1
+            elif self._curr.token_type == TokenType.R_PAREN:
+                depth -= 1
+            self._advance()
+        end = self._index
+        text = "".join(token.text for token in self._tokens[start:end])
+        return exp.Literal.string(text)
+
+    def _parse_teradata_operator_clause(self) -> exp.Expr | None:
+        index = self._index
+        if self._match_text_seq("WHERE"):
+            return self.expression(
+                exp.Tuple(expressions=[exp.var("WHERE"), self._parse_disjunction()])
+            )
+        if self._match_text_seq("PARTITION", "BY"):
+            values = self._parse_csv(self._parse_assignment) or []
+            return self.expression(exp.Tuple(expressions=[exp.var("PARTITION BY"), *values]))
+        if self._match_text_seq("HASH", "BY"):
+            values = self._parse_csv(self._parse_assignment) or []
+            parts: list[exp.Expr] = [exp.var("HASH BY"), *values]
+            if self._match_text_seq("LOCAL"):
+                parts.append(exp.var("LOCAL"))
+            return self.expression(exp.Tuple(expressions=parts))
+        if self._match(TokenType.ORDER_BY) or self._match_text_seq("ORDER", "BY"):
+            values = self._parse_csv(self._parse_ordered) or []
+            return self.expression(exp.Tuple(expressions=[exp.var("ORDER BY"), *values]))
+        for keyword in ("MODE", "PATTERN", "SYMBOLS", "RESULT", "FUNC_PARAMS", "SERIES_SPEC"):
+            if self._match_text_seq(keyword):
+                if self._match(TokenType.L_PAREN, advance=False):
+                    if keyword == "SERIES_SPEC":
+                        value = self._parse_wrapped(lambda: self._parse_csv(self._parse_expression))
+                    elif keyword == "FUNC_PARAMS":
+                        value = self._parse_teradata_operator_raw_paren()
+                    else:
+                        value = self._parse_wrapped(
+                            lambda: self._parse_csv(self._parse_teradata_operator_arg)
+                        )
+                else:
+                    value = self._parse_expression()
+                return self.expression(exp.Tuple(expressions=[exp.var(keyword), value]))
+        self._retreat(index)
+        return self._parse_named_assignment() or self._parse_expression()
+
     def _parse_table(self, *args, **kwargs) -> exp.Expr | None:
         if (
             self._curr
+            and self._curr.token_type == TokenType.TABLE
             and self._next
             and self._next.token_type == TokenType.L_PAREN
-            and self._curr.text.upper() in self.TABLE_OPERATORS
         ):
+            self._advance(2)
+            operator = self._parse_table_operator_inner()
+            self._match_r_paren()
+            return self._parse_teradata_table_from_operator(operator, **kwargs)
+
+        if self._curr and self._next and self._next.token_type == TokenType.L_PAREN:
             name = self._curr.text.upper()
-            self._advance()
-            return self._parse_table_operator(name)
+            if name == "XMLTABLE":
+                self._advance()
+                self._match(TokenType.L_PAREN)
+                xml_table = self._parse_xml_table()
+                self._match_r_paren()
+                return self._parse_teradata_table_from_operator(xml_table, **kwargs)
+            if name in self.TABLE_OPERATORS:
+                self._advance()
+                return self._parse_teradata_table_from_operator(
+                    self._parse_table_operator(name), **kwargs
+                )
 
         table = super()._parse_table(*args, **kwargs)
         if self._curr and self._curr.text.upper() == "LOGGING":
             return table
         return self._parse_table_suffix(table)
 
-    def _parse_table_operator(self, name: str) -> exp.TableOperator:
+    def _parse_table_operator_inner(self) -> exp.TableOperator:
+        name = self._curr.text.upper()
+        return self._parse_table_operator(name, consume_name=True)
+
+    def _parse_table_operator(self, name: str, consume_name: bool = False) -> exp.TableOperator:
+        name = name.upper()
+        if consume_name and self._curr and self._curr.text.upper() == name:
+            self._advance()
         self._match(TokenType.L_PAREN)
-        on = self._parse_table() if self._match(TokenType.ON) else None
-        using = None
-        if self._match(TokenType.USING):
-            using = (
-                self._parse_wrapped(self._parse_expression)
-                if self._match(TokenType.L_PAREN, advance=False)
-                else self._parse_expression()
-            )
-        args: list[exp.Expr] = []
-        returns = None
-        while self._curr and self._curr.token_type != TokenType.R_PAREN:
+        if consume_name and name in ("STRTOK_SPLIT_TO_TABLE", "REGEXP_SPLIT_TO_TABLE"):
+            expressions = self._parse_csv(self._parse_expression)
+            self._match_r_paren()
+            returns = None
             if self._match_text_seq("RETURNS"):
                 columns = self._parse_wrapped(lambda: self._parse_csv(self._parse_field_def))
                 returns = self.expression(exp.Schema(expressions=columns))
-                break
-            arg = self._parse_expression()
-            if not arg:
-                break
-            args.append(arg)
-            self._match(TokenType.COMMA)
-        self._match(TokenType.R_PAREN)
-        if returns is None and self._match_text_seq("RETURNS"):
-            columns = self._parse_wrapped(lambda: self._parse_csv(self._parse_field_def))
-            returns = self.expression(exp.Schema(expressions=columns))
+            return self.expression(
+                exp.TableOperator(
+                    this=name,
+                    expressions=expressions,
+                    returns=returns,
+                )
+            )
+        on_clauses: list[exp.Expr] = []
+        using = None
+        args: list[exp.Expr] = []
+        returns = None
+        while self._curr and self._curr.token_type != TokenType.R_PAREN:
+            if (
+                self._curr
+                and self._next
+                and self._next.token_type == TokenType.L_PAREN
+                and (
+                    self._curr.text.upper() == name
+                    or self._curr.text.upper() in self.TABLE_OPERATORS
+                    or self._curr.text.upper()
+                    in ("STRTOK_SPLIT_TO_TABLE", "REGEXP_SPLIT_TO_TABLE")
+                )
+            ):
+                func = self._parse_function(optional_parens=False)
+                if func:
+                    args.append(func)
+                    if self._match_text_seq("RETURNS"):
+                        columns = self._parse_wrapped(
+                            lambda: self._parse_csv(self._parse_field_def)
+                        )
+                        returns = self.expression(exp.Schema(expressions=columns))
+                    continue
+            if self._match(TokenType.ON):
+                on_clauses.append(self._parse_teradata_operator_on())
+                continue
+            if self._match(TokenType.USING):
+                using = self._parse_teradata_operator_using_clause()
+                continue
+            if self._match_text_seq("RETURNS"):
+                self._match(TokenType.L_PAREN)
+                columns = self._parse_csv(self._parse_field_def)
+                self._match_r_paren()
+                returns = self.expression(exp.Schema(expressions=columns))
+                continue
+            clause = self._parse_teradata_operator_clause()
+            if clause:
+                args.append(clause)
+                self._match(TokenType.COMMA)
+                continue
+            break
+        self._match_r_paren()
         return self.expression(
             exp.TableOperator(
                 this=name,
-                expression=on,
+                expression=on_clauses[0] if on_clauses else None,
                 using=using,
-                expressions=args or None,
+                expressions=on_clauses[1:] or args or None,
                 returns=returns,
             )
         )
@@ -2237,25 +2798,20 @@ class TeradataParser(parser.Parser):
             if self._match_text_seq("RANDOMIZED", "ALLOCATION"):
                 methods.append("RANDOMIZED ALLOCATION")
             if self._match_text_seq("WHEN"):
-                condition = self._parse_expression()
-                if condition and self._match_text_seq("THEN"):
-                    while True:
-                        values = self._parse_csv(self._parse_primary)
-                        if condition and values:
-                            expressions.extend([condition, *values])
-                        if not self._match(TokenType.COMMA):
-                            break
-                        condition = self._parse_expression()
-                        self._match_text_seq("THEN")
-                    self._match_text_seq("ELSE")
+                methods.append("WHEN")
+                while True:
+                    if expressions and not self._match_text_seq("WHEN"):
+                        break
+                    condition = self._parse_disjunction()
+                    self._match_text_seq("THEN")
+                    values = self._parse_csv(self._parse_primary) or []
+                    if condition:
+                        expressions.extend([condition, *values])
+                if self._match_text_seq("ELSE"):
                     else_value = self._parse_primary()
                     if else_value:
                         expressions.append(else_value)
-                    self._match_text_seq("END")
-                    methods.append("WHEN")
-                elif condition:
-                    methods.append("WHEN")
-                    expressions.append(condition)
+                self._match_text_seq("END")
             elif not methods:
                 expressions.extend(self._parse_csv(self._parse_primary) or [])
             else:
@@ -2273,7 +2829,10 @@ class TeradataParser(parser.Parser):
         no_case = False
         unknown = False
         while self._curr and self._curr.token_type != TokenType.R_PAREN:
-            if self._match_text_seq("NO", "CASE"):
+            if self._match_text_seq("NO", "CASE", "OR", "UNKNOWN"):
+                no_case = True
+                unknown = True
+            elif self._match_text_seq("NO", "CASE"):
                 no_case = True
             elif self._match_text_seq("UNKNOWN"):
                 unknown = True
@@ -2312,9 +2871,20 @@ class TeradataParser(parser.Parser):
     def _parse_partition_and_order(
         self,
     ) -> tuple[list[exp.Expr], exp.Expr | None]:
-        partition, order = super()._parse_partition_and_order()
-        if self._match_text_seq("RESET", "WHEN"):
-            self._td_window_reset = self._parse_expression()
+        partition = self._parse_partition_by()
+        order = None
+        if self._match(TokenType.ORDER_BY):
+            expressions: list[exp.Expr] = []
+            while True:
+                ordered = self._parse_ordered()
+                if ordered:
+                    expressions.append(ordered)
+                if self._match_text_seq("RESET", "WHEN"):
+                    self._td_window_reset = self._parse_disjunction()
+                    break
+                if not self._match(TokenType.COMMA):
+                    break
+            order = self.expression(exp.Order(expressions=expressions))
         return partition, order
 
     def _parse_window_reset(self) -> exp.Expr | None:
@@ -2322,47 +2892,11 @@ class TeradataParser(parser.Parser):
         self._td_window_reset = None
         return reset
 
-    def _parse_window(self, this: exp.Expr | None, alias: bool = False) -> exp.Expr | None:
-        index = self._index
-        window = super()._parse_window(this, alias=alias)
-        if window is None or not isinstance(window, exp.Window):
-            return window
-        if window.args.get("spec") or not self._curr:
-            return window
-        if self._curr.text.upper() not in ("ROWS", "RANGE", "GROUPS"):
-            return window
-
-        self._retreat(index)
-        over_index = self._index
-        while self._curr and not self._match_set(self.WINDOW_BEFORE_PAREN_TOKENS):
-            self._advance()
-        if not self._match(TokenType.L_PAREN):
-            return window
-        self._parse_partition_and_order()
-        self._parse_window_reset()
-        if not self._match_set((TokenType.ROWS, TokenType.RANGE)) and not self._match_text_seq(
-            "GROUPS"
-        ):
-            self._retreat(over_index)
-            return window
-
-        kind = self._prev.text
-        start = {
-            "value": (
-                (self._match_text_seq("UNBOUNDED") and "UNBOUNDED")
-                or (self._match_text_seq("CURRENT", "ROW") and "CURRENT ROW")
-                or (self._match_text_seq("BETWEEN") and self._parse_window_spec().get("value"))
-                or self._parse_bitwise()
-            ),
-            "side": self._prev.text if self._match_texts(self.WINDOW_SIDES) else None,
-        }
-        end: dict[str, exp.Expr | str | None] = {}
-        if self._match(TokenType.AND):
-            end = self._parse_window_spec()
-
-        window.set(
-            "spec",
-            self.expression(
+    def _parse_teradata_window_spec(self, kind: str) -> exp.WindowSpec:
+        if self._match(TokenType.BETWEEN):
+            start = self._parse_window_spec()
+            end = self._parse_window_spec() if self._match(TokenType.AND) else {}
+            return self.expression(
                 exp.WindowSpec(
                     kind=kind,
                     start=start["value"],
@@ -2370,7 +2904,125 @@ class TeradataParser(parser.Parser):
                     end=end.get("value"),
                     end_side=end.get("side"),
                 )
-            ),
+            )
+
+        start_value = (
+            "UNBOUNDED"
+            if self._match_text_seq("UNBOUNDED")
+            else "CURRENT ROW"
+            if self._match_text_seq("CURRENT", "ROW")
+            else self._parse_bitwise()
         )
+        start_side = self._prev.text if self._match_texts(self.WINDOW_SIDES) else None
+        return self.expression(
+            exp.WindowSpec(kind=kind, start=start_value, start_side=start_side)
+        )
+
+    def _parse_window_spec(self) -> dict[str, str | exp.Expr | None]:
+        self._match(TokenType.BETWEEN)
+        if self._match_text_seq("UNBOUNDED"):
+            value: str | exp.Expr = "UNBOUNDED"
+        elif self._match_text_seq("CURRENT", "ROW"):
+            value = "CURRENT ROW"
+        else:
+            value = self._parse_bitwise() or ""
+
+        side = self._prev.text if self._match_texts(self.WINDOW_SIDES) else None
+        return {"value": value, "side": side}
+
+    def _parse_window(self, this: exp.Expr | None, alias: bool = False) -> exp.Expr | None:
+        self._td_window_reset = None
+        func = this
+        comments = func.comments if isinstance(func, exp.Expr) else None
+
+        if self._match_text_seq("WITHIN", "GROUP"):
+            order = self._parse_wrapped(self._parse_order)
+            this = self.expression(exp.WithinGroup(this=this, expression=order))
+
+        if self._match_pair(TokenType.FILTER, TokenType.L_PAREN):
+            self._match(TokenType.WHERE)
+            this = self.expression(
+                exp.Filter(this=this, expression=self._parse_where(skip_where_token=True))
+            )
+            self._match_r_paren()
+
+        if isinstance(this, exp.AggFunc):
+            ignore_respect = this.find(exp.IgnoreNulls, exp.RespectNulls)
+            if ignore_respect and ignore_respect is not this:
+                ignore_respect.replace(ignore_respect.this)
+                this = self.expression(ignore_respect.__class__(this=this))
+
+        this = self._parse_respect_or_ignore_nulls(this)
+
+        if alias:
+            over = None
+            self._match(TokenType.ALIAS)
+        elif not self._match_set(self.WINDOW_BEFORE_PAREN_TOKENS):
+            return this
+        else:
+            over = self._prev.text.upper()
+
+        if comments and isinstance(func, exp.Expr):
+            func.pop_comments()
+
+        if not self._match(TokenType.L_PAREN):
+            return self.expression(
+                exp.Window(this=this, alias=self._parse_id_var(False), over=over),
+                comments=comments,
+            )
+
+        window_alias = self._parse_id_var(any_token=False, tokens=self.WINDOW_ALIAS_TOKENS)
+        first: bool | None = True if self._match(TokenType.FIRST) else None
+        if self._match_text_seq("LAST"):
+            first = False
+
+        partition, order = self._parse_partition_and_order()
+        reset = self._parse_window_reset()
+
+        kind = (
+            self._match_set((TokenType.ROWS, TokenType.RANGE)) or self._match_text_seq("GROUPS")
+        ) and self._prev.text
+
+        spec = None
+        if kind:
+            if self._match(TokenType.BETWEEN):
+                start = self._parse_window_spec()
+                end = self._parse_window_spec() if self._match(TokenType.AND) else {}
+                exclude = (
+                    self._parse_var_from_options(self.WINDOW_EXCLUDE_OPTIONS)
+                    if self._match_text_seq("EXCLUDE")
+                    else None
+                )
+                spec = self.expression(
+                    exp.WindowSpec(
+                        kind=kind,
+                        start=start["value"],
+                        start_side=start["side"],
+                        end=end.get("value"),
+                        end_side=end.get("side"),
+                        exclude=exclude,
+                    )
+                )
+            else:
+                spec = self._parse_teradata_window_spec(kind)
+
         self._match_r_paren()
+
+        window = self.expression(
+            exp.Window(
+                this=this,
+                partition_by=partition,
+                order=order,
+                spec=spec,
+                alias=window_alias,
+                over=over,
+                first=first,
+                reset=reset,
+            ),
+            comments=comments,
+        )
+
+        if self._match_set(self.WINDOW_BEFORE_PAREN_TOKENS, advance=False):
+            return self._parse_window(window, alias=alias)
+
         return window
