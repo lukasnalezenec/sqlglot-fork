@@ -518,6 +518,11 @@ class TeradataParser(parser.Parser):
             )
         return node
 
+    def _match_character_set(self) -> bool:
+        return self._match(TokenType.CHARACTER_SET) or self._match_text_seq(
+            "CHARACTER", "SET"
+        )
+
     def _is_teradata_output_modifier(self) -> bool:
         if not self._curr or self._curr.token_type != TokenType.L_PAREN:
             return False
@@ -525,6 +530,8 @@ class TeradataParser(parser.Parser):
         if not peek:
             return False
         if peek.token_type == TokenType.FORMAT:
+            return True
+        if peek.token_type == TokenType.CHARACTER_SET:
             return True
         if peek.token_type in self.TYPE_TOKENS:
             return True
@@ -555,7 +562,7 @@ class TeradataParser(parser.Parser):
             dtype = self._parse_types(check_func=False, schema=False, allow_identifiers=False)
             if dtype:
                 return dtype
-        if self._match_text_seq("CHARACTER", "SET"):
+        if self._match_character_set():
             charset = self._parse_var(any_token=True)
             value = exp.var(f"CHARACTER SET {charset.name if charset else ''}")
             if self._match_text_seq("NOT", "CASESPECIFIC"):
@@ -597,12 +604,12 @@ class TeradataParser(parser.Parser):
                 storage = self._parse_var(any_token=True)
                 if storage:
                     suffixes.append(exp.var(f"STORAGE FORMAT {storage.name}"))
-            if self._match_text_seq("CHARACTER", "SET"):
+            if self._match_character_set():
                 charset = self._parse_var(any_token=True)
                 if charset:
                     suffixes.append(exp.var(f"CHARACTER SET {charset.name}"))
 
-        if self._match_text_seq("CHARACTER", "SET"):
+        if self._match_character_set():
             charset = self._parse_var(any_token=True)
             if charset:
                 suffixes.append(exp.var(f"CHARACTER SET {charset.name}"))
@@ -1964,6 +1971,48 @@ class TeradataParser(parser.Parser):
             return self.expression(exp.NewJson(this=self._parse_wrapped(self._parse_expression)))
 
         return super()._parse_primary()
+
+    def _parse_cast(self, strict: bool, safe: bool | None = None) -> exp.Expr:
+        this = self._parse_assignment()
+        if not self._match(TokenType.ALIAS):
+            self.raise_error("Expected AS after CAST")
+        to = self._parse_types(with_collation=False)
+        suffixes: list[exp.Expr] = []
+        while self._curr:
+            if self._match_character_set():
+                charset = self._parse_var(any_token=True)
+                if charset:
+                    suffixes.append(exp.var(f"CHARACTER SET {charset.name}"))
+                if self._match_text_seq("NOT", "CASESPECIFIC"):
+                    suffixes.append(exp.var("NOT CASESPECIFIC"))
+                elif self._match_text_seq("CASESPECIFIC"):
+                    suffixes.append(exp.var("CASESPECIFIC"))
+            elif self._match_text_seq("UPPERCASE"):
+                suffixes.append(exp.var("UPPERCASE"))
+                if self._match_text_seq("NOT", "CASESPECIFIC"):
+                    suffixes.append(exp.var("NOT CASESPECIFIC"))
+                elif self._match_text_seq("CASESPECIFIC"):
+                    suffixes.append(exp.var("CASESPECIFIC"))
+            elif self._match_text_seq("NOT", "CASESPECIFIC"):
+                suffixes.append(exp.var("NOT CASESPECIFIC"))
+            elif self._match_text_seq("CASESPECIFIC"):
+                suffixes.append(exp.var("CASESPECIFIC"))
+            elif self._match_text_seq("STORAGE", "FORMAT"):
+                storage = self._parse_var(any_token=True)
+                if storage:
+                    suffixes.append(exp.var(f"STORAGE FORMAT {storage.name}"))
+            elif self._match_text_seq("AT", "LOCAL"):
+                suffixes.append(exp.var("AT LOCAL"))
+            elif self._match_text_seq("AT", "TIME", "ZONE"):
+                tz = self._parse_assignment()
+                if tz and isinstance(to, exp.DataType):
+                    suffixes.append(self.expression(exp.AtTimeZone(this=to, expression=tz)))
+            else:
+                break
+        if suffixes and to:
+            to = self.expression(exp.Tuple(expressions=[to, *suffixes]))
+        klass = exp.TryCast if safe else exp.Cast
+        return self.expression(klass(this=this, to=to))
 
     def _parse_comparison(self) -> exp.Expr | None:
         this = super()._parse_comparison()
