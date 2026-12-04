@@ -34,6 +34,14 @@ class CaseN(Expression):
 
 
 class ColumnPhrase(Expression):
+    arg_types = {"this": False, "expression": True, "kind": True}
+
+
+class TeradataOutputModifier(Expression):
+    arg_types = {"this": True, "expressions": True}
+
+
+class TeradataLiteralSuffix(Expression):
     arg_types = {"this": True, "expression": True, "kind": True}
 
 
@@ -77,7 +85,7 @@ class HelpStatement(Expression):
 
 
 class ExplainStatement(Expression):
-    arg_types = {"this": True, "format": False}
+    arg_types = {"this": True, "format": False, "expressions": False}
 
 
 class RenameStatement(Expression):

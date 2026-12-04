@@ -223,12 +223,17 @@ class TeradataGenerator(generator.Generator):
 
     def select_sql(self, expression: exp.Select) -> str:
         sql = super().select_sql(expression)
+        reports = expression.args.get("report_with") or []
+        if reports:
+            sql = f"{sql} {' '.join(self.sql(r) for r in reports)}"
         extra = []
         if expression.args.get("consume"):
             extra.append("AND CONSUME")
         normalize = expression.args.get("normalize")
         if normalize:
             extra.append(self.sql(normalize))
+        if not extra and not reports:
+            return sql
         if not extra:
             return sql
         marker = "SELECT"
@@ -346,7 +351,31 @@ class TeradataGenerator(generator.Generator):
         return f"CASE_N({args})"
 
     def columnphrase_sql(self, expression: exp.ColumnPhrase) -> str:
-        return f"{self.sql(expression, 'this')} ({expression.text('kind')} {self.sql(expression, 'expression')})"
+        inner = f"{expression.text('kind')} {self.sql(expression, 'expression')}"
+        this = self.sql(expression, "this")
+        if this:
+            return f"{this} ({inner})"
+        return inner
+
+    def _teradata_output_modifier_part_sql(self, part: exp.Expression) -> str:
+        if isinstance(part, exp.ColumnPhrase):
+            return self.columnphrase_sql(part)
+        if isinstance(part, exp.FormatPhrase):
+            return f"FORMAT {self.sql(part, 'format')}"
+        if isinstance(part, exp.DataType):
+            return self.sql(part)
+        if isinstance(part, exp.Tuple):
+            return self.expressions(part, flat=True)
+        return self.sql(part)
+
+    def teradataoutputmodifier_sql(self, expression: exp.TeradataOutputModifier) -> str:
+        parts = ", ".join(
+            self._teradata_output_modifier_part_sql(part) for part in expression.expressions
+        )
+        return f"{self.sql(expression, 'this')} ({parts})"
+
+    def teradataliteralsuffix_sql(self, expression: exp.TeradataLiteralSuffix) -> str:
+        return f"{self.sql(expression, 'this')}{expression.text('kind')}"
 
     def groupbytime_sql(self, expression: exp.GroupByTime) -> str:
         return f"TIME ({self.sql(expression, 'this')})"
@@ -398,7 +427,9 @@ class TeradataGenerator(generator.Generator):
     def explainstatement_sql(self, expression: exp.ExplainStatement) -> str:
         fmt = expression.text("format")
         fmt = f" {fmt}" if fmt else ""
-        return f"EXPLAIN{fmt} {self.sql(expression, 'this')}"
+        using = self.expressions(expression, flat=True)
+        using = f" USING ({using})" if using else ""
+        return f"EXPLAIN{fmt}{using} {self.sql(expression, 'this')}"
 
     def renamestatement_sql(self, expression: exp.RenameStatement) -> str:
         kind = expression.text("kind")

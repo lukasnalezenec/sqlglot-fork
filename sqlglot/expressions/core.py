@@ -1598,7 +1598,7 @@ class Refresh(Expression):
 
 
 class LockingStatement(Expression):
-    arg_types = {"this": True, "expression": True}
+    arg_types = {"this": True, "expression": True, "with_": False}
 
 
 @trait

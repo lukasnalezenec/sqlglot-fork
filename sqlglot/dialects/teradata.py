@@ -45,6 +45,12 @@ class Teradata(Dialect):
         # Tested each of these and they work, although there is no
         # Teradata documentation explicitly mentioning them.
         HEX_STRINGS = [("X'", "'"), ("x'", "'"), ("0x", "")]
+        UNICODE_STRINGS = [
+            (prefix + quote, quote)
+            for quote in t.cast(list[str], [*tokens.Tokenizer.QUOTES, '"'])
+            for prefix in ("U&", "u&")
+        ]
+        VAR_SINGLE_TOKENS = {"$", "#"}
         # https://docs.teradata.com/r/Teradata-Database-SQL-Functions-Operators-Exprs-and-Predicates/March-2017/Comparison-Operators-and-Functions/Comparison-Operators/ANSI-Compliance
         # https://docs.teradata.com/r/SQL-Functions-Operators-Exprs-and-Predicates/June-2017/Arithmetic-Trigonometric-Hyperbolic-Operators/Functions
         KEYWORDS = {
@@ -69,6 +75,13 @@ class Teradata(Dialect):
             "ST_GEOMETRY": TokenType.GEOMETRY,
             "TOP": TokenType.TOP,
             "UPD": TokenType.UPDATE,
+            "_LATIN": TokenType.INTRODUCER,
+            "_UNICODE": TokenType.INTRODUCER,
+            "_KANJISJIS": TokenType.INTRODUCER,
+            "_GRAPHIC": TokenType.INTRODUCER,
+            "CT": TokenType.COMMAND,
+            "CV": TokenType.COMMAND,
+            "CM": TokenType.COMMAND,
         }
         # BYTE, BYTEINT, NUMBER, and CLOB stay as their own type names.
         for keyword in ("BYTE", "BYTEINT", "CLOB", "NUMBER"):

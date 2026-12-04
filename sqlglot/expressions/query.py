@@ -1142,6 +1142,7 @@ class Select(Expression, Query):
         "exclude": False,
         "normalize": False,
         "consume": False,
+        "report_with": False,
         **QUERY_MODIFIERS,
     }
 
