@@ -4,6 +4,7 @@ import typing as t
 
 from sqlglot import exp, parser
 from sqlglot.helper import seq_get
+from sqlglot.time import format_time
 from sqlglot.tokens import Token, TokenType
 from sqlglot.trie import new_trie
 
@@ -2019,6 +2020,33 @@ class TeradataParser(parser.Parser):
 
         if not to and not fmt:
             self.raise_error("Expected TYPE after CAST")
+
+        inner_to = to
+        if isinstance(to, exp.Tuple) and to.expressions:
+            inner_to = to.expressions[0]
+
+        if (
+            fmt
+            and isinstance(inner_to, exp.DataType)
+            and inner_to.this in exp.DataType.TEMPORAL_TYPES
+        ):
+            klass = exp.StrToDate if inner_to.this == exp.DType.DATE else exp.StrToTime
+            parsed = self.expression(
+                klass(
+                    this=this,
+                    format=exp.Literal.string(
+                        format_time(
+                            fmt_string.this if fmt_string else "",
+                            self.dialect.FORMAT_MAPPING or self.dialect.TIME_MAPPING,
+                            self.dialect.FORMAT_TRIE or self.dialect.TIME_TRIE,
+                        )
+                    ),
+                    safe=safe,
+                )
+            )
+            if isinstance(fmt, exp.AtTimeZone) and isinstance(parsed, exp.StrToTime):
+                parsed.set("zone", fmt.args["zone"])
+            return parsed
 
         return self.build_cast(
             strict=strict,
