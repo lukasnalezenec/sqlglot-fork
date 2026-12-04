@@ -3,6 +3,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+# Teradata parser/generator changes belong on branch `feature/teradata-validtime-ddl-8702`.
+# This module and the corpus fixture are maintained on `feature/teradata-corpus-tests-8702`
+# (merge validtime into corpus before expecting corpus rows to pass).
+
 FIXTURE_PATH = Path(__file__).resolve().parent.parent / "fixtures" / "teradata_corpus.sql"
 _HEADER = re.compile(r"^-- (\d{4})\s*$", re.MULTILINE)
 _NOT_TERADATA = re.compile(r"^#\s*@not_teradata:\s*(.+)\s*$", re.MULTILINE)
