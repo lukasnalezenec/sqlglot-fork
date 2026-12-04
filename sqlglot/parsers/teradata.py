@@ -1912,7 +1912,7 @@ class TeradataParser(parser.Parser):
             check_func=check_func,
             schema=schema,
             allow_identifiers=allow_identifiers,
-            with_collation=with_collation,
+            with_collation=False,
         )
         if dtype is None:
             self._retreat(index)
