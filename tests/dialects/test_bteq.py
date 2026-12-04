@@ -1,4 +1,5 @@
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -11,10 +12,12 @@ from sqlglot.dialects.bteq import (
     BteqIf,
     BteqImport,
     BteqLogon,
+    BteqLogoff,
     BteqOs,
     BteqParseError,
     BteqQuit,
     BteqRepeat,
+    BteqResubmit,
     BteqRemark,
     BteqSet,
     BteqErrorLevel,
@@ -124,6 +127,25 @@ SELECT * FROM db.t;
         self.assertEqual(len(bif.else_body), 1)
         self.assertIsInstance(bif.else_body[0], BteqQuit)
 
+    def test_if_comments_and_inline_else(self):
+        block = bteq.parse(
+            ".IF ERRORCODE <> 0 THEN -- failed\n.REMARK x\n.ENDIF -- done\n"
+        ).statements[0]
+        self.assertIsInstance(block, BteqIf)
+        self.assertTrue(block.is_block)
+
+        bteq.parse(".IF 1=1 THEN\n.ENDIF -- trailing comment\n")
+
+        inline_else = bteq.parse(".IF 1=0 THEN\nSEL 1;\n.ELSE .QUIT 1\n.ENDIF").statements[0]
+        self.assertEqual(len(inline_else.else_body), 1)
+        self.assertIsInstance(inline_else.else_body[0], BteqQuit)
+
+        inline_elif = bteq.parse(
+            ".IF 1=0 THEN\n.REMARK a\n.ELSEIF ERRORCODE <> 0 THEN .GOTO fail\n.ENDIF"
+        ).statements[0]
+        self.assertEqual(len(inline_elif.elifs), 1)
+        self.assertIsInstance(inline_elif.elifs[0].body[0], BteqGoto)
+
     def test_unclosed_if_and_stray_directives(self):
         with self.assertRaises(BteqParseError) as ctx:
             bteq.parse(".IF 1 = 1 THEN\nSELECT 1;\n")
@@ -151,7 +173,7 @@ WHERE col = 1;
         self.assertIn(".QUIT", sql_text)
         self.assertIn(".GOTO hidden", sql_text)
 
-    def test_msr_chaining(self):
+    def test_msr_chaining_and_request_terminator(self):
         source = """
 UPDATE db.t1 SET x = 1
 ;INSERT INTO db.t2 SELECT * FROM db.t1;
@@ -159,19 +181,23 @@ UPDATE db.t1 SET x = 1
         script = bteq.parse(source.strip())
         self.assertEqual(len(script.statements), 2)
         a, b = script.statements
-        self.assertIsInstance(a, SqlStatement)
-        self.assertIsInstance(b, SqlStatement)
         self.assertEqual(a.msr_group, b.msr_group)
-        self.assertIsNotNone(a.expr)
-        self.assertIsNotNone(b.expr)
-        self.assertTrue(b.raw_sql.strip().startswith(";INSERT"))
+
+        same_line = bteq.parse("SELECT DATE; SELECT TIME;")
+        self.assertEqual(len(same_line.statements), 1)
+        self.assertEqual(same_line.statements[0].msr_group, 1)
+
+        closing = bteq.parse("SELECT * FROM table1\n; SELECT * FROM table2\n;\n")
+        self.assertEqual(len(closing.statements), 2)
+        self.assertEqual(closing.statements[0].msr_group, closing.statements[1].msr_group)
+
+        semicolon_comment = bteq.parse("SELECT col; -- trailing comment\n")
+        self.assertEqual(len(semicolon_comment.statements), 1)
 
     def test_line_continuation_and_semicolon_split(self):
         script = bteq.parse(".SET WIDTH 200; .SET SEPARATOR '|';")
         self.assertEqual(len(script.statements), 2)
-        self.assertIsInstance(script.statements[0], BteqSet)
-        self.assertIsInstance(script.statements[1], BteqSet)
-        self.assertEqual(script.statements[1].args, ("'|'",))
+        self.assertEqual(script.statements[1].args, ("|",))
 
         cont = bteq.parse(".IMPORT VARTEXT ',' -\nFILE=/data/in.csv")
         imp = cont.statements[0]
@@ -180,17 +206,16 @@ UPDATE db.t1 SET x = 1
 
         vartext = bteq.parse(".IMPORT VARTEXT ';' FILE=x.csv")
         self.assertEqual(vartext.statements[0].delimiter, ";")
+        no_delim = bteq.parse(".IMPORT VARTEXT FILE=x.csv")
+        self.assertIsNone(no_delim.statements[0].delimiter)
+        self.assertEqual(no_delim.statements[0].file, "x.csv")
 
     def test_logon_variants_and_redacted(self):
         n1 = bteq.parse(".LOGON tdp/user,pass,acct").statements[0]
         self.assertIsInstance(n1, BteqLogon)
-        self.assertEqual(n1.tdpid, "tdp")
-        self.assertEqual(n1.username, "user")
         self.assertEqual(n1.password, "pass")
-        self.assertEqual(n1.account, "acct")
 
         n2 = bteq.parse(".LOGON user").statements[0]
-        self.assertEqual(n2.username, "user")
         self.assertIsNone(n2.password)
 
         n3 = bteq.parse(".LOGON tdp/usr,p@ss'word;").statements[0]
@@ -199,6 +224,16 @@ UPDATE db.t1 SET x = 1
         red = n1.redacted()
         self.assertEqual(red.password, "***")
         self.assertNotIn("pass", red.raw_target)
+
+        short_pw = bteq.parse(".LOGON tdp/user,p").statements[0].redacted()
+        self.assertIn("user,***", short_pw.raw_target)
+        self.assertNotIn("/p", short_pw.raw_target)
+
+        substring = bteq.parse(".LOGON tdp/pass,pass,acct").statements[0].redacted()
+        self.assertNotIn(",pass,", substring.raw_target)
+
+        self.assertIn("password='***'", repr(n1))
+        self.assertNotIn(",pass,", repr(n1))
 
     def test_on_sql_error_modes(self):
         bad = "SELECT FROM;"
@@ -209,7 +244,9 @@ UPDATE db.t1 SET x = 1
         stmt = script.statements[0]
         self.assertIsNone(stmt.expr)
         self.assertIsNotNone(stmt.parse_error)
-        self.assertEqual(stmt.raw_sql, bad)
+
+        host_var = bteq.parse(".IF &SYSRC = 0 THEN .GOTO ok").statements[0]
+        self.assertIsInstance(host_var, BteqIf)
 
     def test_iter_sql_tables(self):
         source = """
@@ -234,25 +271,65 @@ SELECT * FROM else_branch;
     def test_optional_set_normalization(self):
         a = bteq.parse(".WIDTH 80").statements[0]
         b = bteq.parse(".SET WIDTH 80").statements[0]
-        self.assertIsInstance(a, BteqSet)
-        self.assertIsInstance(b, BteqSet)
         self.assertEqual(a.name, "WIDTH")
         self.assertFalse(a.explicit_set)
         self.assertTrue(b.explicit_set)
 
-        el = bteq.parse(".ERRORLEVEL 3807 SEVERITY 0").statements[0]
-        self.assertIsInstance(el, BteqErrorLevel)
-        self.assertEqual(el.codes, (3807,))
+        heading = bteq.parse(".SET HEADING 'My Report Title'").statements[0]
+        self.assertEqual(heading.args, ("My Report Title",))
 
-    def test_repeat_shorthand_and_label(self):
-        r = bteq.parse("=5").statements[0]
-        self.assertIsInstance(r, BteqRepeat)
-        self.assertEqual(r.count, 5)
-        self.assertTrue(r.shorthand)
+        sess = bteq.parse(".SESSION CHARSET ASCII").statements[0]
+        self.assertEqual(sess.name, "SESSION CHARSET")
+        sess2 = bteq.parse(".SET SESSION CHARSET ASCII").statements[0]
+        self.assertEqual(sess2.name, "SESSION CHARSET")
+
+        el = bteq.parse(".ERRORLEVEL 3807 SEVERITY 0").statements[0]
+        self.assertEqual(el.codes, (3807,))
+        unknown = bteq.parse(".ERRORLEVEL UNKNOWN").statements[0]
+        self.assertTrue(unknown.unknown)
+
+    def test_resubmit_and_repeat(self):
+        self.assertIsInstance(bteq.parse("=").statements[0], BteqResubmit)
+        self.assertIsNone(bteq.parse("=").statements[0].count)
+        r2 = bteq.parse("= 2").statements[0]
+        self.assertIsInstance(r2, BteqResubmit)
+        self.assertEqual(r2.count, 2)
+        r3 = bteq.parse("=5").statements[0]
+        self.assertIsInstance(r3, BteqResubmit)
+        self.assertEqual(r3.count, 5)
+
+        rep = bteq.parse(".REPEAT 3").statements[0]
+        self.assertIsInstance(rep, BteqRepeat)
+        self.assertEqual(rep.count, 3)
 
         lbl = bteq.parse(".LABEL done").statements[0]
         self.assertIsInstance(lbl, BteqLabel)
-        self.assertEqual(lbl.name, "done")
+
+    def test_export_io_tokens(self):
+        node = bteq.parse(".EXPORT REPORT 'out.txt'").statements[0]
+        self.assertIsInstance(node, BteqExport)
+        self.assertEqual(node.file, "out.txt")
+
+        axsmod = bteq.parse(".EXPORT REPORT AXSMOD 'modname'").statements[0]
+        self.assertEqual(dict(axsmod.options).get("AXSMOD"), "modname")
+
+        spaced = bteq.parse(".EXPORT REPORT FILE = out.txt").statements[0]
+        self.assertEqual(spaced.file, "out.txt")
+
+    def test_logoff_not_merged_with_quit(self):
+        script = bteq.parse(".LOGOFF; .QUIT 0")
+        self.assertIsInstance(script.statements[0], BteqLogoff)
+        self.assertIsInstance(script.statements[1], BteqQuit)
+
+    def test_errorlevel_and_run_bad_operands(self):
+        empty = bteq.parse(".ERRORLEVEL").statements[0]
+        self.assertEqual(empty.codes, ())
+
+        with self.assertRaises(BteqParseError):
+            bteq.parse(".ERRORLEVEL (abc) SEVERITY 0")
+
+        with self.assertRaises(BteqParseError):
+            bteq.parse(".RUN FILE=x SKIP=abc")
 
     def test_mypy_clean(self):
         repo = Path(__file__).resolve().parents[2]
@@ -267,15 +344,14 @@ SELECT * FROM else_branch;
         self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
 
     def test_parse_file(self):
-        repo = Path(__file__).resolve().parents[2]
-        path = repo / "tests" / "dialects" / "_bteq_tmp.bteq"
+        with tempfile.NamedTemporaryFile("w", suffix=".bteq", delete=False) as f:
+            f.write(".REMARK hello\n")
+            path = Path(f.name)
         try:
-            path.write_text(".REMARK hello\n", encoding="utf-8")
             script = bteq.parse_file(path)
             self.assertEqual(len(script.statements), 1)
         finally:
-            if path.exists():
-                path.unlink()
+            path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

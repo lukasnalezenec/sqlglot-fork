@@ -10,7 +10,7 @@ from sqlglot import exp
 from sqlglot import parse_one as sqlglot_parse_one
 from sqlglot.dialects.dialect import DialectType
 from sqlglot.dialects.teradata import Teradata
-from sqlglot.errors import ParseError, SqlglotError
+from sqlglot.errors import ParseError, SqlglotError, TokenError
 
 if t.TYPE_CHECKING:
     from collections.abc import Iterator
@@ -30,6 +30,7 @@ __all__ = [
     "BteqQuit",
     "BteqAbort",
     "BteqRepeat",
+    "BteqResubmit",
     "BteqRun",
     "BteqIo",
     "BteqImport",
@@ -70,18 +71,23 @@ class BteqParseError(SqlglotError):
 def _span_from_offsets(
     source: str, start: int, end: int, start_line: int, start_col: int
 ) -> SourceSpan:
+    end = max(start, min(end, len(source)))
     line = start_line
     col = start_col
-    for i in range(start, min(end, len(source))):
+    for i in range(start, end):
         if source[i] == "\n":
             line += 1
             col = 1
         else:
             col += 1
-    end_line = line
-    end_col = col
-    if end > start and end <= len(source) and source[end - 1] == "\n":
+    if end == start:
+        return SourceSpan(start_line, start_col, start_line, start_col, start, end)
+    if source[end - 1] == "\n":
         end_line = line - 1 if col == 1 else line
+        end_col = col - 1 if col > 1 else 1
+    else:
+        end_line = line
+        end_col = col
     return SourceSpan(start_line, start_col, end_line, end_col, start, end)
 
 
@@ -203,6 +209,13 @@ class BteqRepeat(BteqNode):
 
 
 @dataclass(frozen=True)
+class BteqResubmit(BteqNode):
+    """BTEQ '=' command: resubmit the previous request (optionally n more times)."""
+
+    count: int | None = None
+
+
+@dataclass(frozen=True)
 class BteqRun(BteqNode):
     kind: t.Literal["RUN", "COMPILE"]
     file: str | None = None
@@ -255,10 +268,23 @@ class BteqLogon(BteqNode):
     raw_target: str = ""
 
     def redacted(self) -> BteqLogon:
-        raw = self.raw_target
-        if self.password is not None and self.password in raw:
-            raw = raw.replace(self.password, "***", 1)
+        prefix = f"{self.tdpid}/" if self.tdpid else ""
+        user = self.username or ""
+        raw = prefix + user
+        if self.password is not None:
+            raw = f"{raw},***"
+        elif self.account is not None:
+            raw = f"{raw},"
+        if self.account:
+            raw = f"{raw},{self.account}"
         return replace(self, password="***" if self.password else None, raw_target=raw)
+
+    def __repr__(self) -> str:
+        r = self.redacted()
+        return (
+            f"BteqLogon(span={r.span!r}, tdpid={r.tdpid!r}, username={r.username!r}, "
+            f"password={r.password!r}, account={r.account!r}, raw_target={r.raw_target!r})"
+        )
 
 
 @dataclass(frozen=True)
@@ -286,7 +312,7 @@ class BteqCommand(BteqNode):
 # Lexer
 # ---------------------------------------------------------------------------
 
-_RAW_LINE_COMMANDS = frozenset({"OS", "REMARK", "LOGON", "LOGOFF"})
+_RAW_LINE_COMMANDS = frozenset({"OS", "REMARK", "LOGON"})
 
 _SET_SETTING_NAMES = frozenset(
     {
@@ -384,11 +410,13 @@ class _BteqLexer:
         if self._source[pos] == ".":
             return True
         if self._source[pos] == "=":
-            j = pos + 1
-            while j < self._length and self._source[j].isdigit():
-                j += 1
-            return j > pos + 1
+            return True
         return False
+
+    def _bol_is_resubmit(self, pos: int) -> bool:
+        while pos < self._length and self._source[pos] in " \t":
+            pos += 1
+        return pos < self._length and self._source[pos] == "="
 
     def _peek_next_line_msr(self) -> bool:
         pos = self._pos
@@ -398,6 +426,7 @@ class _BteqLexer:
 
     def _read_sql_chunk(self) -> _Chunk:
         start = self._pos
+        line_start = self._pos
         msr_continues = False
         while self._pos < self._length:
             ch = self._source[self._pos]
@@ -435,31 +464,18 @@ class _BteqLexer:
                         break
                     self._pos += 1
                 continue
-            if ch == ";":
-                content_before = self._source[start : self._pos].strip()
-                self._pos += 1
-                if content_before:
-                    saved = self._pos
-                    while self._pos < self._length and self._source[self._pos] in " \t":
-                        self._pos += 1
-                    if self._pos < self._length and self._source[self._pos] == "\n":
-                        self._pos += 1
-                        if self._peek_next_line_msr():
-                            msr_continues = True
-                            break
-                    self._pos = saved
-                    break
-                continue
             if ch == "\n":
+                line_end = self._pos
+                if _sql_line_terminates_request(self._source, line_start, line_end):
+                    self._pos += 1
+                    if self._peek_next_line_msr():
+                        msr_continues = True
+                    break
                 probe = self._pos + 1
                 while probe < self._length and self._source[probe] in " \t":
                     probe += 1
                 if probe < self._length:
-                    if self._source[probe] == "." or (
-                        self._source[probe] == "="
-                        and probe + 1 < self._length
-                        and self._source[probe + 1].isdigit()
-                    ):
+                    if self._source[probe] == "." or self._bol_is_resubmit(probe):
                         self._pos += 1
                         break
                     if self._source[probe] == ";":
@@ -467,8 +483,13 @@ class _BteqLexer:
                         msr_continues = True
                         break
                 self._pos += 1
+                line_start = self._pos
                 continue
             self._pos += 1
+
+        if self._pos >= self._length and self._pos > line_start:
+            if _sql_line_terminates_request(self._source, line_start, self._pos):
+                msr_continues = self._peek_next_line_msr()
 
         end = self._pos
         while end > start and self._source[end - 1] in " \t\r\n":
@@ -488,7 +509,11 @@ class _BteqLexer:
             line_end = self._pos
             line_text = self._source[line_start:line_end]
             stripped = line_text.rstrip()
-            continued = stripped.endswith("-") and not stripped.endswith("\\-")
+            continued = (
+                bool(stripped)
+                and stripped[-1] == "-"
+                and (len(stripped) < 2 or stripped[-2] != "\\")
+            )
             if continued:
                 parts.append(stripped[:-1].rstrip())
             else:
@@ -510,7 +535,7 @@ class _BteqLexer:
         line, span = self._read_directive_line()
         if not line:
             return
-        if line.startswith("=") and line[1:].split()[0].isdigit() if len(line) > 1 else False:
+        if line.lstrip().startswith("="):
             segments = [line]
         else:
             head = line.lstrip()
@@ -591,17 +616,213 @@ def _split_semicolon_commands(line: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _sql_line_terminates_request(source: str, line_start: int, line_end: int) -> bool:
+    """True when ';' is the last meaningful character on the line (ignores -- comments)."""
+    i = line_start
+    last_meaningful = ""
+    while i < line_end:
+        ch = source[i]
+        if ch == "'":
+            i += 1
+            while i < line_end:
+                if source[i] == "'":
+                    i += 1
+                    if i < line_end and source[i] == "'":
+                        i += 1
+                        continue
+                    break
+                i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < line_end:
+                if source[i] == '"':
+                    i += 1
+                    if i < line_end and source[i] == '"':
+                        i += 1
+                        continue
+                    break
+                i += 1
+            continue
+        if ch == "-" and i + 1 < line_end and source[i + 1] == "-":
+            break
+        if not ch.isspace():
+            last_meaningful = ch
+        i += 1
+    return last_meaningful == ";"
+
+
+def _strip_line_comment(text: str) -> str:
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "'":
+            i += 1
+            while i < len(text):
+                if text[i] == "'":
+                    i += 1
+                    if i < len(text) and text[i] == "'":
+                        i += 1
+                        continue
+                    break
+                i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < len(text):
+                if text[i] == '"':
+                    i += 1
+                    if i < len(text) and text[i] == '"':
+                        i += 1
+                        continue
+                    break
+                i += 1
+            continue
+        if ch == "-" and i + 1 < len(text) and text[i + 1] == "-":
+            return text[:i].rstrip()
+        i += 1
+    return text
+
+
+def _split_on_then(body: str) -> tuple[str, str]:
+    match = re.search(r"\s+THEN(?=\s|$|\.)", body, flags=re.IGNORECASE)
+    if not match:
+        return "", ""
+    cond = body[: match.start()].strip()
+    after = body[match.end() :].strip()
+    return cond, after
+
+
+def _tokenize_set_args(text: str) -> tuple[str, ...]:
+    tokens: list[str] = []
+    i = 0
+    while i < len(text):
+        while i < len(text) and text[i].isspace():
+            i += 1
+        if i >= len(text):
+            break
+        if text[i] in "'\"":
+            quote = text[i]
+            i += 1
+            start = i
+            buf: list[str] = []
+            while i < len(text):
+                if text[i] == quote:
+                    if i + 1 < len(text) and text[i + 1] == quote:
+                        buf.append(text[start:i])
+                        buf.append(quote)
+                        i += 2
+                        start = i
+                        continue
+                    buf.append(text[start:i])
+                    tokens.append("".join(buf))
+                    i += 1
+                    break
+                i += 1
+            continue
+        start = i
+        while i < len(text) and not text[i].isspace():
+            i += 1
+        tokens.append(text[start:i])
+    return tuple(tokens)
+
+
+def _parse_set_name_and_args(rest: str, explicit_set: bool) -> tuple[str, tuple[str, ...]]:
+    args_text = rest.strip()
+    upper = args_text.upper()
+    for prefix in ("SESSION CHARSET", "SESSION TRANSACTION"):
+        if upper.startswith(prefix):
+            return prefix, _tokenize_set_args(args_text[len(prefix) :])
+    tokens = _tokenize_set_args(args_text)
+    if not tokens:
+        return "", ()
+    if not explicit_set and tokens[0].upper() == "SESSION" and len(tokens) >= 2:
+        return f"SESSION {tokens[1].upper()}", tokens[2:]
+    return tokens[0].upper(), tokens[1:]
+
+
+def _read_quoted_value(text: str, i: int) -> tuple[str, int]:
+    quote = text[i]
+    i += 1
+    start = i
+    parts: list[str] = []
+    while i < len(text):
+        if text[i] == quote:
+            if i + 1 < len(text) and text[i + 1] == quote:
+                parts.append(text[start:i])
+                parts.append(quote)
+                i += 2
+                start = i
+                continue
+            parts.append(text[start:i])
+            return "".join(parts), i + 1
+        i += 1
+    parts.append(text[start:i])
+    return "".join(parts), i
+
+
+def _parse_io_option_tokens(text: str) -> list[tuple[str, str | None]]:
+    tokens: list[tuple[str, str | None]] = []
+    i = 0
+    while i < len(text):
+        while i < len(text) and text[i].isspace():
+            i += 1
+        if i >= len(text):
+            break
+        if text[i] in "'\"":
+            val, i = _read_quoted_value(text, i)
+            tokens.append(("", val))
+            continue
+        key_start = i
+        while i < len(text) and (text[i].isalnum() or text[i] == "_"):
+            i += 1
+        key = text[key_start:i].upper()
+        if not key:
+            i += 1
+            continue
+        while i < len(text) and text[i].isspace():
+            i += 1
+        if i < len(text) and text[i] == "=":
+            i += 1
+            while i < len(text) and text[i].isspace():
+                i += 1
+            if i < len(text) and text[i] in "'\"":
+                val, i = _read_quoted_value(text, i)
+                tokens.append((key, val))
+            else:
+                val_start = i
+                while i < len(text) and not text[i].isspace():
+                    i += 1
+                tokens.append((key, text[val_start:i]))
+        elif i < len(text) and text[i] in "'\"":
+            val, i = _read_quoted_value(text, i)
+            tokens.append((key, val))
+        elif i < len(text) and not text[i].isspace():
+            val_start = i
+            while i < len(text) and not text[i].isspace():
+                i += 1
+            tokens.append((key, text[val_start:i]))
+        else:
+            tokens.append((key, None))
+    return tokens
+
+
 def _directive_name(line: str) -> str:
-    stripped = line.lstrip()
+    stripped = _strip_line_comment(line).lstrip()
     if stripped.startswith("="):
-        return "REPEAT"
+        return "RESUBMIT"
     m = re.match(r"\.([A-Za-z_][A-Za-z0-9_]*)\b", stripped, re.IGNORECASE)
     return m.group(1).upper() if m else ""
 
 
 def _is_endif(line: str) -> bool:
-    rest = _strip_dot_prefix(line).upper().strip()
-    return rest == "ENDIF" or rest == "END IF"
+    rest = _strip_dot_prefix(_strip_line_comment(line)).upper().strip()
+    return (
+        rest == "ENDIF"
+        or rest == "END IF"
+        or rest.startswith("ENDIF ")
+        or rest.startswith("END IF ")
+    )
 
 
 def _strip_dot_prefix(text: str) -> str:
@@ -611,43 +832,13 @@ def _strip_dot_prefix(text: str) -> str:
     return stripped
 
 
-def _parse_io_options(args: str) -> dict[str, str | None]:
+def _io_tokens_to_options(tokens: list[tuple[str, str | None]]) -> dict[str, str | None]:
     result: dict[str, str | None] = {}
-    i = 0
-    while i < len(args):
-        while i < len(args) and args[i].isspace():
-            i += 1
-        if i >= len(args):
-            break
-        key_start = i
-        while i < len(args) and (args[i].isalnum() or args[i] == "_"):
-            i += 1
-        key = args[key_start:i].upper()
-        if i < len(args) and args[i] == "=":
-            i += 1
-            while i < len(args) and args[i].isspace():
-                i += 1
-            if i < len(args) and args[i] in "'\"":
-                quote = args[i]
-                i += 1
-                val_start = i
-                while i < len(args):
-                    if args[i] == quote:
-                        if i + 1 < len(args) and args[i + 1] == quote:
-                            i += 2
-                            continue
-                        break
-                    i += 1
-                result[key] = args[val_start:i]
-                i += 1
-            else:
-                val_start = i
-                while i < len(args) and not args[i].isspace():
-                    i += 1
-                result[key] = args[val_start:i]
+    for key, val in tokens:
+        if not key:
+            result.setdefault("FILE", val)
         else:
-            result[key] = None
-            i = key_start + len(key)
+            result[key] = val
     return result
 
 
@@ -719,8 +910,13 @@ def _map_sql_error(exc: ParseError, sql_span: SourceSpan, raw_sql: str) -> BteqP
     return BteqParseError(str(exc), span=sql_span)
 
 
+def _teradata_condition_sql(condition_raw: str) -> str:
+    return re.sub(r"&([A-Za-z_][A-Za-z0-9_]*)", r'"\1"', condition_raw)
+
+
 def _parse_condition(condition_raw: str, dialect: DialectType) -> exp.Expr:
-    wrapped = f"SELECT 1 WHERE {condition_raw}"
+    sql = _teradata_condition_sql(condition_raw)
+    wrapped = f"SELECT 1 WHERE {sql}"
     tree = sqlglot_parse_one(wrapped, read=dialect)
     where = tree.find(exp.Where)
     if where and where.this:
@@ -788,6 +984,12 @@ class _BteqParser:
     def _error(self, message: str, span: SourceSpan | None = None) -> t.NoReturn:
         raise BteqParseError(message, span=span)
 
+    def _parse_condition_safe(self, condition_raw: str, span: SourceSpan) -> exp.Expr:
+        try:
+            return _parse_condition(condition_raw, self._dialect)
+        except (ParseError, TokenError) as exc:
+            self._error(str(exc), span=span)
+
     def _parse_sql(self, chunk: _Chunk) -> SqlStatement:
         raw = chunk.text
         if not raw.strip():
@@ -811,9 +1013,11 @@ class _BteqParser:
         try:
             expr = sqlglot_parse_one(parse_sql, read=self._dialect)
             return SqlStatement(span=chunk.span, expr=expr, raw_sql=raw, msr_group=msr_group)
-        except ParseError as exc:
+        except (ParseError, TokenError) as exc:
             if self._on_sql_error == "raise":
-                raise _map_sql_error(exc, chunk.span, raw) from exc
+                if isinstance(exc, ParseError):
+                    raise _map_sql_error(exc, chunk.span, raw) from exc
+                raise BteqParseError(str(exc), span=chunk.span) from exc
             return SqlStatement(
                 span=chunk.span,
                 expr=None,
@@ -835,7 +1039,8 @@ class _BteqParser:
             if chunk.kind == _ChunkKind.SQL:
                 sql_chunk = self._advance()
                 assert sql_chunk is not None
-                if not sql_chunk.text.strip():
+                stripped_sql = sql_chunk.text.strip()
+                if not stripped_sql or stripped_sql == ";":
                     continue
                 nodes.append(self._parse_sql(sql_chunk))
                 continue
@@ -847,15 +1052,8 @@ class _BteqParser:
         name = _directive_name(line)
         span = chunk.span
 
-        if line.startswith("="):
-            m = re.match(r"=(\d+)", line.strip())
-            if m:
-                return BteqRepeat(
-                    span=span,
-                    count=int(m.group(1)),
-                    shorthand=True,
-                )
-            return BteqCommand(span=span, name="REPEAT", raw_args=line.lstrip("="))
+        if line.lstrip().startswith("="):
+            return self._parse_resubmit(line, span)
 
         rest = _strip_dot_prefix(line)
         upper_rest = rest.upper()
@@ -923,21 +1121,15 @@ class _BteqParser:
             )
             return self._parse_errorlevel(args, span, explicit_set=explicit_set)
 
-        if name in _SET_SETTING_NAMES or (explicit_set and name):
+        if name in _SET_SETTING_NAMES or (explicit_set and name not in ("SET", "ERRORLEVEL")):
             if explicit_set:
-                arg_tokens = tuple(rest.split()) if rest else ()
-                setting_name = name
+                combined = f"{name} {rest}".strip()
+                setting_name, arg_tokens = _parse_set_name_and_args(combined, True)
             else:
-                parts = rest.split()
-                setting_name = parts[0].upper() if parts else name
-                if setting_name == "SESSION" and len(parts) >= 2:
-                    setting_name = f"SESSION {parts[1].upper()}"
-                    arg_tokens = tuple(parts[2:])
-                else:
-                    arg_tokens = tuple(parts[1:])
+                setting_name, arg_tokens = _parse_set_name_and_args(rest, False)
             return BteqSet(
                 span=span,
-                name=setting_name,
+                name=setting_name or name,
                 args=arg_tokens,
                 explicit_set=explicit_set,
             )
@@ -963,7 +1155,10 @@ class _BteqParser:
                 count = "*"
                 i += 1
             elif tok == "PACK" and i + 1 < len(tokens):
-                pack = int(tokens[i + 1])
+                try:
+                    pack = int(tokens[i + 1])
+                except ValueError:
+                    pass
                 i += 2
             else:
                 try:
@@ -973,15 +1168,31 @@ class _BteqParser:
                 i += 1
         return BteqRepeat(span=span, count=count, pack=pack, shorthand=shorthand)
 
+    def _parse_resubmit(self, line: str, span: SourceSpan) -> BteqResubmit:
+        stripped = line.strip()
+        if stripped == "=":
+            return BteqResubmit(span=span, count=None)
+        m = re.match(r"=\s*(\d+)\s*$", stripped)
+        if m:
+            return BteqResubmit(span=span, count=int(m.group(1)))
+        self._error(f"Malformed resubmit command: {line}", span=span)
+
     def _parse_run(self, kind: str, rest: str, span: SourceSpan) -> BteqRun:
         args = rest.split(None, 1)[1] if len(rest.split(None, 1)) > 1 else ""
-        opts = _parse_io_options(args)
+        opts = _io_tokens_to_options(_parse_io_option_tokens(args))
+        skip_raw = opts.get("SKIP")
+        skip: int | None = None
+        if skip_raw is not None:
+            try:
+                skip = int(skip_raw)
+            except ValueError:
+                self._error(f"Invalid SKIP value: {skip_raw}", span=span)
         return BteqRun(
             span=span,
             kind=t.cast(t.Literal["RUN", "COMPILE"], kind),
             file=opts.get("FILE"),
             ddname=opts.get("DDNAME"),
-            skip=int(skip) if (skip := opts.get("SKIP")) is not None else None,
+            skip=skip,
         )
 
     def _parse_io(
@@ -1003,11 +1214,13 @@ class _BteqParser:
                     mode = m
                     pos = len(m)
                     break
-            if mode == "VARTEXT":
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if mode == "VARTEXT" and pos < len(text) and text[pos] in "'\"":
                 delim, pos = _parse_delimited_token(text, pos)
                 delimiter = delim
         opts_start = pos
-        opts = _parse_io_options(text[opts_start:])
+        opts = _io_tokens_to_options(_parse_io_option_tokens(text[opts_start:]))
         known = {
             "FILE",
             "DDNAME",
@@ -1032,19 +1245,49 @@ class _BteqParser:
 
     def _parse_errorlevel(self, args: str, span: SourceSpan, explicit_set: bool) -> BteqErrorLevel:
         text = args.strip()
+        if not text:
+            return BteqErrorLevel(
+                span=span,
+                mode="ON",
+                codes=(),
+                unknown=False,
+                severity=None,
+                explicit_set=explicit_set,
+            )
         unknown = text.upper().startswith("UNKNOWN")
         if unknown:
             text = text[7:].strip()
+            if not text:
+                return BteqErrorLevel(
+                    span=span,
+                    mode="ON",
+                    codes=(),
+                    unknown=True,
+                    severity=None,
+                    explicit_set=explicit_set,
+                )
         codes: list[int] = []
         mode: t.Literal["SEVERITY", "ON", "OFF"] = "ON"
         severity: int | None = None
         m = re.match(r"\(([^)]+)\)", text)
         if m:
-            codes = [int(x.strip()) for x in m.group(1).split(",")]
+            try:
+                codes = [int(x.strip()) for x in m.group(1).split(",") if x.strip()]
+            except ValueError:
+                self._error(f"Invalid ERRORLEVEL codes: {m.group(1)}", span=span)
             text = text[m.end() :].strip()
-        elif text.split()[0].isdigit():
+        elif text.split() and text.split()[0].isdigit():
             codes = [int(text.split()[0])]
             text = text.split(None, 1)[1] if len(text.split(None, 1)) > 1 else ""
+        elif not text and unknown:
+            return BteqErrorLevel(
+                span=span,
+                mode="ON",
+                codes=(),
+                unknown=True,
+                severity=None,
+                explicit_set=explicit_set,
+            )
         upper = text.upper()
         if upper.startswith("SEVERITY"):
             mode = "SEVERITY"
@@ -1069,13 +1312,11 @@ class _BteqParser:
         if not rest.upper().startswith("IF"):
             self._error("Malformed .IF directive", span=span)
         body = rest[2:].strip()
-        upper_body = body.upper()
-        then_idx = upper_body.rfind(" THEN")
-        if then_idx < 0:
+        cond_raw, after_then = _split_on_then(body)
+        if not re.search(r"\s+THEN", body, flags=re.IGNORECASE):
             self._error("Missing THEN in .IF directive", span=span)
-        cond_raw = body[:then_idx].strip()
-        after_then = body[then_idx + 5 :].strip()
-        condition = _parse_condition(cond_raw, self._dialect)
+        after_then = _strip_line_comment(after_then).strip()
+        condition = self._parse_condition_safe(cond_raw, span)
 
         if after_then:
             inline_nodes = self._parse_inline_then(after_then, span)
@@ -1104,8 +1345,9 @@ class _BteqParser:
                 elifs.append(self._parse_elseif(elif_chunk))
                 continue
             if name == "ELSE":
-                self._advance()
-                else_nodes = self._parse_statement_list(stop_at_if_boundaries=True)
+                else_chunk = self._advance()
+                assert else_chunk is not None
+                else_nodes = self._parse_else_body(else_chunk)
                 end_chunk = self._current()
                 if end_chunk is None or not _is_endif(end_chunk.text):
                     self._error("Unclosed .IF block after .ELSE", span=span)
@@ -1138,16 +1380,15 @@ class _BteqParser:
             rest = rest[6:].strip()
         elif body_text.startswith("ELSE IF"):
             rest = rest[7:].strip()
-        upper = rest.upper()
-        then_idx = upper.rfind(" THEN")
-        if then_idx < 0:
+        cond_raw, after = _split_on_then(rest)
+        if not re.search(r"\s+THEN", rest, flags=re.IGNORECASE):
             self._error("Missing THEN in .ELSEIF directive", span=chunk.span)
-        cond_raw = rest[:then_idx].strip()
-        after = rest[then_idx + 5 :].strip()
+        after = _strip_line_comment(after).strip()
+        condition = self._parse_condition_safe(cond_raw, chunk.span)
+        elif_body: list[BteqNode] = []
         if after:
-            self._error(".ELSEIF with inline command is not supported", span=chunk.span)
-        condition = _parse_condition(cond_raw, self._dialect)
-        elif_body = self._parse_statement_list(stop_at_if_boundaries=True)
+            elif_body.extend(self._parse_inline_then(after, chunk.span))
+        elif_body.extend(self._parse_statement_list(stop_at_if_boundaries=True))
         return BteqElseIf(
             span=chunk.span,
             condition=condition,
@@ -1155,8 +1396,18 @@ class _BteqParser:
             body=tuple(elif_body),
         )
 
+    def _parse_else_body(self, chunk: _Chunk) -> list[BteqNode]:
+        rest = _strip_dot_prefix(_strip_line_comment(chunk.text))
+        upper = rest.upper()
+        after = rest[4:].strip() if upper.startswith("ELSE") else rest
+        nodes: list[BteqNode] = []
+        if after:
+            nodes.extend(self._parse_inline_then(after, chunk.span))
+        nodes.extend(self._parse_statement_list(stop_at_if_boundaries=True))
+        return nodes
+
     def _parse_inline_then(self, text: str, span: SourceSpan) -> list[BteqNode]:
-        stripped = text.strip()
+        stripped = _strip_line_comment(text).strip()
         if stripped.upper().startswith("GOTO") or stripped.upper().startswith(".GOTO"):
             target = _strip_dot_prefix(stripped)
             target = target[4:].strip() if target.upper().startswith("GOTO") else target
