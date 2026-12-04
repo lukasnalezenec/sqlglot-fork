@@ -17,6 +17,7 @@ def _make_corpus_test(case_id: str, sql: str, skip_reason: str | None):
     def test(self) -> None:
         expression = self.parse_teradata(sql)
         self.assert_structured_ast(expression)
+        self.assert_roundtrip(sql, expression)
 
     test.__name__ = f"test_corpus_{case_id}"
     return test
